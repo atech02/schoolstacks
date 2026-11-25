@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ShaderGradientHero } from '../components/ShaderGradientHero';
 import { useAuth } from '../hooks/useAuth';
@@ -8,6 +8,7 @@ import { Footer } from '../components/Footer';
 
 export const LandingPage: React.FC = () => {
   const { authenticated, user, pricing } = useAuth();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const portalHref = () => {
     if (!authenticated || !user) return '/login';
@@ -23,7 +24,7 @@ export const LandingPage: React.FC = () => {
   };
 
   return (
-    <div style={{ minHeight: '100vh', background: 'var(--color-background)' }}>
+    <div style={{ minHeight: '100vh', background: 'var(--color-background)', overflowX: 'hidden' }}>
       {/* Top Navbar — Strong Blue (#002583) with Brand Logo, Slogan & Mustard Gold CTA */}
       <header
         style={{
@@ -32,23 +33,27 @@ export const LandingPage: React.FC = () => {
           left: 0,
           right: 0,
           zIndex: 1030,
-          minHeight: 74,
+          minHeight: 70,
           background: 'rgba(0, 37, 131, 0.96)',
           backdropFilter: 'blur(14px)',
+          WebkitBackdropFilter: 'blur(14px)',
           borderBottom: '1px solid rgba(229, 232, 239, 0.16)',
           padding: '10px 5%',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 16,
+          gap: 12,
         }}
       >
-        <BrandLogo showSlogan={true} theme="light" />
+        <div className="d-flex align-items-center">
+          <BrandLogo showSlogan={false} theme="light" className="d-md-none" size="sm" />
+          <BrandLogo showSlogan={true} theme="light" className="d-none d-md-flex" />
+        </div>
 
-        <nav className="d-flex align-items-center gap-3 gap-md-4">
+        {/* Desktop Navigation */}
+        <nav className="d-none d-md-flex align-items-center gap-3 gap-md-4">
           <a
             href="#features"
-            className="d-none d-md-inline"
             style={{
               color: 'var(--color-cool-gray)',
               fontSize: 'var(--font-size-sm)',
@@ -89,7 +94,94 @@ export const LandingPage: React.FC = () => {
             </>
           )}
         </nav>
+
+        {/* Mobile Navigation Controls */}
+        <div className="d-flex d-md-none align-items-center gap-2">
+          {authenticated ? (
+            <Link to={portalHref()} className="edu-btn edu-btn-accent edu-btn-sm" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+              Portal
+            </Link>
+          ) : (
+            <Link to="/register" className="edu-btn edu-btn-accent edu-btn-sm" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+              Free Trial
+            </Link>
+          )}
+          <button
+            type="button"
+            className="btn btn-link text-white p-1"
+            style={{ fontSize: '1.5rem', lineHeight: 1 }}
+            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-label="Toggle navigation menu"
+          >
+            <i className={`bi ${mobileMenuOpen ? 'bi-x-lg' : 'bi-list'}`} />
+          </button>
+        </div>
       </header>
+
+      {/* Mobile Drawer Menu */}
+      {mobileMenuOpen && (
+        <div
+          className="d-md-none"
+          style={{
+            position: 'fixed',
+            top: 70,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: 'rgba(0, 24, 85, 0.98)',
+            backdropFilter: 'blur(16px)',
+            WebkitBackdropFilter: 'blur(16px)',
+            zIndex: 1025,
+            padding: '24px 20px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 16,
+            overflowY: 'auto',
+          }}
+        >
+          <a
+            href="#features"
+            className="text-white fs-5 fw-semibold text-decoration-none py-2 border-bottom border-white border-opacity-10"
+            onClick={() => setMobileMenuOpen(false)}
+          >
+            <i className="bi bi-grid me-2 text-warning" /> Features
+          </a>
+          <Link
+            to="/pricing"
+            className="text-white fs-5 fw-semibold text-decoration-none py-2 border-bottom border-white border-opacity-10"
+            onClick={() => setMobileMenuOpen(false)}
+          >
+            <i className="bi bi-tag-fill me-2 text-warning" /> Pricing (ZMW)
+          </Link>
+          {authenticated ? (
+            <Link
+              to={portalHref()}
+              className="edu-btn edu-btn-accent mt-3 text-center"
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              <i className="bi bi-speedometer2 me-1" /> Open Portal Dashboard
+            </Link>
+          ) : (
+            <div className="d-flex flex-column gap-2 mt-3">
+              <Link
+                to="/register"
+                className="edu-btn edu-btn-accent text-center"
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <i className="bi bi-rocket-takeoff me-1" /> Start 14-Day Free Trial
+              </Link>
+              <Link
+                to="/login"
+                className="edu-btn edu-btn-outline text-white text-center"
+                style={{ borderColor: 'rgba(255,255,255,0.4)' }}
+                onClick={() => setMobileMenuOpen(false)}
+              >
+                <i className="bi bi-box-arrow-in-right me-1" /> Portal Sign In
+              </Link>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Hero Section — Full-Width Hero Background with Multi-Layer Gradient Overlay & Left-Aligned Content */}
       <section className="hero-fullscreen-stage" aria-labelledby="hero-heading">

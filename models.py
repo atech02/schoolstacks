@@ -302,6 +302,10 @@ class FeeStructure(db.Model):
     class_id  = db.Column(db.Integer, db.ForeignKey("classes.id"))
     term_id   = db.Column(db.Integer, db.ForeignKey("terms.id"))
     amount    = db.Column(db.Float, nullable=False)
+    name      = db.Column(db.String(100), nullable=True)
+    category  = db.Column(db.String(50), nullable=True, default="Tuition")
+    description = db.Column(db.Text, nullable=True)
+    due_date  = db.Column(db.Date, nullable=True)
 
     school_class = db.relationship("SchoolClass")
     term         = db.relationship("Term")

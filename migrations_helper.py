@@ -88,6 +88,12 @@ REQUIRED_COLUMNS = {
         ("created_at", "TIMESTAMP"),
         ("updated_at", "TIMESTAMP"),
     ],
+    "fee_structures": [
+        ("name", "VARCHAR(100)"),
+        ("category", "VARCHAR(50) DEFAULT 'Tuition'"),
+        ("description", "TEXT"),
+        ("due_date", "DATE"),
+    ],
     "assignments": [
         ("assignment_date", "DATE"),
         ("attachment_path", "VARCHAR(300)"),

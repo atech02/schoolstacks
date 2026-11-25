@@ -647,6 +647,10 @@ def api_admin_overview():
                 "term_id": f.term_id,
                 "term_name": term_map.get(f.term_id, "—"),
                 "amount": f.amount,
+                "name": getattr(f, "name", None) or "Tuition Fee",
+                "category": getattr(f, "category", None) or "Tuition",
+                "description": getattr(f, "description", None) or "",
+                "due_date": f.due_date.isoformat() if getattr(f, "due_date", None) else None,
             }
             for f in fees
         ],
@@ -1188,36 +1192,99 @@ def api_admin_delete_teacher(teacher_id: int):
     school_id = get_current_school_id()
     teacher = Teacher.query.filter_by(id=teacher_id, school_id=school_id).first_or_404()
 
-    # Check dependencies
+    # Check dependencies across all related models
     tt_count = Timetable.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
     class_count = SchoolClass.query.filter_by(school_id=school_id, class_teacher_id=teacher.id).count()
+    allocation_count = ClassTeacherAllocation.query.filter(
+        (ClassTeacherAllocation.school_id == school_id) &
+        ((ClassTeacherAllocation.teacher_id == teacher.id) | (ClassTeacherAllocation.previous_teacher_id == teacher.id))
+    ).count()
+    substitute_count = SubstituteAllocation.query.filter(
+        (SubstituteAllocation.school_id == school_id) &
+        ((SubstituteAllocation.primary_teacher_id == teacher.id) | (SubstituteAllocation.substitute_teacher_id == teacher.id))
+    ).count()
+    assignment_count = Assignment.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
+    material_count = Material.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
+    attendance_count = Attendance.query.filter_by(school_id=school_id, recorded_by_id=teacher.id).count()
+    subj_attendance_count = SubjectAttendance.query.filter_by(school_id=school_id, recorded_by_id=teacher.user_id).count() if teacher.user_id else 0
 
-    if tt_count > 0 or class_count > 0:
+    blocking_reasons = []
+    if tt_count > 0:
+        blocking_reasons.append(f"{tt_count} timetable slot(s)")
+    if class_count > 0:
+        blocking_reasons.append(f"{class_count} class teacher role(s)")
+    if allocation_count > 0:
+        blocking_reasons.append(f"{allocation_count} class teacher allocation(s)")
+    if substitute_count > 0:
+        blocking_reasons.append(f"{substitute_count} substitute assignment(s)")
+    if assignment_count > 0:
+        blocking_reasons.append(f"{assignment_count} homework assignment(s)")
+    if material_count > 0:
+        blocking_reasons.append(f"{material_count} study material(s)")
+    if attendance_count > 0:
+        blocking_reasons.append(f"{attendance_count} attendance roll-call record(s)")
+    if subj_attendance_count > 0:
+        blocking_reasons.append(f"{subj_attendance_count} subject attendance record(s)")
+
+    if blocking_reasons:
         return jsonify({
+            "success": False,
             "error": (
-                f"Cannot delete teacher with existing records ({tt_count} timetable slot(s), "
-                f"{class_count} class teacher role(s)). Please deactivate the teacher instead to retain academic history."
-            )
+                f"Cannot permanently delete teacher with existing records ({', '.join(blocking_reasons)}). "
+                f"Please deactivate this teacher instead to retain academic audit trails and historical records."
+            ),
+            "code": "TEACHER_HAS_DEPENDENCIES",
+            "dependencies": {
+                "timetable": tt_count,
+                "classes": class_count,
+                "allocations": allocation_count,
+                "substitutes": substitute_count,
+                "assignments": assignment_count,
+                "materials": material_count,
+                "attendance": attendance_count,
+                "subject_attendance": subj_attendance_count,
+            },
+            "recommendation": "deactivate",
         }), 400
 
     staff_no = teacher.staff_no
     name = f"{teacher.first_name} {teacher.last_name}"
+    user_id = teacher.user_id
 
-    if teacher.user_id:
-        User.query.filter_by(id=teacher.user_id, school_id=school_id).delete()
+    try:
+        # Safely remove empty subject-teacher assignments before deleting teacher
+        TeacherAssignment.query.filter_by(school_id=school_id, teacher_id=teacher.id).delete(synchronize_session=False)
 
-    db.session.delete(teacher)
-    record_activity(
-        "staff",
-        "teacher_deleted",
-        f"Teacher record deleted ({staff_no}, {name}).",
-        school_id=school_id,
-        target_type="teacher",
-        target_id=staff_no,
-        commit=False,
-    )
-    db.session.commit()
-    return jsonify({"message": f"Teacher {name} ({staff_no}) deleted successfully."})
+        # Delete teacher record first to satisfy foreign key constraints referencing users.id
+        db.session.delete(teacher)
+        db.session.flush()
+
+        # If a linked user exists, remove user account afterwards
+        if user_id:
+            User.query.filter_by(id=user_id, school_id=school_id).delete(synchronize_session=False)
+
+        record_activity(
+            "staff",
+            "teacher_deleted",
+            f"Teacher record deleted ({staff_no}, {name}).",
+            school_id=school_id,
+            target_type="teacher",
+            target_id=staff_no,
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": f"Teacher {name} ({staff_no}) was deleted successfully.",
+        })
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Failed to delete teacher %s: %s", teacher_id, exc)
+        return jsonify({
+            "success": False,
+            "error": "Failed to delete teacher record due to a database constraint. Please deactivate the teacher instead.",
+            "code": "DATABASE_ERROR",
+        }), 500
 
 
 @api.route("/admin/classes", methods=["POST"])
@@ -1851,36 +1918,172 @@ def api_admin_set_fees():
         return err
     school_id = get_current_school_id()
     data = request.get_json(silent=True) or request.form
-    class_id = data.get("class_id")
+
     term_id = data.get("term_id")
     amount = data.get("amount")
+    scope = (data.get("scope") or data.get("assignment_scope") or "").strip().lower()
+    name = (data.get("name") or "Tuition Fee").strip()
+    category = (data.get("category") or "Tuition").strip()
+    description = (data.get("description") or "").strip() or None
+    due_date_str = (data.get("due_date") or "").strip()
 
     try:
-        class_id = int(class_id)
         term_id = int(term_id)
         amount = float(amount)
         if amount <= 0:
             raise ValueError
     except (ValueError, TypeError):
-        return jsonify({"error": "Valid class, term, and positive ZMW amount are required."}), 400
+        return jsonify({
+            "success": False,
+            "error": "A valid term and a positive fee amount are required.",
+            "code": "INVALID_FEE_AMOUNT"
+        }), 400
 
-    if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
-        return jsonify({"error": "Invalid class for your school."}), 403
-    if not Term.query.filter_by(id=term_id, school_id=school_id).first():
-        return jsonify({"error": "Invalid term for your school."}), 403
+    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
+    if not term:
+        return jsonify({
+            "success": False,
+            "error": "The selected academic term does not exist for your school.",
+            "code": "TERM_NOT_FOUND"
+        }), 404
 
-    existing = FeeStructure.query.filter_by(
-        school_id=school_id, class_id=class_id, term_id=term_id
-    ).first()
-    if existing:
-        existing.amount = amount
+    due_date = None
+    if due_date_str:
+        try:
+            due_date = datetime.datetime.strptime(due_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({
+                "success": False,
+                "error": "Invalid due date format. Expected YYYY-MM-DD.",
+                "code": "INVALID_DATE"
+            }), 400
+
+    # Determine target classes based on scope
+    target_classes = []
+    if scope == "all":
+        target_classes = SchoolClass.query.filter_by(school_id=school_id).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": "No classes exist in this school to assign fees to.",
+                "code": "NO_CLASSES_FOUND"
+            }), 400
+    elif scope == "grade":
+        grade_level = (data.get("grade_level") or "").strip()
+        if not grade_level:
+            return jsonify({
+                "success": False,
+                "error": "Please specify a grade level.",
+                "code": "MISSING_GRADE_LEVEL"
+            }), 400
+        target_classes = SchoolClass.query.filter(
+            SchoolClass.school_id == school_id,
+            func.lower(SchoolClass.grade_level) == grade_level.lower()
+        ).all()
+        if not target_classes:
+            # Fallback check if class name starts with or contains grade_level
+            target_classes = SchoolClass.query.filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.name.ilike(f"%{grade_level}%")
+            ).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": f"No classes found for grade '{grade_level}'.",
+                "code": "NO_CLASSES_FOR_GRADE"
+            }), 400
+    elif scope == "selected":
+        class_ids = data.get("class_ids") or []
+        if isinstance(class_ids, str):
+            class_ids = [int(x.strip()) for x in class_ids.split(",") if x.strip().isdigit()]
+        elif isinstance(class_ids, list):
+            try:
+                class_ids = [int(x) for x in class_ids]
+            except (ValueError, TypeError):
+                class_ids = []
+        if not class_ids:
+            return jsonify({
+                "success": False,
+                "error": "Please select at least one class.",
+                "code": "MISSING_SELECTED_CLASSES"
+            }), 400
+        target_classes = SchoolClass.query.filter(
+            SchoolClass.school_id == school_id,
+            SchoolClass.id.in_(class_ids)
+        ).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": "None of the selected classes were found for your school.",
+                "code": "CLASSES_NOT_FOUND"
+            }), 400
+    else:
+        # Default or 'individual' scope
+        class_id = data.get("class_id")
+        try:
+            class_id = int(class_id)
+        except (ValueError, TypeError):
+            return jsonify({
+                "success": False,
+                "error": "A valid class is required.",
+                "code": "MISSING_CLASS_ID"
+            }), 400
+        single_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first()
+        if not single_class:
+            return jsonify({
+                "success": False,
+                "error": "The specified class does not exist in your school.",
+                "code": "CLASS_NOT_FOUND"
+            }), 404
+        target_classes = [single_class]
+
+    created_count = 0
+    updated_count = 0
+
+    try:
+        for c in target_classes:
+            existing = FeeStructure.query.filter_by(
+                school_id=school_id, class_id=c.id, term_id=term_id
+            ).first()
+            if existing:
+                existing.amount = amount
+                existing.name = name
+                existing.category = category
+                existing.description = description
+                existing.due_date = due_date
+                updated_count += 1
+            else:
+                new_fee = FeeStructure(
+                    school_id=school_id,
+                    class_id=c.id,
+                    term_id=term_id,
+                    amount=amount,
+                    name=name,
+                    category=category,
+                    description=description,
+                    due_date=due_date,
+                )
+                db.session.add(new_fee)
+                created_count += 1
+
         db.session.commit()
-        return jsonify({"message": "Fee structure updated successfully.", "id": existing.id})
 
-    f = FeeStructure(school_id=school_id, class_id=class_id, term_id=term_id, amount=amount)
-    db.session.add(f)
-    db.session.commit()
-    return jsonify({"message": "Fee structure saved successfully.", "id": f.id}), 201
+        msg = f"Fee structure successfully configured for {len(target_classes)} class(es) ({created_count} created, {updated_count} updated)."
+        return jsonify({
+            "success": True,
+            "message": msg,
+            "classes_affected": len(target_classes),
+            "created_count": created_count,
+            "updated_count": updated_count,
+        }), 201
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Error saving fee structure: %s", exc)
+        return jsonify({
+            "success": False,
+            "error": "A database error occurred while saving fee structures. Please try again.",
+            "code": "DATABASE_ERROR"
+        }), 500
 
 
 @api.route("/admin/manual-payment", methods=["POST"])
@@ -2583,35 +2786,37 @@ def api_teacher_overview():
 
         visible_classes = [c for c in all_classes if c.id in assigned_cids]
         visible_subjects = [s for s in all_subjects if s.id in assigned_sids]
+        material_filters = [Material.teacher_id == (teacher_rec.id if teacher_rec else -1)]
+        if assigned_cids:
+            material_filters.append(Material.class_id.in_(assigned_cids))
         materials = (
             Material.query.filter(
                 Material.school_id == school_id,
-                db.or_(
-                    Material.teacher_id == (teacher_rec.id if teacher_rec else -1),
-                    Material.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
+                db.or_(*material_filters),
             )
             .order_by(Material.id.desc())
             .all()
         )
+
+        assignment_filters = [Assignment.teacher_id == (teacher_rec.id if teacher_rec else -1)]
+        if assigned_cids:
+            assignment_filters.append(Assignment.class_id.in_(assigned_cids))
         assignments = (
             Assignment.query.filter(
                 Assignment.school_id == school_id,
-                db.or_(
-                    Assignment.teacher_id == (teacher_rec.id if teacher_rec else -1),
-                    Assignment.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
+                db.or_(*assignment_filters),
             )
             .order_by(Assignment.created_at.desc())
             .all()
         )
+
+        announcement_filters = [Announcement.class_id.is_(None)]
+        if assigned_cids:
+            announcement_filters.append(Announcement.class_id.in_(assigned_cids))
         announcements = (
             Announcement.query.filter(
                 Announcement.school_id == school_id,
-                db.or_(
-                    Announcement.class_id.is_(None),
-                    Announcement.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
+                db.or_(*announcement_filters),
             )
             .order_by(Announcement.created_at.desc())
             .limit(20)
@@ -2816,7 +3021,10 @@ def api_teacher_attendance(class_id):
     if existing_count > 0:
         if not allow_edit:
             return jsonify({
+                "success": False,
                 "error": "Attendance has already been recorded for this class on this date. Please unlock edit mode to make changes.",
+                "message": "Daily attendance for this class and date has already been saved. Please unlock edit mode to make changes.",
+                "code": "ATTENDANCE_ALREADY_SAVED",
                 "already_recorded": True,
             }), 409
         # Teachers cannot modify another teacher's attendance record unless designated or active substitute
@@ -3326,25 +3534,31 @@ def api_teacher_upload_material():
     if file_size > 15 * 1024 * 1024:
         return jsonify({"error": "Study material exceeds the 15 MB limit."}), 400
 
-    filename = f"{school_id}_{int(utc_now().timestamp())}_{secure_filename(file.filename)}"
-    os.makedirs(current_app.config["UPLOAD_FOLDER"], exist_ok=True)
-    file.save(os.path.join(current_app.config["UPLOAD_FOLDER"], filename))
+    try:
+        filename = f"{school_id}_{int(utc_now().timestamp())}_{secure_filename(file.filename)}"
+        upload_folder = current_app.config.get("UPLOAD_FOLDER") or "/tmp/uploads"
+        os.makedirs(upload_folder, exist_ok=True)
+        file.save(os.path.join(upload_folder, filename))
 
-    mat = Material(
-        school_id=school_id,
-        title=title,
-        description=description,
-        filename=filename,
-        teacher_id=teacher_rec.id if teacher_rec else None,
-        class_id=class_id,
-        subject_id=subject_id,
-        term_id=term_id_int,
-        file_size=file_size,
-        is_archived=False,
-    )
-    db.session.add(mat)
-    db.session.commit()
-    return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
+        mat = Material(
+            school_id=school_id,
+            title=title,
+            description=description,
+            filename=filename,
+            teacher_id=teacher_rec.id if teacher_rec else None,
+            class_id=class_id,
+            subject_id=subject_id,
+            term_id=term_id_int,
+            file_size=file_size,
+            is_archived=False,
+        )
+        db.session.add(mat)
+        db.session.commit()
+        return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Failed to save study material: %s", exc)
+        return jsonify({"error": "Failed to upload study material. Please try again."}), 500
 
 
 @api.route("/materials/<int:material_id>/download", methods=["GET"])
@@ -3412,6 +3626,40 @@ def api_archive_material(material_id: int):
         "message": f"Material '{mat.title}' has been {'archived' if mat.is_archived else 'restored'}.",
         "is_archived": mat.is_archived,
     })
+
+
+@api.route("/materials/<int:material_id>", methods=["DELETE"])
+@login_required
+def api_delete_material(material_id: int):
+    school_id = get_current_school_id()
+    mat = Material.query.filter_by(id=material_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or (mat.teacher_id != teacher_rec.id and mat.teacher_id is not None):
+            return jsonify({"error": "Only the authoring teacher or administrator can delete this material."}), 403
+    elif current_user.role != "admin":
+        return jsonify({"error": "Unauthorized."}), 403
+
+    try:
+        # Delete file from disk if present
+        if mat.filename:
+            upload_folder = current_app.config.get("UPLOAD_FOLDER") or "/tmp/uploads"
+            filepath = os.path.join(upload_folder, mat.filename)
+            if os.path.exists(filepath):
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+
+        title = mat.title
+        db.session.delete(mat)
+        db.session.commit()
+        return jsonify({"message": f"Material '{title}' deleted successfully."})
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Failed to delete study material %s: %s", material_id, exc)
+        return jsonify({"error": "Failed to delete study material."}), 500
 
 
 # ══════════════════════════════════════════════════════════════════

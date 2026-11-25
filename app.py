@@ -137,6 +137,41 @@ def create_app(config_class=Config):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         return resp
 
+    # ── Global API Error Handlers ─────────────────────────────────
+    from werkzeug.exceptions import HTTPException
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(e):
+        if request.path.startswith("/api/") or request.is_json or "application/json" in request.headers.get("Accept", ""):
+            response = jsonify({
+                "success": False,
+                "error": e.description or e.name,
+                "message": e.description or e.name,
+                "code": f"HTTP_{e.code}",
+            })
+            response.status_code = e.code
+            return response
+        return e
+
+    @app.errorhandler(Exception)
+    def handle_generic_exception(e):
+        logger.exception("Unhandled server exception at %s: %s", request.path, str(e))
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+
+        if request.path.startswith("/api/") or request.is_json or "application/json" in request.headers.get("Accept", ""):
+            response = jsonify({
+                "success": False,
+                "error": "Internal server error",
+                "message": "A server error occurred while processing your request. Please try again or contact support if the problem persists.",
+                "code": "INTERNAL_SERVER_ERROR",
+            })
+            response.status_code = 500
+            return response
+        raise e
+
     # ── Health check & PWA root routes ────────────────────────────
     @app.route("/health")
     def health():
@@ -216,8 +251,6 @@ def _create_superadmin(app):
 
     existing_sa = User.query.filter_by(role="superadmin").first()
     if existing_sa:
-        # Preserve existing account and never overwrite password automatically on startup.
-        # Safely populate normalized email if previously unset.
         if not existing_sa.email and sa_email:
             existing_sa.email = sa_email
             db.session.commit()

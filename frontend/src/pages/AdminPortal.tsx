@@ -178,7 +178,27 @@ export const AdminPortal: React.FC = () => {
   const [newParentPass, setNewParentPass] = useState('parent123');
 
   // ── Fees & Payments ──
-  const [feeForm, setFeeForm] = useState({ class_id: '', term_id: '', amount: '' });
+  const [feeForm, setFeeForm] = useState<{
+    scope: 'all' | 'grade' | 'selected' | 'individual';
+    grade_level: string;
+    class_id: string;
+    class_ids: number[];
+    term_id: string;
+    amount: string;
+    name: string;
+    category: string;
+    due_date: string;
+  }>({
+    scope: 'all',
+    grade_level: '',
+    class_id: '',
+    class_ids: [],
+    term_id: '',
+    amount: '',
+    name: 'Tuition Fee',
+    category: 'Tuition',
+    due_date: '',
+  });
   const [manualPayForm, setManualPayForm] = useState({
     term_id: '',
     amount: '',
@@ -1835,68 +1855,227 @@ export const AdminPortal: React.FC = () => {
                 onSubmit={(e) => {
                   e.preventDefault();
                   handleAction('/api/admin/fees', feeForm, () =>
-                    setFeeForm({ class_id: '', term_id: '', amount: '' })
+                    setFeeForm({
+                      scope: 'all',
+                      grade_level: '',
+                      class_id: '',
+                      class_ids: [],
+                      term_id: '',
+                      amount: '',
+                      name: 'Tuition Fee',
+                      category: 'Tuition',
+                      due_date: '',
+                    })
                   );
                 }}
               >
-                <FormField label="Class">
-                  <select
-                    className="edu-select"
-                    value={feeForm.class_id}
-                    onChange={(e) => setFeeForm({ ...feeForm, class_id: e.target.value })}
-                    required
-                  >
-                    <option value="">-- Select Class --</option>
-                    {classes.map((c: any) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
+                {/* ── Scope Selector ── */}
+                <div className="mb-3">
+                  <label className="edu-label fw-bold mb-1">Target Application Scope</label>
+                  <div className="d-flex flex-wrap gap-1 p-1 bg-light rounded border">
+                    {(
+                      [
+                        { id: 'all', label: 'All Classes', icon: 'bi-grid-fill' },
+                        { id: 'grade', label: 'Entire Grade', icon: 'bi-collection-fill' },
+                        { id: 'selected', label: 'Selected Classes', icon: 'bi-check2-square' },
+                        { id: 'individual', label: 'Single Class', icon: 'bi-person-badge-fill' },
+                      ] as const
+                    ).map((sc) => (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        className={`btn btn-sm flex-fill ${
+                          feeForm.scope === sc.id
+                            ? 'btn-primary shadow-sm fw-bold'
+                            : 'btn-outline-secondary border-0 text-dark'
+                        }`}
+                        style={{ fontSize: '0.8rem', padding: '0.35rem 0.5rem' }}
+                        onClick={() => setFeeForm({ ...feeForm, scope: sc.id })}
+                      >
+                        <i className={`bi ${sc.icon} me-1`} />
+                        {sc.label}
+                      </button>
                     ))}
-                  </select>
-                </FormField>
-                <FormField label="Academic Term">
-                  <select
-                    className="edu-select"
-                    value={feeForm.term_id}
-                    onChange={(e) => setFeeForm({ ...feeForm, term_id: e.target.value })}
-                    required
-                  >
-                    <option value="">-- Select Term --</option>
-                    {terms.map((t: any) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </FormField>
-                <FormField label="Fee Amount (ZMW)">
-                  <input
-                    type="number"
-                    step="0.01"
-                    className="edu-input"
-                    placeholder="e.g. 2500.00"
-                    value={feeForm.amount}
-                    onChange={(e) => setFeeForm({ ...feeForm, amount: e.target.value })}
-                    required
-                  />
-                </FormField>
-                <Button type="submit" variant="accent" className="w-100" icon="bi-check2-circle">
+                  </div>
+                </div>
+
+                {/* Conditional scope target fields */}
+                {feeForm.scope === 'all' && (
+                  <div className="p-2 mb-3 rounded bg-info-subtle border border-info-subtle text-info-emphasis small">
+                    <i className="bi bi-info-circle-fill me-1" />
+                    This fee will be created or updated for <strong>all {classes.length} active classes</strong> in your school.
+                  </div>
+                )}
+
+                {feeForm.scope === 'grade' && (
+                  <FormField label="Select Grade Group">
+                    <select
+                      className="edu-select"
+                      value={feeForm.grade_level}
+                      onChange={(e) => setFeeForm({ ...feeForm, grade_level: e.target.value })}
+                      required
+                    >
+                      <option value="">-- Choose Grade Level --</option>
+                      {Array.from(new Set(classes.map((c: any) => c.grade_level).filter(Boolean))).map(
+                        (g: any) => (
+                          <option key={g} value={g}>
+                            Grade {g} (
+                            {classes.filter((c: any) => c.grade_level === g).length} classes)
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </FormField>
+                )}
+
+                {feeForm.scope === 'selected' && (
+                  <div className="mb-3">
+                    <label className="edu-label">
+                      Select Target Classes ({feeForm.class_ids.length} selected)
+                    </label>
+                    <div
+                      className="border rounded p-2 bg-white"
+                      style={{ maxHeight: '140px', overflowY: 'auto' }}
+                    >
+                      {classes.map((c: any) => {
+                        const isChecked = feeForm.class_ids.includes(c.id);
+                        return (
+                          <div key={c.id} className="form-check form-check-inline m-1">
+                            <input
+                              className="form-check-input"
+                              type="checkbox"
+                              id={`fee_cls_${c.id}`}
+                              checked={isChecked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setFeeForm({ ...feeForm, class_ids: [...feeForm.class_ids, c.id] });
+                                } else {
+                                  setFeeForm({
+                                    ...feeForm,
+                                    class_ids: feeForm.class_ids.filter((id) => id !== c.id),
+                                  });
+                                }
+                              }}
+                            />
+                            <label className="form-check-label small" htmlFor={`fee_cls_${c.id}`}>
+                              {c.name}
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {feeForm.scope === 'individual' && (
+                  <FormField label="Specific Class">
+                    <select
+                      className="edu-select"
+                      value={feeForm.class_id}
+                      onChange={(e) => setFeeForm({ ...feeForm, class_id: e.target.value })}
+                      required
+                    >
+                      <option value="">-- Select Class --</option>
+                      {classes.map((c: any) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} {c.grade_level ? `(Grade ${c.grade_level})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </FormField>
+                )}
+
+                <div className="row g-2 mb-2">
+                  <div className="col-md-6">
+                    <FormField label="Fee Category">
+                      <select
+                        className="edu-select"
+                        value={feeForm.category}
+                        onChange={(e) => setFeeForm({ ...feeForm, category: e.target.value })}
+                      >
+                        <option value="Tuition">Tuition</option>
+                        <option value="Boarding">Boarding</option>
+                        <option value="Uniform">Uniform</option>
+                        <option value="Examination">Examination</option>
+                        <option value="PTA">PTA / Development</option>
+                        <option value="Activities">Activities / Sports</option>
+                        <option value="Other">Other Fee</option>
+                      </select>
+                    </FormField>
+                  </div>
+                  <div className="col-md-6">
+                    <FormField label="Academic Term">
+                      <select
+                        className="edu-select"
+                        value={feeForm.term_id}
+                        onChange={(e) => setFeeForm({ ...feeForm, term_id: e.target.value })}
+                        required
+                      >
+                        <option value="">-- Select Term --</option>
+                        {terms.map((t: any) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+
+                <div className="row g-2 mb-2">
+                  <div className="col-md-6">
+                    <FormField label="Fee Amount (ZMW)">
+                      <input
+                        type="number"
+                        step="0.01"
+                        className="edu-input"
+                        placeholder="e.g. 2500.00"
+                        value={feeForm.amount}
+                        onChange={(e) => setFeeForm({ ...feeForm, amount: e.target.value })}
+                        required
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-md-6">
+                    <FormField label="Payment Due Date (Optional)">
+                      <input
+                        type="date"
+                        className="edu-input"
+                        value={feeForm.due_date}
+                        onChange={(e) => setFeeForm({ ...feeForm, due_date: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                </div>
+
+                <Button type="submit" variant="accent" className="w-100 mt-2" icon="bi-check2-circle">
                   Save Fee Structure
                 </Button>
               </form>
 
               <hr className="my-4" />
-              <h6 className="fw-bold mb-2">Active Fee Structures</h6>
+              <div className="d-flex justify-content-between align-items-center mb-2">
+                <h6 className="fw-bold m-0">Active Fee Structures</h6>
+                <span className="badge bg-secondary-subtle text-dark border">{fees.length} active</span>
+              </div>
               <DataTable
                 rows={fees}
-                pageSize={5}
+                pageSize={6}
                 columns={[
-                  { header: 'Class', render: (f) => f.class_name },
+                  { header: 'Class', render: (f) => <span className="fw-bold">{f.class_name}</span> },
+                  {
+                    header: 'Category',
+                    render: (f) => (
+                      <span className="badge bg-primary-subtle text-primary border border-primary-subtle">
+                        {f.category || 'Tuition'}
+                      </span>
+                    ),
+                  },
                   { header: 'Term', render: (f) => f.term_name },
                   {
                     header: 'Amount',
                     render: (f) => (
-                      <span className="fw-bold">K{Number(f.amount || 0).toFixed(2)}</span>
+                      <span className="fw-bold text-success">K{Number(f.amount || 0).toFixed(2)}</span>
                     ),
                   },
                 ]}

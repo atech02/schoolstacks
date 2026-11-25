@@ -140,10 +140,17 @@ export const TeacherPortal: React.FC = () => {
           allow_edit: attIsEditing,
         }),
       });
-      setMessage(res.message);
+      setMessage(res.message || 'Daily attendance register successfully saved.');
       await loadAttendanceSheet(attClassId, attDate);
+      await loadOverview();
     } catch (err: any) {
-      setError(err.message);
+      if (err.code === 'ATTENDANCE_ALREADY_SAVED' || err.status === 409) {
+        setError(err.message || 'Daily attendance for this class and date has already been saved.');
+        setAttIsEditing(false);
+        await loadAttendanceSheet(attClassId, attDate);
+      } else {
+        setError(err.message);
+      }
     }
   };
 
@@ -256,12 +263,14 @@ export const TeacherPortal: React.FC = () => {
     fd.append('class_id', matClassId);
     fd.append('subject_id', matSubjId);
     fd.append('file', matFile);
+    setError(null);
+    setMessage(null);
     try {
       const res = await apiFetch('/api/teacher/materials', {
         method: 'POST',
         body: fd,
       });
-      setMessage(res.message);
+      setMessage(res.message || 'Study material uploaded successfully.');
       setMatTitle('');
       setMatDesc('');
       setMatFile(null);
@@ -272,6 +281,8 @@ export const TeacherPortal: React.FC = () => {
   };
 
   const handleArchiveMaterial = async (materialId: number, currentStatus: boolean) => {
+    setError(null);
+    setMessage(null);
     try {
       const res = await apiFetch(`/api/materials/${materialId}/archive`, {
         method: 'POST',
@@ -893,12 +904,16 @@ export const TeacherPortal: React.FC = () => {
 
               <div className="d-flex justify-content-end gap-2">
                 <Button
-                  variant="accent"
-                  icon="bi-check2-circle"
+                  variant={attInfo?.already_recorded && !attIsEditing ? 'secondary' : 'accent'}
+                  icon={attInfo?.already_recorded && !attIsEditing ? 'bi-lock-fill' : 'bi-check2-circle'}
                   disabled={!attIsEditing}
                   onClick={saveAttendance}
                 >
-                  {attInfo?.already_recorded ? 'Update Register Changes' : 'Save Daily Attendance'}
+                  {attInfo?.already_recorded
+                    ? attIsEditing
+                      ? 'Update Register Changes'
+                      : 'Attendance Already Saved'
+                    : 'Save Daily Attendance'}
                 </Button>
               </div>
             </>
