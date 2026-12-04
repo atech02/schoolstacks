@@ -1,10 +1,15 @@
 export interface UserInfo {
   id: number;
   username: string;
+  full_name?: string;
+  identifier?: string;
   email: string | null;
+  phone?: string | null;
   role: 'superadmin' | 'admin' | 'teacher' | 'student' | 'parent';
   school_id: number | null;
+  school_name?: string | null;
   student_id: number | null;
+  account_status?: string;
   is_verified: boolean;
   must_change_password?: boolean;
 }

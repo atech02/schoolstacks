@@ -869,3 +869,64 @@ class SubjectAttendance(db.Model):
     )
 
 
+class AttendanceSession(db.Model):
+    """
+    Authoritative daily class attendance session lock.
+    Guarantees at the database level (UniqueConstraint on school_id, class_id, date)
+    that a daily register can only be submitted once per class per date, even under
+    simultaneous concurrent requests.
+    """
+    __tablename__ = "attendance_sessions"
+
+    id                  = db.Column(db.Integer, primary_key=True)
+    school_id           = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    class_id            = db.Column(db.Integer, db.ForeignKey("classes.id"), nullable=False, index=True)
+    date                = db.Column(db.Date, nullable=False, index=True)
+    academic_year_id    = db.Column(db.Integer, db.ForeignKey("academic_years.id"), nullable=True)
+    term_id             = db.Column(db.Integer, db.ForeignKey("terms.id"), nullable=True)
+    recorded_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    present_count       = db.Column(db.Integer, default=0)
+    absent_count        = db.Column(db.Integer, default=0)
+    total_students      = db.Column(db.Integer, default=0)
+    created_at          = db.Column(db.DateTime, default=utc_now)
+    updated_at          = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "class_id", "date", name="uq_attendance_session_school_class_date"),
+    )
+
+    school_class = db.relationship("SchoolClass")
+    recorded_by  = db.relationship("User", foreign_keys=[recorded_by_user_id])
+
+
+class ClassroomNote(db.Model):
+    """
+    Dedicated teacher-authored classroom learning notes, separate from Assignments
+    and general Study Materials. Owned strictly by the authoring teacher (teacher_id),
+    and visible to students/parents enrolled in the assigned class when published.
+    """
+    __tablename__ = "classroom_notes"
+
+    id               = db.Column(db.Integer, primary_key=True)
+    school_id        = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    teacher_id       = db.Column(db.Integer, db.ForeignKey("teachers.id"), nullable=True, index=True)
+    created_by_id    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    class_id         = db.Column(db.Integer, db.ForeignKey("classes.id"), nullable=False, index=True)
+    subject_id       = db.Column(db.Integer, db.ForeignKey("subjects.id"), nullable=False, index=True)
+    title            = db.Column(db.String(150), nullable=False)
+    description      = db.Column(db.Text, nullable=True)
+    topic            = db.Column(db.String(150), nullable=True)
+    attachment_path  = db.Column(db.String(300), nullable=True)
+    attachment_name  = db.Column(db.String(255), nullable=True)
+    attachment_type  = db.Column(db.String(50), nullable=True)
+    file_size        = db.Column(db.Integer, nullable=True)
+    publication_date = db.Column(db.Date, nullable=True)
+    is_published     = db.Column(db.Boolean, default=True, nullable=False)
+    is_archived      = db.Column(db.Boolean, default=False, nullable=False)
+    created_at       = db.Column(db.DateTime, default=utc_now)
+    updated_at       = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    school_class = db.relationship("SchoolClass")
+    subject      = db.relationship("Subject")
+    teacher      = db.relationship("Teacher")
+    created_by   = db.relationship("User", foreign_keys=[created_by_id])

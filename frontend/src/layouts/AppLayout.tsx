@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { apiFetch } from '../services/api';
 import { Badge, Button, Modal } from '../components/ui';
@@ -33,9 +33,57 @@ export const AppLayout: React.FC<{
     }
   });
   const [notifOpen, setNotifOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const [notifications, setNotifications] = useState<
     Array<{ id: number; message: string; type: string; is_read: boolean; created_at: string }>
   >([]);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [profileMenuOpen]);
+
+  const roleDisplayName = React.useMemo(() => {
+    switch (user?.role) {
+      case 'superadmin':
+        return 'Platform Superadmin';
+      case 'admin':
+        return 'School Admin';
+      case 'teacher':
+        return 'Staff / Teacher';
+      case 'student':
+        return 'Student';
+      case 'parent':
+        return 'Parent / Guardian';
+      default:
+        return user?.role || 'User';
+    }
+  }, [user?.role]);
+
+  const displayName = user?.full_name || user?.username || 'User';
+  const avatarInitials = React.useMemo(() => {
+    const parts = displayName.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return displayName.slice(0, 2).toUpperCase() || 'U';
+  }, [displayName]);
+  const showSubscriptionBadge = user?.role === 'admin' || user?.role === 'superadmin';
 
   const toggleSidebarCollapse = () => {
     setIsCollapsed((prev) => {
@@ -126,16 +174,19 @@ export const AppLayout: React.FC<{
               <span style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-cool-gray)' }}>
                 /s/{school.subdomain}
               </span>
-              <span
-                className="px-2 py-0 rounded-pill fw-bold text-uppercase"
-                style={{
-                  fontSize: '11px',
-                  background: 'var(--color-mustard)',
-                  color: 'var(--color-strong-blue)',
-                }}
-              >
-                {school.plan}
-              </span>
+              {showSubscriptionBadge && (
+                <span
+                  className="px-2 py-0 rounded-pill fw-bold text-uppercase"
+                  data-testid="sidebar-plan-badge"
+                  style={{
+                    fontSize: '11px',
+                    background: 'var(--color-mustard)',
+                    color: 'var(--color-strong-blue)',
+                  }}
+                >
+                  {school.plan}
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -230,17 +281,13 @@ export const AppLayout: React.FC<{
             <div>
               <div className="text-muted d-none d-sm-flex align-items-center gap-2" style={{ fontSize: 'var(--font-size-xs)' }}>
                 <span>{school ? school.name : 'Platform Administration'}</span>
-                <span>&bull;</span>
-                <span className="badge bg-light text-primary border text-capitalize px-1.5 py-0.5">
-                  {user?.role}
-                </span>
                 <span className="d-none d-md-inline">&bull;</span>
                 <span className="d-none d-md-inline text-secondary">
                   <i className="bi bi-calendar-event me-1" />
                   {formattedDate}
                 </span>
               </div>
-              <h1 className="fw-bold mb-0" style={{ color: 'var(--color-strong-blue)', fontSize: '1.35rem' }}>
+              <h1 className="fw-bold mb-0" style={{ color: 'var(--color-strong-blue)', fontSize: '1.25rem' }}>
                 {title}
               </h1>
             </div>
@@ -269,38 +316,159 @@ export const AppLayout: React.FC<{
               )}
             </button>
 
-            <div
-              className="d-flex align-items-center gap-2 px-2.5 py-1 rounded-pill"
-              style={{
-                background: '#FFFFFF',
-                border: '1px solid var(--color-border)',
-                boxShadow: '0 2px 6px rgba(0,0,0,0.03)',
-              }}
-            >
-              <span
-                className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold"
+            {/* Interactive Global Profile Button & Popover */}
+            <div className="position-relative" ref={profileMenuRef}>
+              <button
+                type="button"
+                className="d-flex align-items-center gap-2 px-2 py-1 rounded-pill border bg-white"
+                onClick={() => setProfileMenuOpen((prev) => !prev)}
+                aria-expanded={profileMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Open account profile menu"
                 style={{
-                  width: 32,
-                  height: 32,
-                  background: 'var(--color-strong-blue)',
-                  color: 'var(--color-mustard)',
-                  fontSize: 'var(--font-size-xs)',
-                  border: '1.5px solid rgba(255, 184, 0, 0.4)',
+                  borderColor: profileMenuOpen ? 'var(--color-strong-blue)' : 'var(--color-border)',
+                  boxShadow: profileMenuOpen ? '0 4px 12px rgba(0,37,131,0.14)' : '0 2px 6px rgba(0,0,0,0.04)',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
                 }}
               >
-                {user?.username?.slice(0, 2).toUpperCase() || 'U'}
-              </span>
-              <div className="d-none d-md-block text-start pe-1">
-                <div
-                  className="fw-semibold lh-1"
-                  style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-strong-blue)' }}
+                <span
+                  className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
+                  style={{
+                    width: 34,
+                    height: 34,
+                    background: 'var(--color-strong-blue)',
+                    color: 'var(--color-mustard)',
+                    fontSize: 'var(--font-size-xs)',
+                    border: '2px solid rgba(255, 184, 0, 0.55)',
+                  }}
                 >
-                  {user?.username}
+                  {avatarInitials}
+                </span>
+                <div className="d-none d-md-block text-start pe-1">
+                  <div
+                    className="fw-semibold lh-1 text-truncate"
+                    style={{ fontSize: 'var(--font-size-sm)', color: 'var(--color-strong-blue)', maxWidth: 140 }}
+                  >
+                    {displayName}
+                  </div>
+                  <div className="text-muted mt-1" style={{ fontSize: '11px' }}>
+                    {roleDisplayName}
+                  </div>
                 </div>
-                <div className="text-muted text-capitalize mt-1" style={{ fontSize: '11px' }}>
-                  {user?.role}
+                <i
+                  className={`bi bi-chevron-${profileMenuOpen ? 'up' : 'down'} small text-muted d-none d-sm-inline pe-1`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              {profileMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Account Profile Menu"
+                  className="position-absolute end-0 mt-2 rounded-3 bg-white border shadow-lg overflow-hidden"
+                  style={{ width: 290, maxWidth: 'calc(100vw - 24px)', zIndex: 1080 }}
+                >
+                  <div
+                    className="p-3"
+                    style={{
+                      background: 'linear-gradient(135deg, #002583 0%, #0A38B0 100%)',
+                      color: '#FFFFFF',
+                    }}
+                  >
+                    <div className="d-flex align-items-center gap-2.5">
+                      <span
+                        className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
+                        style={{
+                          width: 42,
+                          height: 42,
+                          background: 'rgba(255, 184, 0, 0.2)',
+                          color: '#FFB800',
+                          border: '1.5px solid #FFB800',
+                          fontSize: '0.9rem',
+                        }}
+                      >
+                        {avatarInitials}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="fw-bold text-truncate" style={{ fontSize: '0.95rem' }}>
+                          {displayName}
+                        </div>
+                        <div className="small opacity-75 text-truncate">{roleDisplayName}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3 border-bottom small">
+                    {user?.email && (
+                      <div className="d-flex justify-content-between gap-2 py-1">
+                        <span className="text-muted">Email</span>
+                        <span className="fw-medium text-dark text-truncate">{user.email}</span>
+                      </div>
+                    )}
+                    <div className="d-flex justify-content-between gap-2 py-1">
+                      <span className="text-muted">
+                        {user?.role === 'student' ? 'Admission No' : user?.role === 'teacher' ? 'Staff ID' : 'Username'}
+                      </span>
+                      <span className="fw-medium text-dark text-truncate">
+                        {user?.identifier || user?.username}
+                      </span>
+                    </div>
+                    <div className="d-flex justify-content-between gap-2 py-1">
+                      <span className="text-muted">School</span>
+                      <span className="fw-medium text-dark text-truncate">
+                        {school?.name || user?.school_name || 'SchoolStacks Platform'}
+                      </span>
+                    </div>
+                    <div className="d-flex justify-content-between align-items-center gap-2 py-1">
+                      <span className="text-muted">Status</span>
+                      <Badge variant={user?.account_status === 'inactive' ? 'danger' : 'success'}>
+                        {user?.account_status || 'Active'}
+                      </Badge>
+                    </div>
+                  </div>
+
+                  <div className="p-2 d-flex flex-column gap-1">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="btn btn-sm text-start d-flex align-items-center gap-2 px-2.5 py-2 rounded-2 text-dark"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        setProfileModalOpen(true);
+                      }}
+                    >
+                      <i className="bi bi-person-badge text-primary" />
+                      <span>View Profile</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="btn btn-sm text-start d-flex align-items-center gap-2 px-2.5 py-2 rounded-2 text-dark"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        navigate('/change-password');
+                      }}
+                    >
+                      <i className="bi bi-shield-lock text-primary" />
+                      <span>Change Password</span>
+                    </button>
+                    <hr className="my-1" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="btn btn-sm text-start d-flex align-items-center gap-2 px-2.5 py-2 rounded-2 text-danger fw-semibold"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        handleLogout();
+                      }}
+                    >
+                      <i className="bi bi-box-arrow-right" />
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>
         </header>
@@ -407,6 +575,101 @@ export const AppLayout: React.FC<{
             ))}
           </div>
         )}
+      </Modal>
+      {/* Account Profile Modal */}
+      <Modal
+        open={profileModalOpen}
+        title="My Account Profile"
+        onClose={() => setProfileModalOpen(false)}
+      >
+        <div className="d-flex align-items-center gap-3 p-3 rounded-3 mb-3" style={{ background: '#F5F7FB', border: '1px solid var(--color-border)' }}>
+          <span
+            className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
+            style={{
+              width: 56,
+              height: 56,
+              background: 'var(--color-strong-blue)',
+              color: 'var(--color-mustard)',
+              fontSize: '1.15rem',
+              border: '2px solid var(--color-mustard)',
+            }}
+          >
+            {avatarInitials}
+          </span>
+          <div className="min-w-0">
+            <h5 className="fw-bold mb-0 text-truncate" style={{ color: 'var(--color-strong-blue)' }}>
+              {displayName}
+            </h5>
+            <div className="small text-muted">{roleDisplayName}</div>
+            <div className="mt-1">
+              <Badge variant={user?.account_status === 'inactive' ? 'danger' : 'success'}>
+                {user?.account_status || 'Active'}
+              </Badge>
+            </div>
+          </div>
+        </div>
+
+        <div className="d-flex flex-column gap-2 small mb-4">
+          <div className="d-flex justify-content-between py-2 border-bottom">
+            <span className="text-muted">Full Name</span>
+            <span className="fw-semibold text-dark">{displayName}</span>
+          </div>
+          <div className="d-flex justify-content-between py-2 border-bottom">
+            <span className="text-muted">Role</span>
+            <span className="fw-semibold text-dark">{roleDisplayName}</span>
+          </div>
+          <div className="d-flex justify-content-between py-2 border-bottom">
+            <span className="text-muted">
+              {user?.role === 'student' ? 'Admission Number' : user?.role === 'teacher' ? 'Staff Number' : 'Username'}
+            </span>
+            <span className="fw-semibold text-dark">{user?.identifier || user?.username}</span>
+          </div>
+          {user?.email && (
+            <div className="d-flex justify-content-between py-2 border-bottom">
+              <span className="text-muted">Email Address</span>
+              <span className="fw-semibold text-dark">{user.email}</span>
+            </div>
+          )}
+          {user?.phone && (
+            <div className="d-flex justify-content-between py-2 border-bottom">
+              <span className="text-muted">Phone Number</span>
+              <span className="fw-semibold text-dark">{user.phone}</span>
+            </div>
+          )}
+          <div className="d-flex justify-content-between py-2 border-bottom">
+            <span className="text-muted">School / Workspace</span>
+            <span className="fw-semibold text-dark">{school?.name || user?.school_name || 'SchoolStacks Platform'}</span>
+          </div>
+          {showSubscriptionBadge && school?.plan && (
+            <div className="d-flex justify-content-between py-2 border-bottom">
+              <span className="text-muted">Subscription Plan</span>
+              <Badge variant="mustard">{school.plan.toUpperCase()}</Badge>
+            </div>
+          )}
+        </div>
+
+        <div className="d-flex justify-content-end gap-2">
+          <Button
+            variant="outline"
+            icon="bi-shield-lock"
+            onClick={() => {
+              setProfileModalOpen(false);
+              navigate('/change-password');
+            }}
+          >
+            Change Password
+          </Button>
+          <Button
+            variant="danger"
+            icon="bi-box-arrow-right"
+            onClick={() => {
+              setProfileModalOpen(false);
+              handleLogout();
+            }}
+          >
+            Sign Out
+          </Button>
+        </div>
       </Modal>
     </div>
   );

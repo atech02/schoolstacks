@@ -115,7 +115,17 @@ REQUIRED_COLUMNS = {
 
 
 def ensure_schema_columns(db):
-    """Add missing columns to existing tables safely without destructive operations."""
+    """Add missing tables/columns to existing databases safely without destructive operations."""
+    try:
+        from models import AttendanceSession, ClassroomNote
+        db.Model.metadata.create_all(
+            db.engine,
+            tables=[AttendanceSession.__table__, ClassroomNote.__table__],
+            checkfirst=True,
+        )
+    except Exception as exc:
+        logger.warning("Could not ensure new Phase 3 tables: %s", exc)
+
     try:
         inspector = inspect(db.engine)
         existing_tables = set(inspector.get_table_names())
@@ -172,12 +182,5 @@ def ensure_schema_columns(db):
             db.session.rollback()
             logger.debug("Could not backfill result status: %s", exc)
 
-    # Keep alembic_version in sync if the table exists
-    if "alembic_version" in existing_tables:
-        try:
-            db.session.execute(text("DELETE FROM alembic_version"))
-            db.session.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0005_schools_currency_and_schema_sync')"))
-            db.session.commit()
-        except Exception as exc:
-            db.session.rollback()
-            logger.debug("Could not sync alembic_version: %s", exc)
+    # NOTE: Do NOT modify or overwrite alembic_version during application startup.
+    # Alembic revision state is managed exclusively by `flask db upgrade`.

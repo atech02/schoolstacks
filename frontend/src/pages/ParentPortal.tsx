@@ -15,32 +15,38 @@ import {
   StatCard,
 } from '../components/ui';
 import {
-  DashboardHeader,
   StatisticCard as ModernStatCard,
   DonutChart,
-  QuickActionGrid,
 } from '../components/dashboard';
+import { getDeadlineStatus } from '../utils/deadlines';
 
 const PARENT_NAV: NavItem[] = [
-  { id: 'overview', label: 'Children Overview', icon: 'bi-people-fill', section: 'FAMILY PORTAL' },
-  { id: 'results', label: 'Exam Results & Reports', icon: 'bi-award-fill', section: 'STUDENT PROGRESS' },
-  { id: 'attendance', label: 'Attendance History', icon: 'bi-calendar-check-fill', section: 'STUDENT PROGRESS' },
-  { id: 'timetable', label: 'Child Timetable', icon: 'bi-calendar3-week', section: 'STUDENT PROGRESS' },
-  { id: 'exams', label: 'Examination Schedule', icon: 'bi-calendar-event-fill', section: 'STUDENT PROGRESS' },
-  { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill', section: 'STUDENT PROGRESS' },
-  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'STUDENT PROGRESS' },
-  { id: 'fees', label: 'Pay School Fees', icon: 'bi-credit-card-2-front-fill', section: 'FINANCE' },
+  { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
+  { id: 'children', label: 'My Children', icon: 'bi-people-fill', section: 'OVERVIEW' },
+  { id: 'attendance', label: 'Attendance History', icon: 'bi-calendar-check-fill', section: 'ACADEMICS' },
+  { id: 'results', label: 'Results & Report Cards', icon: 'bi-award-fill', section: 'ACADEMICS' },
+  { id: 'exams', label: 'Examination Schedule', icon: 'bi-calendar-event-fill', section: 'ACADEMICS' },
+  { id: 'timetable', label: 'Child Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill', section: 'LEARNING' },
+  { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
+  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'LEARNING' },
+  { id: 'fees', label: 'Fees & Payments', icon: 'bi-credit-card-2-front-fill', section: 'FINANCE' },
   { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
+  { id: 'notifications', label: 'Notifications', icon: 'bi-bell-fill', section: 'COMMUNICATION' },
+  { id: 'profile', label: 'Profile & Settings', icon: 'bi-person-gear', section: 'ACCOUNT' },
 ];
 
 export const ParentPortal: React.FC = () => {
   const navigate = useNavigate();
-  const { user, school } = useAuth();
-  const [activeTab, setActiveTab] = useState('overview');
+  const { user, school, refreshBootstrap } = useAuth();
+  const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
   const [selectedChildId, setSelectedChildId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notesSearch, setNotesSearch] = useState('');
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [loadingNotifs, setLoadingNotifs] = useState(false);
 
   // Fee Checkout Modal
   const [checkoutItem, setCheckoutItem] = useState<{
@@ -61,19 +67,40 @@ export const ParentPortal: React.FC = () => {
       const res = await apiFetch('/api/parent/overview');
       setData(res);
       if (res.parent?.phone) setPayPhone(res.parent.phone);
-      if (res.children?.[0] && !selectedChildId) {
-        setSelectedChildId(res.children[0].id);
+      if (res.children?.[0]) {
+        setSelectedChildId((prev) => prev ?? res.children[0].id);
       }
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [selectedChildId]);
+  }, []);
+
+  const loadNotifications = useCallback(async () => {
+    setLoadingNotifs(true);
+    try {
+      const res = await apiFetch<{ notifications: any[] }>('/api/notifications');
+      setNotifications(res.notifications || []);
+    } catch {
+      setNotifications([]);
+    } finally {
+      setLoadingNotifs(false);
+    }
+  }, []);
 
   useEffect(() => {
     loadOverview();
-  }, [loadOverview]);
+    loadNotifications();
+  }, [loadOverview, loadNotifications]);
+
+  const markNotificationRead = async (id: number) => {
+    try {
+      await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
+      await refreshBootstrap();
+    } catch {}
+  };
 
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,24 +129,68 @@ export const ParentPortal: React.FC = () => {
 
   if (loading) return <LoadingState message="Loading Parent Portal..." />;
 
-  const children = data?.children || [];
-  const child = children.find((c: any) => c.id === selectedChildId) || children[0];
-  const announcements = data?.announcements || [];
+  const children: any[] = data?.children || [];
+  const child = children.find((c: any) => c.id === selectedChildId) || children[0] || null;
+  const announcements: any[] = data?.announcements || [];
+
+  const childFeeTotal = (child?.fee_balances || []).reduce(
+    (sum: number, b: any) => sum + Number(b.balance || 0),
+    0
+  );
+  const childResults: any[] = child?.results || [];
+  const childAvgMarks =
+    childResults.length > 0
+      ? Math.round(
+          childResults.reduce((acc: number, r: any) => acc + Number(r.marks || 0), 0) /
+            childResults.length
+        )
+      : null;
+  const childNotes: any[] = child?.classroom_notes || [];
+  const childAssignments: any[] = child?.assignments || [];
+  const childMaterials: any[] = child?.materials || [];
+  const childExams: any[] = child?.exams || [];
+  const childAttendance: any[] = child?.attendance || [];
+  const childAttStats = child?.attendance_stats || { present: 0, absent: 0, total: 0, rate: 100 };
+  const childTimetable: any[] = child?.timetable || [];
+  const childPayments: any[] = child?.payments || [];
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+  const filteredNotes = childNotes.filter((n: any) => {
+    const q = notesSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (n.title || '').toLowerCase().includes(q) ||
+      (n.subject_name || '').toLowerCase().includes(q) ||
+      (n.topic || '').toLowerCase().includes(q) ||
+      (n.teacher_name || '').toLowerCase().includes(q)
+    );
+  });
+
+  const activeNavMeta = PARENT_NAV.find((n) => n.id === activeTab) || PARENT_NAV[0];
 
   return (
     <AppLayout
-      title={`Parent Portal — ${data?.parent?.first_name || ''} ${data?.parent?.last_name || ''}`}
-      subtitle="Monitor your child's attendance, assignments, exam schedule, academic grades, and pay fees online"
-      navItems={PARENT_NAV}
+      title={activeNavMeta.label}
+      subtitle={
+        child
+          ? `${child.first_name} ${child.last_name} • ${child.class_name} • ${school?.name || child.school_name || 'SchoolStacks'}`
+          : 'Family Portal'
+      }
+      navItems={PARENT_NAV.map((item) =>
+        item.id === 'notifications' && unreadCount > 0 ? { ...item, badge: unreadCount } : item
+      )}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       actions={
         children.length > 1 ? (
-          <div className="d-flex align-items-center gap-2">
-            <label className="text-white small fw-bold mb-0 d-none d-sm-inline">Switch Child:</label>
+          <div className="d-flex align-items-center gap-2 w-100 w-sm-auto">
+            <label htmlFor="parent-child-selector" className="small fw-semibold text-muted mb-0 text-nowrap">
+              Child:
+            </label>
             <select
+              id="parent-child-selector"
               className="edu-select py-1"
-              style={{ minWidth: 200 }}
+              style={{ minWidth: 190 }}
               value={child?.id || ''}
               onChange={(e) => setSelectedChildId(Number(e.target.value))}
             >
@@ -135,359 +206,539 @@ export const ParentPortal: React.FC = () => {
     >
       <AlertBanner variant="danger" message={error} onDismiss={() => setError(null)} />
 
-      {!child ? (
+      {!child && activeTab !== 'profile' && activeTab !== 'notifications' && activeTab !== 'announcements' ? (
         <Card title="No Linked Student Found">
           <div className="p-4 text-center">
             <i className="bi bi-people text-muted fs-1 mb-3 d-block" />
             <h5 className="fw-bold text-primary">No Student Profile Linked</h5>
             <p className="text-muted small mx-auto" style={{ maxWidth: 500 }}>
-              Your parent account is registered with username <strong>{data?.parent?.username || 'parent'}</strong> and phone <strong>{data?.parent?.phone || 'on file'}</strong>.
-              Please ask your child&apos;s school administrator to link your account to your child&apos;s admission number in the school admin portal.
+              Your parent account is registered with username{' '}
+              <strong>{data?.parent?.username || user?.username || 'parent'}</strong>. Please ask your
+              child&apos;s school administrator to link your account to your child&apos;s admission number.
             </p>
           </div>
         </Card>
       ) : (
         <>
-          <DashboardHeader
-            title="Guardian & Family Portal"
-            userName={data?.parent?.first_name ? `${data.parent.first_name} ${data.parent.last_name}` : user?.username || 'Parent'}
-            userRole="Guardian Portal"
-            schoolName={school?.name || child.school_name || 'SchoolStacks Academy'}
-            academicTerm={child.terms?.[0]?.name || 'Term 1'}
-            academicYear="2026"
-            badgeText={`Viewing: ${child.first_name} ${child.last_name}`}
-            badgeVariant="gold"
-            quickStats={[
-              {
-                label: 'Class',
-                value: child.class_name,
-                icon: 'bi-door-open',
-              },
-              {
-                label: 'Tuition Balance',
-                value: `K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(0)}`,
-                icon: 'bi-wallet2',
-              },
-              {
-                label: 'Enrolled Children',
-                value: children.length,
-                icon: 'bi-people',
-              },
-            ]}
-            actions={
-              Number(child.fee_balances?.[0]?.balance || 0) > 0 ? (
-                <Button
-                  size="sm"
-                  variant="accent"
-                  icon="bi-phone"
-                  onClick={() => {
-                    const b = child.fee_balances?.[0];
-                    if (b) {
-                      setCheckoutItem({
-                        studentId: child.id,
-                        studentName: `${child.first_name} ${child.last_name}`,
-                        termId: b.term_id,
-                        termName: b.term_name,
-                        balance: b.balance,
-                      });
-                      setPayAmount(String(b.balance));
+          {/* ══ 1. COMPACT DASHBOARD OVERVIEW ══ */}
+          {activeTab === 'dashboard' && child && (
+            <>
+              {/* Compact Welcome & Child Context Bar */}
+              <div
+                className="rounded-4 p-3 p-md-4 mb-4 text-white position-relative overflow-hidden"
+                style={{
+                  background: 'linear-gradient(135deg, #002583 0%, #0D3AA9 65%, #1947C2 100%)',
+                  boxShadow: '0 8px 24px rgba(0, 37, 131, 0.16)',
+                }}
+              >
+                <div className="d-flex flex-column flex-md-row align-items-start align-items-md-center justify-content-between gap-3">
+                  <div>
+                    <div className="d-flex flex-wrap align-items-center gap-2 mb-2">
+                      <span
+                        className="px-2.5 py-0.5 rounded-pill small fw-semibold"
+                        style={{ background: 'rgba(255,255,255,0.16)', fontSize: '12px' }}
+                      >
+                        <i className="bi bi-buildings-fill me-1" />
+                        {school?.name || child.school_name || 'SchoolStacks'}
+                      </span>
+                      <span
+                        className="px-2.5 py-0.5 rounded-pill small fw-semibold"
+                        style={{ background: 'rgba(255, 184, 0, 0.22)', color: '#FFD866', fontSize: '12px' }}
+                      >
+                        <i className="bi bi-calendar3 me-1" />
+                        {child.active_term?.name || child.terms?.[0]?.name || 'Current Term'} (
+                        {child.active_term?.academic_year || new Date().getFullYear()})
+                      </span>
+                    </div>
+                    <h2 className="h4 fw-bold text-white mb-1">
+                      Welcome back, {data?.parent?.first_name || user?.full_name || 'Parent'}
+                    </h2>
+                    <div className="small opacity-90">
+                      Viewing <strong>{child.first_name} {child.last_name}</strong> &bull;{' '}
+                      <span>{child.class_name}</span> &bull;{' '}
+                      <span>Adm: {child.admission_no}</span>
+                    </div>
+                  </div>
+                  <div className="d-flex flex-wrap gap-2">
+                    {childFeeTotal > 0 && (
+                      <Button
+                        size="sm"
+                        variant="accent"
+                        icon="bi-credit-card-2-front"
+                        onClick={() => setActiveTab('fees')}
+                      >
+                        Pay Fees (K{childFeeTotal.toFixed(0)})
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="bi-award"
+                      onClick={() => setActiveTab('results')}
+                      style={{ color: '#FFFFFF', borderColor: 'rgba(255,255,255,0.45)' }}
+                    >
+                      Report Cards
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Compact 4-Card Summary Grid (2x2 on mobile/tablet, 4x1 on desktop) */}
+              <div className="row g-3 mb-4">
+                <div className="col-6 col-xl-3">
+                  <ModernStatCard
+                    icon="bi-calendar2-check-fill"
+                    label="Attendance"
+                    value={`${childAttStats.rate ?? 100}%`}
+                    variant="emerald"
+                    trend={{
+                      text: `${childAttStats.present}/${childAttStats.total} Days Present`,
+                      positive: (childAttStats.rate ?? 100) >= 80,
+                    }}
+                    onClick={() => setActiveTab('attendance')}
+                  />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <ModernStatCard
+                    icon="bi-award-fill"
+                    label="Academic Average"
+                    value={childAvgMarks !== null ? `${childAvgMarks}%` : '—'}
+                    variant="blue"
+                    trend={{
+                      text: `${childResults.length} Published Result${childResults.length === 1 ? '' : 's'}`,
+                      positive: childAvgMarks === null || childAvgMarks >= 50,
+                    }}
+                    onClick={() => setActiveTab('results')}
+                  />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <ModernStatCard
+                    icon="bi-wallet2"
+                    label="Fee Balance"
+                    value={`K${childFeeTotal.toFixed(0)}`}
+                    variant={childFeeTotal > 0 ? 'rose' : 'emerald'}
+                    trend={{
+                      text: childFeeTotal > 0 ? 'Balance Outstanding' : 'Fees Cleared',
+                      positive: childFeeTotal <= 0,
+                    }}
+                    onClick={() => setActiveTab('fees')}
+                  />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <ModernStatCard
+                    icon="bi-journal-bookmark-fill"
+                    label="Classroom Notes"
+                    value={childNotes.length}
+                    variant="purple"
+                    trend={{
+                      text: `${childAssignments.length} Active Assignment${childAssignments.length === 1 ? '' : 's'}`,
+                      positive: true,
+                    }}
+                    onClick={() => setActiveTab('notes')}
+                  />
+                </div>
+              </div>
+
+              {/* Compact Overview Summary Panels (Top 3 items each + View Details) */}
+              <div className="row g-3 mb-4">
+                {/* Recent Assignments */}
+                <div className="col-lg-6">
+                  <Card
+                    title="Recent Assignments"
+                    subtitle={`Homework assigned to ${child.class_name}`}
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => setActiveTab('assignments')}>
+                        View Details
+                      </Button>
                     }
-                  }}
-                >
-                  Pay Child Fees
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  icon="bi-award"
-                  onClick={() => setActiveTab('results')}
-                >
-                  View Reports
-                </Button>
-              )
-            }
-          />
-
-          {/* Child Switcher Pills (If multiple children linked) */}
-          {children.length > 1 && (
-            <div className="card border-0 mb-4 bg-white shadow-sm p-2 rounded-3">
-              <div className="d-flex align-items-center gap-2 flex-wrap">
-                <span className="small fw-bold text-muted ps-2">Select Student:</span>
-                {children.map((c: any) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`btn btn-sm rounded-pill fw-semibold ${
-                      child.id === c.id
-                        ? 'btn-primary px-3 shadow-sm'
-                        : 'btn-outline-secondary px-3 border-0'
-                    }`}
-                    onClick={() => setSelectedChildId(c.id)}
                   >
-                    <i className="bi bi-person-fill me-1" />
-                    {c.first_name} ({c.class_name})
-                  </button>
-                ))}
+                    {childAssignments.length === 0 ? (
+                      <div className="text-muted small py-3 text-center">No assignments posted yet.</div>
+                    ) : (
+                      <div className="d-flex flex-column gap-2">
+                        {childAssignments.slice(0, 3).map((a: any) => {
+                          const dl = getDeadlineStatus(a.deadline);
+                          return (
+                            <div
+                              key={a.id}
+                              className="p-2.5 rounded-3 border bg-light d-flex justify-content-between align-items-start gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="fw-semibold text-dark text-truncate">{a.title}</div>
+                                <div className="small text-muted">
+                                  {a.subject_name} &bull; {a.teacher_name || 'School Staff'}
+                                </div>
+                              </div>
+                              <Badge variant={dl.variant}>{dl.statusText}</Badge>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </Card>
+                </div>
+
+                {/* Recent Classroom Notes */}
+                <div className="col-lg-6">
+                  <Card
+                    title="Recent Classroom Notes"
+                    subtitle="Latest lesson notes from subject teachers"
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => setActiveTab('notes')}>
+                        View Details
+                      </Button>
+                    }
+                  >
+                    {childNotes.length === 0 ? (
+                      <div className="text-muted small py-3 text-center">No classroom notes uploaded yet.</div>
+                    ) : (
+                      <div className="d-flex flex-column gap-2">
+                        {childNotes.slice(0, 3).map((n: any) => (
+                          <div
+                            key={n.id}
+                            className="p-2.5 rounded-3 border bg-light d-flex justify-content-between align-items-center gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="fw-semibold text-dark text-truncate">{n.title}</div>
+                              <div className="small text-muted">
+                                {n.subject_name} &bull; {n.teacher_name || 'School Staff'}
+                              </div>
+                            </div>
+                            {n.has_attachment && (
+                              <a
+                                href={`/api/notes/${n.id}/download`}
+                                className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none flex-shrink-0"
+                              >
+                                <i className="bi bi-download" />
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+                </div>
               </div>
+
+              <div className="row g-3">
+                {/* Upcoming Examinations */}
+                <div className="col-lg-4">
+                  <Card
+                    title="Upcoming Exams"
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => setActiveTab('exams')}>
+                        View Details
+                      </Button>
+                    }
+                  >
+                    {childExams.length === 0 ? (
+                      <div className="text-muted small py-3 text-center">No examinations scheduled.</div>
+                    ) : (
+                      <div className="d-flex flex-column gap-2">
+                        {childExams.slice(0, 3).map((ex: any) => (
+                          <div key={ex.id} className="p-2.5 rounded-3 border bg-light small">
+                            <div className="fw-bold text-dark">{ex.name}</div>
+                            <div className="text-muted">
+                              {ex.start_date || ex.date || 'TBA'} {ex.venue ? `• ${ex.venue}` : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+                </div>
+
+                {/* Recent Announcements */}
+                <div className="col-lg-4">
+                  <Card
+                    title="School Announcements"
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => setActiveTab('announcements')}>
+                        View Details
+                      </Button>
+                    }
+                  >
+                    {announcements.length === 0 ? (
+                      <div className="text-muted small py-3 text-center">No recent announcements.</div>
+                    ) : (
+                      <div className="d-flex flex-column gap-2">
+                        {announcements.slice(0, 3).map((ann: any) => (
+                          <div key={ann.id} className="p-2.5 rounded-3 border bg-light small">
+                            <div className="fw-bold text-dark text-truncate">{ann.title}</div>
+                            <div className="text-muted text-truncate">{ann.message}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+                </div>
+
+                {/* Important Notifications */}
+                <div className="col-lg-4">
+                  <Card
+                    title="Notifications"
+                    actions={
+                      <Button size="sm" variant="outline" onClick={() => setActiveTab('notifications')}>
+                        View Details
+                      </Button>
+                    }
+                  >
+                    {notifications.length === 0 ? (
+                      <div className="text-muted small py-3 text-center">You&apos;re all caught up.</div>
+                    ) : (
+                      <div className="d-flex flex-column gap-2">
+                        {notifications.slice(0, 3).map((n: any) => (
+                          <div
+                            key={n.id}
+                            className="p-2.5 rounded-3 border small"
+                            style={{
+                              background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)',
+                            }}
+                          >
+                            <div className="fw-medium text-dark">{n.message}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ══ 2. MY CHILDREN ══ */}
+          {activeTab === 'children' && (
+            <div className="row g-3">
+              {children.map((c: any) => {
+                const isSelected = c.id === child?.id;
+                const bal = (c.fee_balances || []).reduce(
+                  (acc: number, b: any) => acc + Number(b.balance || 0),
+                  0
+                );
+                return (
+                  <div key={c.id} className="col-md-6 col-xl-4">
+                    <div
+                      className="edu-card p-4 h-100 d-flex flex-column justify-content-between"
+                      style={{
+                        border: isSelected ? '2px solid var(--color-strong-blue)' : '1px solid var(--color-border)',
+                      }}
+                    >
+                      <div>
+                        <div className="d-flex justify-content-between align-items-start mb-3">
+                          <div>
+                            <h5 className="fw-bold mb-0" style={{ color: 'var(--color-strong-blue)' }}>
+                              {c.first_name} {c.last_name}
+                            </h5>
+                            <div className="small text-muted">
+                              {c.class_name} &bull; Adm: {c.admission_no}
+                            </div>
+                          </div>
+                          {isSelected && <Badge variant="blue">Active</Badge>}
+                        </div>
+                        <div className="row g-2 text-center mb-3">
+                          <div className="col-4">
+                            <div className="p-2 rounded bg-light">
+                              <div className="fw-bold text-success">{c.attendance_stats?.rate ?? 100}%</div>
+                              <div className="text-muted" style={{ fontSize: '11px' }}>Attendance</div>
+                            </div>
+                          </div>
+                          <div className="col-4">
+                            <div className="p-2 rounded bg-light">
+                              <div className="fw-bold text-primary">{(c.results || []).length}</div>
+                              <div className="text-muted" style={{ fontSize: '11px' }}>Results</div>
+                            </div>
+                          </div>
+                          <div className="col-4">
+                            <div className="p-2 rounded bg-light">
+                              <div className={`fw-bold ${bal > 0 ? 'text-danger' : 'text-success'}`}>
+                                K{bal.toFixed(0)}
+                              </div>
+                              <div className="text-muted" style={{ fontSize: '11px' }}>Balance</div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={isSelected ? 'primary' : 'outline'}
+                        className="w-100"
+                        onClick={() => {
+                          setSelectedChildId(c.id);
+                          setActiveTab('dashboard');
+                        }}
+                      >
+                        {isSelected ? 'Viewing Dashboard' : 'Switch to This Child'}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 
-          {/* Quick Actions Grid */}
-          <div className="mb-4">
-            <QuickActionGrid
-              columns={4}
-              actions={[
-                {
-                  icon: 'bi-credit-card-2-front-fill',
-                  label: 'Pay School Fees',
-                  description: 'Mobile money online checkout',
-                  color: '#D97706',
-                  badge: Number(child.fee_balances?.[0]?.balance || 0) > 0 ? `K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(0)}` : undefined,
-                  onClick: () => setActiveTab('fees'),
-                },
-                {
-                  icon: 'bi-award-fill',
-                  label: 'Academic Results',
-                  description: 'Term marks & PDF report card',
-                  color: '#002583',
-                  onClick: () => setActiveTab('results'),
-                },
-                {
-                  icon: 'bi-calendar3-week',
-                  label: 'Child Timetable',
-                  description: 'Weekly subjects & periods',
-                  color: '#7C3AED',
-                  onClick: () => setActiveTab('timetable'),
-                },
-                {
-                  icon: 'bi-calendar-check-fill',
-                  label: 'Attendance History',
-                  description: 'Daily presence & absences',
-                  color: '#059669',
-                  onClick: () => setActiveTab('attendance'),
-                },
-              ]}
-            />
-          </div>
-
-          {/* Modern Statistic Cards */}
-          <div className="row g-3 mb-4">
-            <div className="col-sm-6 col-xl-3">
-              <ModernStatCard
-                icon="bi-person-badge-fill"
-                label="Active Student"
-                value={`${child.first_name} ${child.last_name}`}
-                variant="blue"
-                trend={{
-                  text: `Admission: ${child.admission_no || '-'}`,
-                  positive: true,
-                }}
-              />
-            </div>
-            <div className="col-sm-6 col-xl-3">
-              <ModernStatCard
-                icon="bi-door-open-fill"
-                label="Enrolled Class"
-                value={child.class_name}
-                variant="purple"
-                trend={{
-                  text: child.class_teacher_name ? `Class Teacher: ${child.class_teacher_name}` : 'Enrolled',
-                  positive: true,
-                }}
-                onClick={() => setActiveTab('timetable')}
-              />
-            </div>
-            <div className="col-sm-6 col-xl-3">
-              <ModernStatCard
-                icon="bi-wallet2"
-                label="Outstanding Fees"
-                value={`K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(2)}`}
-                variant={Number(child.fee_balances?.[0]?.balance || 0) > 0 ? 'rose' : 'emerald'}
-                trend={{
-                  text: Number(child.fee_balances?.[0]?.balance || 0) > 0 ? 'Payment Outstanding' : 'Fees Cleared',
-                  positive: Number(child.fee_balances?.[0]?.balance || 0) <= 0,
-                }}
-                onClick={() => setActiveTab('fees')}
-              />
-            </div>
-            <div className="col-sm-6 col-xl-3">
-              <ModernStatCard
-                icon="bi-calendar2-check-fill"
-                label="Attendance Logs"
-                value={child.attendance?.length || 0}
-                variant="emerald"
-                trend={{
-                  text: `${child.attendance?.filter((a: any) => a.status === 'Present').length || 0} Present Days`,
-                  positive: true,
-                }}
-                onClick={() => setActiveTab('attendance')}
-              />
-            </div>
-          </div>
-
-          {/* ── OVERVIEW OR FEES TAB ── */}
-          {(activeTab === 'overview' || activeTab === 'fees') && (
-            <div className="row g-4 mb-4">
-              <div className="col-lg-5">
-                <Card title={`School Fee Balances — ${child.first_name}`}>
-                  <DataTable
-                    rows={child.fee_balances || []}
-                    columns={[
-                      { header: 'Term', render: (b) => <span className="fw-bold">{b.term_name}</span> },
-                      {
-                        header: 'Balance (ZMW)',
-                        render: (b) => (
-                          <span className="fw-bold">K{Number(b.balance || 0).toFixed(2)}</span>
-                        ),
-                      },
-                      {
-                        header: 'Pay Online',
-                        render: (b) =>
-                          b.balance > 0 ? (
-                            <Button
-                              size="sm"
-                              variant="accent"
-                              icon="bi-phone"
-                              onClick={() => {
-                                setCheckoutItem({
-                                  studentId: child.id,
-                                  studentName: `${child.first_name} ${child.last_name}`,
-                                  termId: b.term_id,
-                                  termName: b.term_name,
-                                  balance: b.balance,
-                                });
-                                setPayAmount(String(b.balance));
-                              }}
-                            >
-                              Pay Online
-                            </Button>
-                          ) : (
-                            <Badge variant="success">Cleared</Badge>
-                          ),
-                      },
-                    ]}
-                  />
-                </Card>
+          {/* ══ 3. ATTENDANCE HISTORY ══ */}
+          {activeTab === 'attendance' && child && (
+            <>
+              <div className="row g-3 mb-4">
+                <div className="col-6 col-xl-3">
+                  <StatCard icon="bi-pie-chart-fill" label="Attendance Rate" value={`${childAttStats.rate ?? 100}%`} variant="blue" />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <StatCard icon="bi-check-circle-fill" label="Days Present" value={childAttStats.present || 0} variant="blue" />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <StatCard icon="bi-x-circle-fill" label="Days Absent" value={childAttStats.absent || 0} variant="mustard" />
+                </div>
+                <div className="col-6 col-xl-3">
+                  <StatCard icon="bi-calendar-check" label="Total Days" value={childAttStats.total || 0} />
+                </div>
               </div>
-
-              <div className="col-lg-7">
-                <Card title="Payment History & Digital Receipts (RCT-xxxxx)">
-                  <DataTable
-                    rows={child.payments || []}
-                    columns={[
-                      { header: 'Term', render: (p) => p.term_name },
-                      {
-                        header: 'Amount',
-                        render: (p) => (
-                          <span className="fw-bold">K{Number(p.amount_paid || 0).toFixed(2)}</span>
-                        ),
-                      },
-                      {
-                        header: 'Status',
-                        render: (p) => (
-                          <Badge variant={p.status === 'completed' ? 'success' : 'mustard'}>
-                            {p.status}
-                          </Badge>
-                        ),
-                      },
-                      {
-                        header: 'Receipt / Action',
-                        render: (p) =>
-                          p.status === 'completed' ? (
-                            <Link
-                              to={`/admin/receipt/${p.id}`}
-                              className="edu-btn edu-btn-outline edu-btn-sm"
+              <div className="row g-4">
+                <div className="col-lg-4">
+                  <Card title="Attendance Breakdown">
+                    <DonutChart
+                      data={[
+                        { label: 'Present', value: childAttendance.filter((a: any) => a.status === 'Present').length, color: '#10B981' },
+                        { label: 'Late', value: childAttendance.filter((a: any) => a.status === 'Late').length, color: '#F59E0B' },
+                        { label: 'Absent', value: childAttendance.filter((a: any) => a.status === 'Absent').length, color: '#EF4444' },
+                        { label: 'Excused/Sick', value: childAttendance.filter((a: any) => a.status === 'Excused' || a.status === 'Sick').length, color: '#3B82F6' },
+                      ]}
+                      centerValue={`${childAttStats.rate ?? 100}%`}
+                      centerLabel="Attendance"
+                      unit="%"
+                    />
+                  </Card>
+                </div>
+                <div className="col-lg-8">
+                  <Card title={`Attendance Log — ${child.first_name} ${child.last_name}`}>
+                    <DataTable
+                      rows={childAttendance}
+                      columns={[
+                        { header: 'Date', render: (a) => <span className="fw-semibold">{a.date}</span> },
+                        {
+                          header: 'Status',
+                          render: (a) => (
+                            <Badge
+                              variant={
+                                a.status === 'Present'
+                                  ? 'success'
+                                  : a.status === 'Absent'
+                                  ? 'danger'
+                                  : a.status === 'Excused'
+                                  ? 'blue'
+                                  : 'mustard'
+                              }
                             >
-                              <i className="bi bi-receipt" /> {p.reference || 'Receipt'}
-                            </Link>
-                          ) : p.lipila_reference_id ? (
-                            <Link
-                              to={`/billing/status/${p.lipila_reference_id}`}
-                              className="edu-btn edu-btn-accent edu-btn-sm"
-                            >
-                              Complete / Simulate
-                            </Link>
-                          ) : (
-                            '—'
+                              {a.status}
+                            </Badge>
                           ),
-                      },
-                    ]}
-                  />
-                </Card>
+                        },
+                        { header: 'Remarks', render: (a) => a.remarks || '—' },
+                      ]}
+                    />
+                  </Card>
+                </div>
               </div>
-            </div>
+            </>
           )}
 
-          {/* ── ACADEMIC RESULTS ── */}
-          {(activeTab === 'overview' || activeTab === 'results') && (
+          {/* ══ 4. RESULTS & REPORT CARDS ══ */}
+          {activeTab === 'results' && child && (
             <Card
-              title={`Academic Results — ${child.first_name}`}
-              className="mb-4"
+              title={`Academic Results — ${child.first_name} ${child.last_name}`}
+              subtitle="Published and approved examination marks"
               actions={
-                <a
-                  href={`/student/report-card/${child.id}/${child.terms?.[0]?.id || child.fee_balances?.[0]?.term_id || 1}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
-                >
-                  <i className="bi bi-file-earmark-pdf-fill me-1" /> Download Official Report Card (PDF)
-                </a>
+                child.terms?.[0]?.id ? (
+                  <a
+                    href={`/student/report-card/${child.id}/${child.terms[0].id}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="edu-btn edu-btn-accent edu-btn-sm text-decoration-none"
+                  >
+                    <i className="bi bi-file-earmark-pdf-fill me-1" /> Download Report Card
+                  </a>
+                ) : undefined
               }
             >
               <DataTable
-                rows={child.results || []}
+                rows={childResults}
                 columns={[
                   { header: 'Subject', render: (r) => <span className="fw-bold">{r.subject}</span> },
                   { header: 'Exam', render: (r) => r.exam },
-                  { header: 'Marks', render: (r) => `${r.marks}%` },
-                  { header: 'Grade', render: (r) => <Badge variant="mustard">{r.grade}</Badge> },
+                  { header: 'Score', render: (r) => <span className="fw-bold">{r.marks}%</span> },
+                  {
+                    header: 'Grade',
+                    render: (r) => (
+                      <Badge variant={r.marks >= 50 ? 'success' : 'danger'}>{r.grade}</Badge>
+                    ),
+                  },
                 ]}
               />
             </Card>
           )}
 
-          {/* ── CHILD TIMETABLE ── */}
-          {activeTab === 'timetable' && (
+          {/* ══ 5. EXAMINATION SCHEDULE ══ */}
+          {activeTab === 'exams' && child && (
             <Card
-              title={`Weekly Class Timetable — ${child.first_name} (${child.class_name})`}
-              subtitle="Daily lesson periods, subjects, and classroom venues"
-              className="mb-4"
+              title={`Examination Schedule — ${child.class_name}`}
+              subtitle="Scheduled assessments and examination dates"
             >
-              {!child.timetable || child.timetable.length === 0 ? (
-                <div className="text-center py-4 text-muted">
-                  <i className="bi bi-calendar3-week fs-1 mb-2 d-block" />
-                  <div className="fw-bold">No Timetable Published</div>
-                  <div className="small">The school administrator has not published a timetable for {child.class_name} yet.</div>
+              <DataTable
+                rows={childExams}
+                columns={[
+                  { header: 'Examination', render: (ex) => <span className="fw-bold">{ex.name}</span> },
+                  { header: 'Term', render: (ex) => ex.term_name },
+                  {
+                    header: 'Date',
+                    render: (ex) =>
+                      ex.start_date && ex.end_date && ex.start_date !== ex.end_date
+                        ? `${ex.start_date} to ${ex.end_date}`
+                        : ex.start_date || ex.date || 'TBA',
+                  },
+                  {
+                    header: 'Time',
+                    render: (ex) =>
+                      ex.start_time ? `${ex.start_time}${ex.end_time ? ` - ${ex.end_time}` : ''}` : '—',
+                  },
+                  { header: 'Venue', render: (ex) => ex.venue || 'Main Hall' },
+                ]}
+              />
+            </Card>
+          )}
+
+          {/* ══ 6. CHILD TIMETABLE ══ */}
+          {activeTab === 'timetable' && child && (
+            <Card title={`Weekly Timetable — ${child.class_name}`}>
+              {childTimetable.length === 0 ? (
+                <div className="text-center py-4 text-muted small">
+                  No timetable slots published for {child.class_name} yet.
                 </div>
               ) : (
                 <div className="d-flex flex-column gap-3">
                   {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
-                    const daySlots = child.timetable.filter((t: any) => t.day.toLowerCase() === day.toLowerCase());
+                    const slots = childTimetable.filter(
+                      (t: any) => (t.day || '').toLowerCase() === day.toLowerCase()
+                    );
                     return (
-                      <div key={day} className="border rounded p-3 bg-light">
+                      <div key={day} className="border rounded-3 p-3 bg-light">
                         <div className="d-flex justify-content-between align-items-center mb-2">
                           <h6 className="fw-bold text-primary mb-0">{day}</h6>
-                          <Badge variant={daySlots.length > 0 ? 'blue' : 'neutral'}>
-                            {daySlots.length} Lesson{daySlots.length === 1 ? '' : 's'}
+                          <Badge variant={slots.length > 0 ? 'blue' : 'neutral'}>
+                            {slots.length} Lesson{slots.length === 1 ? '' : 's'}
                           </Badge>
                         </div>
-                        {daySlots.length === 0 ? (
-                          <div className="text-muted small fst-italic">No classes scheduled on {day}.</div>
+                        {slots.length === 0 ? (
+                          <div className="text-muted small fst-italic">No lessons scheduled.</div>
                         ) : (
                           <div className="row g-2">
-                            {daySlots.map((slot: any) => (
-                              <div key={slot.id} className="col-md-6 col-lg-4">
-                                <div className="card p-2 shadow-sm border h-100 bg-white">
-                                  <div className="d-flex justify-content-between align-items-center mb-1">
-                                    <span className="badge bg-primary-subtle text-primary fw-bold">
-                                      {slot.start_time} - {slot.end_time}
-                                    </span>
-                                    <span className="small text-muted">
-                                      <i className="bi bi-geo-alt me-1" /> {slot.room || 'Main Class'}
-                                    </span>
+                            {slots.map((s: any) => (
+                              <div key={s.id} className="col-md-6 col-lg-4">
+                                <div className="p-2.5 rounded-3 bg-white border shadow-sm">
+                                  <div className="small fw-bold text-primary">
+                                    {s.start_time} - {s.end_time}
                                   </div>
-                                  <div className="fw-bold fs-6 text-dark">{slot.subject_name}</div>
+                                  <div className="fw-semibold text-dark">{s.subject_name}</div>
+                                  <div className="small text-muted">{s.room || 'Main Classroom'}</div>
                                 </div>
                               </div>
                             ))}
@@ -501,81 +752,33 @@ export const ParentPortal: React.FC = () => {
             </Card>
           )}
 
-          {/* ── EXAMINATION SCHEDULE & PERIODS ── */}
-          {activeTab === 'exams' && (
+          {/* ══ 7. HOMEWORK & ASSIGNMENTS ══ */}
+          {activeTab === 'assignments' && child && (
             <Card
-              title={`Examination Timetable & Periods — ${child.class_name}`}
-              subtitle="Official examination schedule and venues scheduled by school administration"
+              title={`Homework & Assignments — ${child.first_name} ${child.last_name}`}
+              subtitle={`Assigned to ${child.class_name}`}
             >
               <DataTable
-                rows={child.exams || []}
+                rows={childAssignments}
                 columns={[
                   {
-                    header: 'Examination',
-                    render: (ex) => (
-                      <div>
-                        <span className="fw-bold">{ex.name}</span>
-                        <div className="small text-muted">{ex.term_name}</div>
-                      </div>
-                    ),
-                  },
-                  {
-                    header: 'Exam Period',
-                    render: (ex) => (
-                      <div className="small fw-semibold">
-                        {ex.start_date && ex.end_date && ex.start_date !== ex.end_date
-                          ? `${ex.start_date} to ${ex.end_date}`
-                          : ex.start_date || ex.date || 'TBD'}
-                      </div>
-                    ),
-                  },
-                  {
-                    header: 'Timing',
-                    render: (ex) => (
-                      <div className="small text-muted">
-                        {ex.start_time ? `${ex.start_time} - ${ex.end_time || ''}` : 'Schedule TBD'}
-                      </div>
-                    ),
-                  },
-                  {
-                    header: 'Venue',
-                    render: (ex) => ex.venue || 'Main Hall / Class',
-                  },
-                ]}
-              />
-            </Card>
-          )}
-
-          {/* ── HOMEWORK & ASSIGNMENTS ── */}
-          {activeTab === 'assignments' && (
-            <Card
-              title={`Class Assignments & Coursework — ${child.class_name}`}
-              subtitle="Assignments issued by subject teachers with deadlines and download attachments"
-            >
-              <DataTable
-                rows={child.assignments || []}
-                columns={[
-                  {
-                    header: 'Title & Instructions',
+                    header: 'Title & Description',
                     render: (a) => (
                       <div>
-                        <span className="fw-bold">{a.title}</span>
-                        <div className="small text-muted">{a.description}</div>
+                        <div className="fw-bold text-dark">{a.title}</div>
+                        {a.description && <div className="small text-muted">{a.description}</div>}
                       </div>
                     ),
                   },
-                  { header: 'Subject', render: (a) => a.subject_name },
+                  { header: 'Teacher', render: (a) => a.teacher_name || 'School Staff' },
+                  { header: 'Subject', render: (a) => <Badge variant="blue">{a.subject_name}</Badge> },
+                  { header: 'Class', render: (a) => a.class_name || child.class_name },
                   {
-                    header: 'Assigned Date',
-                    render: (a) => a.assignment_date || '—',
-                  },
-                  {
-                    header: 'Due Date',
-                    render: (a) => (
-                      <span className="fw-semibold text-danger">
-                        {a.deadline ? a.deadline.slice(0, 10) : '—'}
-                      </span>
-                    ),
+                    header: 'Deadline',
+                    render: (a) => {
+                      const dl = getDeadlineStatus(a.deadline);
+                      return <Badge variant={dl.variant}>{dl.label}</Badge>;
+                    },
                   },
                   {
                     header: 'Attachment',
@@ -583,13 +786,12 @@ export const ParentPortal: React.FC = () => {
                       a.has_attachment ? (
                         <a
                           href={`/api/assignments/${a.id}/attachment`}
-                          download
-                          className="edu-btn edu-btn-outline edu-btn-sm"
+                          className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
                         >
-                          <i className="bi bi-paperclip" /> {a.attachment_name || 'Download'}
+                          <i className="bi bi-paperclip me-1" /> Download
                         </a>
                       ) : (
-                        <span className="text-muted small">None</span>
+                        <span className="text-muted small">—</span>
                       ),
                   },
                 ]}
@@ -597,34 +799,110 @@ export const ParentPortal: React.FC = () => {
             </Card>
           )}
 
-          {/* ── STUDY MATERIALS ── */}
-          {activeTab === 'materials' && (
+          {/* ══ 8. CLASSROOM NOTES ══ */}
+          {activeTab === 'notes' && child && (
             <Card
-              title={`Study Materials & Syllabus Documents — ${child.class_name}`}
-              subtitle="Teaching notes, revision resources, and past papers uploaded by teachers"
+              title={`Classroom Notes — ${child.first_name} ${child.last_name}`}
+              subtitle={`Published lesson notes for ${child.class_name}`}
+              actions={
+                <input
+                  type="search"
+                  className="edu-input py-1"
+                  style={{ minWidth: 210 }}
+                  placeholder="Search by title, subject, or teacher..."
+                  value={notesSearch}
+                  onChange={(e) => setNotesSearch(e.target.value)}
+                />
+              }
+            >
+              {filteredNotes.length === 0 ? (
+                <div className="text-center py-5 text-muted">
+                  <i className="bi bi-journal-bookmark fs-1 d-block mb-2 opacity-50" />
+                  <div className="fw-semibold">No Classroom Notes Found</div>
+                  <div className="small">
+                    {notesSearch
+                      ? 'No notes match your search.'
+                      : `Teachers have not uploaded classroom notes for ${child.class_name} yet.`}
+                  </div>
+                </div>
+              ) : (
+                <DataTable
+                  rows={filteredNotes}
+                  columns={[
+                    {
+                      header: 'Title & Topic',
+                      render: (n) => (
+                        <div>
+                          <div className="fw-bold text-dark">{n.title}</div>
+                          {n.topic && <div className="small text-primary">Topic: {n.topic}</div>}
+                          {n.description && <div className="small text-muted">{n.description}</div>}
+                        </div>
+                      ),
+                    },
+                    { header: 'Teacher', render: (n) => n.teacher_name || 'School Staff' },
+                    { header: 'Subject', render: (n) => <Badge variant="blue">{n.subject_name}</Badge> },
+                    { header: 'Class', render: (n) => n.class_name || child.class_name },
+                    {
+                      header: 'Upload Date',
+                      render: (n) =>
+                        n.publication_date
+                          ? new Date(n.publication_date).toLocaleDateString('en-GB', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : '—',
+                    },
+                    {
+                      header: 'Attachment',
+                      render: (n) =>
+                        n.has_attachment ? (
+                          <a
+                            href={`/api/notes/${n.id}/download`}
+                            className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
+                          >
+                            <i className="bi bi-download me-1" /> Download
+                          </a>
+                        ) : (
+                          <span className="text-muted small">Text note</span>
+                        ),
+                    },
+                  ]}
+                />
+              )}
+            </Card>
+          )}
+
+          {/* ══ 9. STUDY MATERIALS ══ */}
+          {activeTab === 'materials' && child && (
+            <Card
+              title={`Study Materials — ${child.class_name}`}
+              subtitle="Reference materials shared by teachers"
             >
               <DataTable
-                rows={child.materials || []}
+                rows={childMaterials}
                 columns={[
                   {
-                    header: 'Title & Details',
+                    header: 'Title & Description',
                     render: (m) => (
                       <div>
-                        <span className="fw-bold">{m.title}</span>
-                        <div className="small text-muted">{m.description}</div>
+                        <div className="fw-bold text-dark">{m.title}</div>
+                        {m.description && <div className="small text-muted">{m.description}</div>}
                       </div>
                     ),
                   },
-                  { header: 'Subject', render: (m) => m.subject_name },
+                  { header: 'Teacher', render: (m) => m.teacher_name || 'School Staff' },
+                  { header: 'Subject', render: (m) => <Badge variant="blue">{m.subject_name}</Badge> },
+                  { header: 'Class', render: (m) => m.class_name || child.class_name },
+                  { header: 'Deadline', render: () => <Badge variant="neutral">No deadline</Badge> },
                   {
-                    header: 'Download Resource',
+                    header: 'Download',
                     render: (m) => (
                       <a
                         href={`/api/materials/${m.id}/download`}
-                        className="edu-btn edu-btn-outline edu-btn-sm"
-                        download
+                        className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
                       >
-                        <i className="bi bi-download" /> Download Document
+                        <i className="bi bi-download me-1" /> Download
                       </a>
                     ),
                   },
@@ -633,79 +911,87 @@ export const ParentPortal: React.FC = () => {
             </Card>
           )}
 
-          {/* ── ATTENDANCE TAB ── */}
-          {activeTab === 'attendance' && (
-            <>
-              <div className="row g-3 mb-4">
-                <div className="col-sm-6 col-xl-3">
-                  <StatCard
-                    icon="bi-pie-chart-fill"
-                    label="Attendance Rate"
-                    value={`${child.attendance_stats?.rate ?? 100}%`}
-                    variant="blue"
-                  />
-                </div>
-                <div className="col-sm-6 col-xl-3">
-                  <StatCard
-                    icon="bi-check-circle-fill"
-                    label="Days Present"
-                    value={child.attendance_stats?.present ?? 0}
-                    variant="blue"
-                  />
-                </div>
-                <div className="col-sm-6 col-xl-3">
-                  <StatCard
-                    icon="bi-x-circle-fill"
-                    label="Days Absent"
-                    value={child.attendance_stats?.absent ?? 0}
-                    variant="mustard"
-                  />
-                </div>
-                <div className="col-sm-6 col-xl-3">
-                  <StatCard
-                    icon="bi-calendar-check"
-                    label="Recorded Sessions"
-                    value={child.attendance_stats?.total ?? (child.attendance?.length || 0)}
-                  />
-                </div>
-              </div>
-
-              <Card
-                title={`Attendance Register — ${child.first_name} ${child.last_name}`}
-                subtitle={`Showing last 30 recorded roll calls for class ${child.class_name}`}
-              >
-                <DataTable
-                  rows={child.attendance || []}
-                  columns={[
-                    {
-                      header: 'Date',
-                      render: (a) => <span className="fw-bold">{a.date}</span>,
-                    },
-                    {
-                      header: 'Status',
-                      render: (a) => {
-                        let badgeVar: any = 'neutral';
-                        if (a.status === 'Present') badgeVar = 'success';
-                        else if (a.status === 'Late') badgeVar = 'mustard';
-                        else if (a.status === 'Absent') badgeVar = 'danger';
-                        else if (a.status === 'Sick') badgeVar = 'mustard';
-                        else if (a.status === 'Excused') badgeVar = 'blue';
-                        return <Badge variant={badgeVar}>{a.status}</Badge>;
+          {/* ══ 10. FEES & PAYMENTS ══ */}
+          {activeTab === 'fees' && child && (
+            <div className="row g-4">
+              <div className="col-lg-5">
+                <Card title={`Fee Balances — ${child.first_name} ${child.last_name}`}>
+                  <DataTable
+                    rows={child.fee_balances || []}
+                    columns={[
+                      { header: 'Term', render: (b) => <span className="fw-bold">{b.term_name}</span> },
+                      {
+                        header: 'Balance (ZMW)',
+                        render: (b) => (
+                          <span className={`fw-bold ${b.balance > 0 ? 'text-danger' : 'text-success'}`}>
+                            K{Number(b.balance || 0).toFixed(2)}
+                          </span>
+                        ),
                       },
-                    },
-                    {
-                      header: 'Remarks',
-                      render: (a) => a.remarks || '—',
-                    },
-                  ]}
-                />
-              </Card>
-            </>
+                      {
+                        header: 'Action',
+                        render: (b) =>
+                          b.balance > 0 ? (
+                            <Button
+                              size="sm"
+                              variant="accent"
+                              onClick={() => {
+                                setCheckoutItem({
+                                  studentId: child.id,
+                                  studentName: `${child.first_name} ${child.last_name}`,
+                                  termId: b.term_id,
+                                  termName: b.term_name,
+                                  balance: b.balance,
+                                });
+                                setPayAmount(String(b.balance));
+                              }}
+                            >
+                              Pay Now
+                            </Button>
+                          ) : (
+                            <Badge variant="success">Cleared</Badge>
+                          ),
+                      },
+                    ]}
+                  />
+                </Card>
+              </div>
+              <div className="col-lg-7">
+                <Card title="Payment History & Receipts">
+                  <DataTable
+                    rows={childPayments}
+                    columns={[
+                      { header: 'Term', render: (p) => p.term_name },
+                      { header: 'Amount', render: (p) => `K${Number(p.amount_paid || 0).toFixed(2)}` },
+                      {
+                        header: 'Status',
+                        render: (p) => (
+                          <Badge variant={p.status === 'completed' ? 'success' : 'mustard'}>
+                            {p.status}
+                          </Badge>
+                        ),
+                      },
+                      {
+                        header: 'Receipt',
+                        render: (p) =>
+                          p.status === 'completed' ? (
+                            <Link to={`/admin/receipt/${p.id}`} className="edu-btn edu-btn-outline edu-btn-sm">
+                              {p.reference || 'Receipt'}
+                            </Link>
+                          ) : (
+                            '—'
+                          ),
+                      },
+                    ]}
+                  />
+                </Card>
+              </div>
+            </div>
           )}
 
-          {/* ── ANNOUNCEMENTS TAB ── */}
+          {/* ══ 11. SCHOOL ANNOUNCEMENTS ══ */}
           {activeTab === 'announcements' && (
-            <Card title="School Announcements">
+            <Card title="School Announcements" subtitle="Official notices from school administration">
               <DataTable
                 rows={announcements}
                 columns={[
@@ -713,32 +999,104 @@ export const ParentPortal: React.FC = () => {
                     header: 'Announcement',
                     render: (a) => (
                       <div>
-                        <div className="fw-bold">{a.title}</div>
+                        <div className="fw-bold text-dark">{a.title}</div>
                         <div className="small text-muted">{a.message}</div>
                       </div>
                     ),
+                  },
+                  {
+                    header: 'Date',
+                    render: (a) =>
+                      a.created_at ? new Date(a.created_at).toLocaleDateString('en-GB') : '—',
                   },
                 ]}
               />
             </Card>
           )}
+
+          {/* ══ 12. NOTIFICATIONS ══ */}
+          {activeTab === 'notifications' && (
+            <Card title="Notifications" subtitle="Attendance alerts, fee reminders, and school updates">
+              {loadingNotifs ? (
+                <LoadingState message="Loading notifications..." />
+              ) : notifications.length === 0 ? (
+                <div className="text-center py-4 text-muted small">You have no notifications yet.</div>
+              ) : (
+                <div className="d-flex flex-column gap-2">
+                  {notifications.map((n: any) => (
+                    <div
+                      key={n.id}
+                      className="p-3 rounded-3 border d-flex justify-content-between align-items-start gap-2"
+                      style={{ background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)' }}
+                    >
+                      <div>
+                        <div className="fw-semibold small text-dark">{n.message}</div>
+                        <div className="text-muted" style={{ fontSize: '12px' }}>
+                          {n.created_at ? new Date(n.created_at).toLocaleString() : ''}
+                        </div>
+                      </div>
+                      {!n.is_read ? (
+                        <Button size="sm" variant="outline" onClick={() => markNotificationRead(n.id)}>
+                          Mark Read
+                        </Button>
+                      ) : (
+                        <Badge variant="neutral">Read</Badge>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
+
+          {/* ══ 13. PROFILE & SETTINGS ══ */}
+          {activeTab === 'profile' && (
+            <Card title="Parent Profile & Account Settings">
+              <div className="row g-3 small mb-4">
+                <div className="col-md-6">
+                  <div className="p-3 rounded-3 bg-light border">
+                    <div className="text-muted">Full Name</div>
+                    <div className="fw-bold text-dark fs-6">
+                      {data?.parent?.first_name
+                        ? `${data.parent.first_name} ${data.parent.last_name}`
+                        : user?.full_name || user?.username}
+                    </div>
+                  </div>
+                </div>
+                <div className="col-md-6">
+                  <div className="p-3 rounded-3 bg-light border">
+                    <div className="text-muted">Username</div>
+                    <div className="fw-bold text-dark fs-6">{data?.parent?.username || user?.username}</div>
+                  </div>
+                </div>
+                <div className="col-md-6">
+                  <div className="p-3 rounded-3 bg-light border">
+                    <div className="text-muted">Phone Number</div>
+                    <div className="fw-bold text-dark fs-6">{data?.parent?.phone || user?.phone || 'Not set'}</div>
+                  </div>
+                </div>
+                <div className="col-md-6">
+                  <div className="p-3 rounded-3 bg-light border">
+                    <div className="text-muted">Linked Children</div>
+                    <div className="fw-bold text-dark fs-6">{children.length}</div>
+                  </div>
+                </div>
+              </div>
+              <Button variant="primary" icon="bi-shield-lock" onClick={() => navigate('/change-password')}>
+                Change Account Password
+              </Button>
+            </Card>
+          )}
         </>
       )}
 
-      {/* Online Fee Checkout Modal */}
+      {/* Fee Checkout Modal */}
       <Modal
         open={Boolean(checkoutItem)}
-        title={`School Fee Checkout — ${checkoutItem?.studentName || ''}`}
+        title={`Pay Fees — ${checkoutItem?.studentName || ''} (${checkoutItem?.termName || ''})`}
         onClose={() => setCheckoutItem(null)}
       >
         <form onSubmit={handleCheckout}>
-          <div
-            className="p-3 rounded-3 mb-3 small"
-            style={{ background: 'var(--color-cool-gray)' }}
-          >
-            Term: <strong>{checkoutItem?.termName}</strong> &bull; Outstanding Balance:{' '}
-            <strong>K{Number(checkoutItem?.balance || 0).toFixed(2)} ZMW</strong>
-          </div>
           <FormField label="Amount to Pay (ZMW)">
             <input
               type="number"
@@ -756,7 +1114,7 @@ export const ParentPortal: React.FC = () => {
               onChange={(e) => setPayMethod(e.target.value as 'mobile_money' | 'card')}
             >
               <option value="mobile_money">Mobile Money (MTN / Airtel / Zamtel)</option>
-              <option value="card">Bank Card (Visa / Mastercard)</option>
+              <option value="card">Visa / Mastercard</option>
             </select>
           </FormField>
           <FormField label="Mobile Money Phone Number">
@@ -771,8 +1129,8 @@ export const ParentPortal: React.FC = () => {
             <Button type="button" variant="outline" onClick={() => setCheckoutItem(null)}>
               Cancel
             </Button>
-            <Button type="submit" variant="accent" disabled={submitting} icon="bi-shield-check">
-              {submitting ? 'Processing...' : 'Pay Now Securely'}
+            <Button type="submit" variant="accent" disabled={submitting}>
+              {submitting ? 'Initiating...' : 'Proceed to Secure Payment'}
             </Button>
           </div>
         </form>

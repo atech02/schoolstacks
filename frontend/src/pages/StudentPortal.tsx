@@ -20,12 +20,14 @@ import {
   DonutChart,
   QuickActionGrid,
 } from '../components/dashboard';
+import { getDeadlineStatus } from '../utils/deadlines';
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'My Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
   { id: 'results', label: 'Exam Results & Report Card', icon: 'bi-award-fill', section: 'ACADEMICS' },
   { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
   { id: 'attendance', label: 'My Attendance', icon: 'bi-calendar2-check-fill', section: 'ACADEMICS' },
+  { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
   { id: 'assignments', label: 'Assignments', icon: 'bi-journal-text', section: 'LEARNING' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-book-half', section: 'LEARNING' },
   { id: 'fees', label: 'School Fees & Payments', icon: 'bi-wallet2', section: 'FINANCE' },
@@ -40,6 +42,8 @@ export const StudentPortal: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedReportTerm, setSelectedReportTerm] = useState('');
+  const [notesSearch, setNotesSearch] = useState('');
 
   // Fee checkout modal
   const [checkoutTerm, setCheckoutTerm] = useState<any>(null);
@@ -97,11 +101,35 @@ export const StudentPortal: React.FC = () => {
   const results = data?.results || [];
   const assignments = data?.assignments || [];
   const materials = data?.materials || [];
+  const classroomNotes = data?.classroom_notes || [];
   const announcements = data?.announcements || [];
   const timetable = data?.timetable || [];
   const attendance = data?.attendance || { present: 0, absent: 0, total: 0, rate: 100, records: [] };
+  const attendanceRecords: any[] = Array.isArray(attendance?.records) ? attendance.records : [];
+  const attendanceRate =
+    typeof attendance?.rate === 'number'
+      ? Math.round(attendance.rate)
+      : attendanceRecords.length > 0
+      ? Math.round(
+          (attendanceRecords.filter((a: any) => a.status === 'Present' || a.status === 'Late').length /
+            attendanceRecords.length) *
+            100
+        )
+      : 100;
+  const presentDays = attendance?.present ?? attendanceRecords.filter((a: any) => a.status === 'Present' || a.status === 'Late').length;
+  const totalAttendanceDays = attendance?.total ?? attendanceRecords.length;
   const terms = data?.terms || [];
-  const [selectedReportTerm, setSelectedReportTerm] = useState('');
+
+  const filteredNotes = classroomNotes.filter((n: any) => {
+    const q = notesSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (n.title || '').toLowerCase().includes(q) ||
+      (n.subject_name || '').toLowerCase().includes(q) ||
+      (n.topic || '').toLowerCase().includes(q) ||
+      (n.teacher_name || '').toLowerCase().includes(q)
+    );
+  });
 
   const totalBalance = feeBalances.reduce(
     (acc: number, b: any) => acc + Number(b.balance || 0),
@@ -110,8 +138,8 @@ export const StudentPortal: React.FC = () => {
 
   return (
     <AppLayout
-      title={`Student Portal — ${student.first_name || ''} ${student.last_name || ''}`}
-      subtitle={`Admission No: ${student.admission_no || ''} • Class: ${student.class_name || ''}`}
+      title="Student Portal"
+      subtitle={`Class: ${student.class_name || '—'} • Admission No: ${student.admission_no || '—'}`}
       navItems={STUDENT_NAV}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
@@ -138,7 +166,7 @@ export const StudentPortal: React.FC = () => {
               },
               {
                 label: 'Attendance',
-                value: `${attendance.length > 0 ? Math.round((attendance.filter((a: any) => a.status === 'Present' || a.status === 'Late').length / attendance.length) * 100) : 100}%`,
+                value: `${attendanceRate}%`,
                 icon: 'bi-calendar2-check',
               },
               {
@@ -227,10 +255,10 @@ export const StudentPortal: React.FC = () => {
               <ModernStatCard
                 icon="bi-calendar2-check-fill"
                 label="Term Attendance"
-                value={`${attendance.length > 0 ? Math.round((attendance.filter((a: any) => a.status === 'Present' || a.status === 'Late').length / attendance.length) * 100) : 100}%`}
+                value={`${attendanceRate}%`}
                 variant="emerald"
                 trend={{
-                  text: `${attendance.filter((a: any) => a.status === 'Present').length} Present of ${attendance.length} Days`,
+                  text: `${presentDays} Present of ${totalAttendanceDays} Days`,
                   positive: true,
                 }}
                 onClick={() => setActiveTab('attendance')}
@@ -325,26 +353,26 @@ export const StudentPortal: React.FC = () => {
                   data={[
                     {
                       label: 'Present',
-                      value: attendance.filter((a: any) => a.status === 'Present').length,
+                      value: attendanceRecords.filter((a: any) => a.status === 'Present').length,
                       color: '#10B981',
                     },
                     {
                       label: 'Late',
-                      value: attendance.filter((a: any) => a.status === 'Late').length,
+                      value: attendanceRecords.filter((a: any) => a.status === 'Late').length,
                       color: '#F59E0B',
                     },
                     {
                       label: 'Absent',
-                      value: attendance.filter((a: any) => a.status === 'Absent').length,
+                      value: attendanceRecords.filter((a: any) => a.status === 'Absent').length,
                       color: '#EF4444',
                     },
                     {
                       label: 'Excused',
-                      value: attendance.filter((a: any) => a.status === 'Excused' || a.status === 'Sick').length,
+                      value: attendanceRecords.filter((a: any) => a.status === 'Excused' || a.status === 'Sick').length,
                       color: '#3B82F6',
                     },
                   ]}
-                  centerValue={`${attendance.length > 0 ? Math.round((attendance.filter((a: any) => a.status === 'Present' || a.status === 'Late').length / attendance.length) * 100) : 100}%`}
+                  centerValue={`${attendanceRate}%`}
                   centerLabel="Present"
                   unit="%"
                 />
@@ -628,13 +656,101 @@ export const StudentPortal: React.FC = () => {
         </Card>
       )}
 
+      {activeTab === 'notes' && (
+        <Card
+          title="Classroom Notes"
+          subtitle={`Lesson notes shared by your teachers for ${student.class_name || 'your class'}`}
+          actions={
+            <input
+              type="search"
+              className="edu-input py-1"
+              style={{ minWidth: 220 }}
+              placeholder="Search by title, subject, or teacher..."
+              value={notesSearch}
+              onChange={(e) => setNotesSearch(e.target.value)}
+            />
+          }
+        >
+          {filteredNotes.length === 0 ? (
+            <div className="text-center py-5 text-muted">
+              <i className="bi bi-journal-bookmark fs-1 d-block mb-2 opacity-50" />
+              <div className="fw-semibold">No Classroom Notes Available</div>
+              <div className="small">
+                {notesSearch
+                  ? 'No classroom notes match your search filter.'
+                  : 'Your teachers have not uploaded any classroom notes for your class yet.'}
+              </div>
+            </div>
+          ) : (
+            <DataTable
+              rows={filteredNotes}
+              columns={[
+                {
+                  header: 'Title & Topic',
+                  render: (n) => (
+                    <div>
+                      <div className="fw-bold text-dark">{n.title}</div>
+                      {n.topic && <div className="small text-primary fw-medium">Topic: {n.topic}</div>}
+                      {n.description && <div className="small text-muted">{n.description}</div>}
+                    </div>
+                  ),
+                },
+                { header: 'Subject', render: (n) => <Badge variant="blue">{n.subject_name}</Badge> },
+                { header: 'Class', render: (n) => n.class_name || student.class_name || '—' },
+                { header: 'Teacher', render: (n) => <span className="fw-medium">{n.teacher_name || 'School Staff'}</span> },
+                {
+                  header: 'Upload Date',
+                  render: (n) =>
+                    n.publication_date
+                      ? new Date(n.publication_date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+                      : n.created_at
+                      ? new Date(n.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+                      : '—',
+                },
+                {
+                  header: 'Attachment',
+                  render: (n) =>
+                    n.has_attachment ? (
+                      <a
+                        href={`/api/notes/${n.id}/download`}
+                        className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
+                      >
+                        <i className="bi bi-download me-1" /> Download
+                      </a>
+                    ) : (
+                      <span className="text-muted small">Text note</span>
+                    ),
+                },
+              ]}
+            />
+          )}
+        </Card>
+      )}
+
       {activeTab === 'assignments' && (
-        <Card title="Class Assignments">
+        <Card title="Class Assignments" subtitle={`Assignments published for ${student.class_name || 'your class'}`}>
           <DataTable
             rows={assignments}
             columns={[
-              { header: 'Title', render: (a) => <span className="fw-bold">{a.title}</span> },
-              { header: 'Subject', render: (a) => a.subject_name },
+              {
+                header: 'Title & Description',
+                render: (a) => (
+                  <div>
+                    <div className="fw-bold text-dark">{a.title}</div>
+                    {a.description && <div className="small text-muted">{a.description}</div>}
+                  </div>
+                ),
+              },
+              { header: 'Teacher', render: (a) => <span className="fw-medium">{a.teacher_name || 'School Staff'}</span> },
+              { header: 'Subject', render: (a) => <Badge variant="blue">{a.subject_name}</Badge> },
+              { header: 'Class', render: (a) => a.class_name || student.class_name || '—' },
+              {
+                header: 'Deadline',
+                render: (a) => {
+                  const dl = getDeadlineStatus(a.deadline);
+                  return <Badge variant={dl.variant}>{dl.label}</Badge>;
+                },
+              },
               {
                 header: 'Status',
                 render: (a) => (
@@ -644,8 +760,25 @@ export const StudentPortal: React.FC = () => {
                 ),
               },
               {
-                header: 'Marks / Feedback',
-                render: (a) => (a.marks !== null ? `${a.marks} — ${a.feedback || ''}` : '—'),
+                header: 'Marks / Attachment',
+                render: (a) => (
+                  <div className="d-flex align-items-center gap-2 flex-wrap">
+                    {a.marks !== null && a.marks !== undefined && (
+                      <span className="small fw-semibold">
+                        {a.marks} {a.feedback ? `— ${a.feedback}` : ''}
+                      </span>
+                    )}
+                    {a.has_attachment && (
+                      <a
+                        href={`/api/assignments/${a.id}/attachment`}
+                        className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                      >
+                        <i className="bi bi-paperclip me-1" /> File
+                      </a>
+                    )}
+                    {!a.has_attachment && (a.marks === null || a.marks === undefined) && '—'}
+                  </div>
+                ),
               },
             ]}
           />
@@ -653,21 +786,34 @@ export const StudentPortal: React.FC = () => {
       )}
 
       {activeTab === 'materials' && (
-        <Card title="Study Materials">
+        <Card title="Study Materials" subtitle={`Learning resources for ${student.class_name || 'your class'}`}>
           <DataTable
             rows={materials}
             columns={[
-              { header: 'Title', render: (m) => <span className="fw-bold">{m.title}</span> },
-              { header: 'Subject', render: (m) => m.subject_name },
-              { header: 'Description', render: (m) => m.description },
+              {
+                header: 'Title & Description',
+                render: (m) => (
+                  <div>
+                    <div className="fw-bold text-dark">{m.title}</div>
+                    {m.description && <div className="small text-muted">{m.description}</div>}
+                  </div>
+                ),
+              },
+              { header: 'Teacher', render: (m) => <span className="fw-medium">{m.teacher_name || 'School Staff'}</span> },
+              { header: 'Subject', render: (m) => <Badge variant="blue">{m.subject_name}</Badge> },
+              { header: 'Class', render: (m) => m.class_name || student.class_name || '—' },
+              {
+                header: 'Deadline',
+                render: () => <Badge variant="neutral">No deadline</Badge>,
+              },
               {
                 header: 'Download',
                 render: (m) => (
                   <a
-                    href={`/admin/download/${m.filename}`}
-                    className="edu-btn edu-btn-primary edu-btn-sm"
+                    href={`/api/materials/${m.id}/download`}
+                    className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
                   >
-                    <i className="bi bi-download" /> Download
+                    <i className="bi bi-download me-1" /> Download
                   </a>
                 ),
               },

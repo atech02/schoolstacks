@@ -10,6 +10,7 @@ from flask import Blueprint, jsonify, request, current_app, session, g, abort, s
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import generate_csrf
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
@@ -32,7 +33,9 @@ from models import (
     FeeStructure,
     Payment,
     Attendance,
+    AttendanceSession,
     SubjectAttendance,
+    ClassroomNote,
     Timetable,
     Announcement,
     Notification,
@@ -62,6 +65,7 @@ from utils import (
     handle_superadmin_recovery,
 )
 from services.lipila import LipilaClient, LipilaError, normalize_zambia_phone
+from services import storage_service
 from services.sms_service import (
     send_school_sms,
     send_sms,
@@ -146,16 +150,82 @@ def _serialize_school(school: School | None):
 def _serialize_user(user: User | None):
     if not user or not user.is_authenticated:
         return None
+    full_name = user.username
+    identifier = user.username
+    phone = None
+    account_status = "active"
+    school_name = None
+
+    if user.school_id:
+        sch = db.session.get(School, user.school_id)
+        if sch:
+            school_name = sch.name
+
+    if user.role == "teacher" and user.school_id:
+        t = Teacher.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+        if t:
+            full_name = f"{t.first_name} {t.last_name}".strip() or user.username
+            identifier = t.staff_no or user.username
+            phone = t.phone
+            account_status = "active" if t.is_active else "inactive"
+    elif user.role == "student" and user.school_id:
+        s = _resolve_current_student(user.school_id, user_obj=user)
+        if s:
+            full_name = f"{s.first_name} {s.last_name}".strip() or user.username
+            identifier = s.admission_no or user.username
+            phone = s.phone
+            account_status = s.status or "active"
+    elif user.role == "parent" and user.school_id:
+        p = Parent.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+        if p:
+            full_name = f"{p.first_name} {p.last_name}".strip() or user.username
+            phone = p.phone
+    elif user.role == "superadmin":
+        full_name = "Platform Superadmin"
+        school_name = "SchoolStacks Platform"
+    elif user.role == "admin":
+        full_name = user.username
+
     return {
         "id": user.id,
         "username": user.username,
+        "full_name": full_name,
+        "identifier": identifier,
         "email": user.email,
+        "phone": phone,
         "role": user.role,
         "school_id": user.school_id,
+        "school_name": school_name,
         "student_id": user.student_id,
+        "account_status": account_status,
         "is_verified": user.is_verified,
         "must_change_password": bool(getattr(user, "must_change_password", False)),
     }
+
+
+def _resolve_current_student(school_id: int, user_obj=None) -> Student | None:
+    """
+    Resolve the Student record linked to the authenticated student user.
+    Checks:
+      1. user.student_id (direct FK on User)
+      2. Student.user_id == user.id (direct FK on Student)
+      3. Case-insensitive Student.admission_no == user.username
+    Always scoped strictly to school_id for tenant isolation.
+    """
+    u = user_obj or current_user
+    if not u or not getattr(u, "is_authenticated", False):
+        return None
+    stu = None
+    if getattr(u, "student_id", None):
+        stu = Student.query.filter_by(id=u.student_id, school_id=school_id).first()
+    if not stu:
+        stu = Student.query.filter_by(school_id=school_id, user_id=u.id).first()
+    if not stu and getattr(u, "username", None):
+        stu = Student.query.filter(
+            Student.school_id == school_id,
+            func.lower(Student.admission_no) == u.username.strip().lower(),
+        ).first()
+    return stu
 
 
 def _require_role(*roles):
@@ -2786,27 +2856,22 @@ def api_teacher_overview():
 
         visible_classes = [c for c in all_classes if c.id in assigned_cids]
         visible_subjects = [s for s in all_subjects if s.id in assigned_sids]
-        material_filters = [Material.teacher_id == (teacher_rec.id if teacher_rec else -1)]
-        if assigned_cids:
-            material_filters.append(Material.class_id.in_(assigned_cids))
+
+        # Strict creator-based ownership: teachers only see and manage their own created content
+        tid = teacher_rec.id if teacher_rec else -1
         materials = (
-            Material.query.filter(
-                Material.school_id == school_id,
-                db.or_(*material_filters),
-            )
+            Material.query.filter_by(school_id=school_id, teacher_id=tid)
             .order_by(Material.id.desc())
             .all()
         )
-
-        assignment_filters = [Assignment.teacher_id == (teacher_rec.id if teacher_rec else -1)]
-        if assigned_cids:
-            assignment_filters.append(Assignment.class_id.in_(assigned_cids))
         assignments = (
-            Assignment.query.filter(
-                Assignment.school_id == school_id,
-                db.or_(*assignment_filters),
-            )
+            Assignment.query.filter_by(school_id=school_id, teacher_id=tid)
             .order_by(Assignment.created_at.desc())
+            .all()
+        )
+        classroom_notes = (
+            ClassroomNote.query.filter_by(school_id=school_id, teacher_id=tid)
+            .order_by(ClassroomNote.created_at.desc())
             .all()
         )
 
@@ -2828,7 +2893,11 @@ def api_teacher_overview():
         class_subj_map = {c.id: [s.id for s in all_subjects] for c in all_classes}
         materials = Material.query.filter_by(school_id=school_id).order_by(Material.id.desc()).all()
         assignments = Assignment.query.filter_by(school_id=school_id).order_by(Assignment.created_at.desc()).all()
+        classroom_notes = ClassroomNote.query.filter_by(school_id=school_id).order_by(ClassroomNote.created_at.desc()).all()
         announcements = Announcement.query.filter_by(school_id=school_id).order_by(Announcement.created_at.desc()).limit(20).all()
+
+    all_teachers = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_name_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in all_teachers}
 
     return jsonify({
         "teacher": {
@@ -2864,7 +2933,10 @@ def api_teacher_overview():
                 "class_name": class_map.get(m.class_id, "—"),
                 "subject_id": m.subject_id,
                 "subject_name": subj_map.get(m.subject_id, "—"),
+                "teacher_id": m.teacher_id,
+                "teacher_name": teacher_name_map.get(m.teacher_id, "School Staff"),
                 "file_size": getattr(m, "file_size", None),
+                "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
                 "is_archived": bool(getattr(m, "is_archived", False)),
                 "is_author": bool(teacher_rec and m.teacher_id == teacher_rec.id),
             }
@@ -2879,14 +2951,42 @@ def api_teacher_overview():
                 "class_name": class_map.get(a.class_id, "—"),
                 "subject_id": a.subject_id,
                 "subject_name": subj_map.get(a.subject_id, "—"),
+                "teacher_id": a.teacher_id,
+                "teacher_name": teacher_name_map.get(a.teacher_id, "School Staff"),
                 "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                 "deadline": a.deadline.isoformat() if a.deadline else None,
+                "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                 "has_attachment": bool(getattr(a, "attachment_path", None)),
                 "attachment_name": getattr(a, "attachment_name", None),
                 "attachment_type": getattr(a, "attachment_type", None),
                 "submissions_count": Submission.query.filter_by(school_id=school_id, assignment_id=a.id).count(),
+                "is_author": bool(teacher_rec and a.teacher_id == teacher_rec.id),
             }
             for a in assignments
+        ],
+        "classroom_notes": [
+            {
+                "id": n.id,
+                "title": n.title,
+                "description": n.description or "",
+                "topic": n.topic or "",
+                "class_id": n.class_id,
+                "class_name": class_map.get(n.class_id, "—"),
+                "subject_id": n.subject_id,
+                "subject_name": subj_map.get(n.subject_id, "—"),
+                "teacher_id": n.teacher_id,
+                "teacher_name": teacher_name_map.get(n.teacher_id, "School Staff"),
+                "has_attachment": bool(n.attachment_path),
+                "attachment_name": n.attachment_name,
+                "attachment_type": n.attachment_type,
+                "file_size": n.file_size,
+                "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                "is_published": bool(n.is_published),
+                "is_archived": bool(n.is_archived),
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+                "is_author": bool(teacher_rec and n.teacher_id == teacher_rec.id),
+            }
+            for n in classroom_notes
         ],
         "announcements": [
             {
@@ -2967,30 +3067,40 @@ def api_teacher_attendance(class_id):
         except ValueError:
             date_obj = datetime.date.today()
 
+        att_session = AttendanceSession.query.filter_by(
+            school_id=school_id, class_id=class_id, date=date_obj
+        ).first()
         existing_records = Attendance.query.filter_by(school_id=school_id, class_id=class_id, date=date_obj).all()
-        already_recorded = len(existing_records) > 0
+        already_recorded = bool(att_session is not None or len(existing_records) > 0)
         existing = {a.student_id: a.status for a in existing_records}
-        present_count = sum(1 for a in existing_records if a.status == "Present")
-        absent_count = sum(1 for a in existing_records if a.status == "Absent")
+        existing_remarks = {a.student_id: (a.remarks or "") for a in existing_records}
+        present_count = sum(1 for a in existing_records if a.status in ("Present", "Late"))
+        absent_count = sum(1 for a in existing_records if a.status in ("Absent", "Sick", "Excused"))
 
         recorded_by_name = None
         updated_at_str = None
-        if existing_records:
-            first_rec = existing_records[0]
-            if first_rec.recorded_by:
-                recorded_by_name = f"{first_rec.recorded_by.first_name} {first_rec.recorded_by.last_name}"
-            elif first_rec.recorded_by_id:
-                u = db.session.get(User, first_rec.recorded_by_id)
+        recorder_uid = att_session.recorded_by_user_id if att_session else None
+        if not recorder_uid and existing_records:
+            recorder_uid = existing_records[0].recorded_by_id
+        if recorder_uid:
+            rec_teacher = Teacher.query.filter_by(school_id=school_id, user_id=recorder_uid).first()
+            if rec_teacher:
+                recorded_by_name = f"{rec_teacher.first_name} {rec_teacher.last_name}".strip()
+            else:
+                u = db.session.get(User, recorder_uid)
                 if u:
                     recorded_by_name = u.username
-            if first_rec.updated_at:
-                updated_at_str = first_rec.updated_at.isoformat()
+        if att_session and att_session.updated_at:
+            updated_at_str = att_session.updated_at.isoformat()
+        elif existing_records and existing_records[0].updated_at:
+            updated_at_str = existing_records[0].updated_at.isoformat()
 
         return jsonify({
             "class_id": school_class.id,
             "class_name": school_class.name,
             "date": date_obj.isoformat(),
             "already_recorded": already_recorded,
+            "session_id": att_session.id if att_session else None,
             "present_count": present_count,
             "absent_count": absent_count,
             "recorded_by_name": recorded_by_name,
@@ -3002,6 +3112,7 @@ def api_teacher_attendance(class_id):
                     "first_name": s.first_name,
                     "last_name": s.last_name,
                     "status": existing.get(s.id, "Present"),
+                    "remarks": existing_remarks.get(s.id, ""),
                 }
                 for s in students
             ],
@@ -3017,26 +3128,83 @@ def api_teacher_attendance(class_id):
     except ValueError:
         return jsonify({"error": "Invalid date format."}), 400
 
-    existing_count = Attendance.query.filter_by(school_id=school_id, class_id=class_id, date=date_obj).count()
-    if existing_count > 0:
+    att_session = AttendanceSession.query.filter_by(
+        school_id=school_id, class_id=class_id, date=date_obj
+    ).first()
+    existing_records = Attendance.query.filter_by(
+        school_id=school_id, class_id=class_id, date=date_obj
+    ).all()
+    already_exists = bool(att_session is not None or len(existing_records) > 0)
+
+    def _already_saved_response():
+        saved_present = sum(1 for a in existing_records if a.status in ("Present", "Late"))
+        saved_absent = sum(1 for a in existing_records if a.status in ("Absent", "Sick", "Excused"))
+        saved_at = (
+            att_session.updated_at.isoformat()
+            if (att_session and att_session.updated_at)
+            else (existing_records[0].updated_at.isoformat() if (existing_records and existing_records[0].updated_at) else None)
+        )
+        return jsonify({
+            "success": False,
+            "code": "ATTENDANCE_ALREADY_SAVED",
+            "error": "Daily attendance for this class and date has already been saved.",
+            "message": "Daily attendance for this class and date has already been saved.",
+            "already_recorded": True,
+            "data": {
+                "already_saved": True,
+                "class_id": school_class.id,
+                "class_name": school_class.name,
+                "date": date_obj.isoformat(),
+                "present_count": saved_present,
+                "absent_count": saved_absent,
+                "saved_at": saved_at,
+            },
+        }), 409
+
+    if already_exists:
         if not allow_edit:
-            return jsonify({
-                "success": False,
-                "error": "Attendance has already been recorded for this class on this date. Please unlock edit mode to make changes.",
-                "message": "Daily attendance for this class and date has already been saved. Please unlock edit mode to make changes.",
-                "code": "ATTENDANCE_ALREADY_SAVED",
-                "already_recorded": True,
-            }), 409
-        # Teachers cannot modify another teacher's attendance record unless designated or active substitute
+            return _already_saved_response()
+        # Authorised correction check: teachers must be the designated class teacher, active substitute, or original recorder
         if current_user.role == "teacher" and teacher_rec:
-            first_rec = Attendance.query.filter_by(school_id=school_id, class_id=class_id, date=date_obj).first()
-            if first_rec and first_rec.recorded_by_id and first_rec.recorded_by_id != teacher_rec.id:
+            recorder_uid = att_session.recorded_by_user_id if att_session else (existing_records[0].recorded_by_id if existing_records else None)
+            if recorder_uid and recorder_uid != current_user.id:
                 if not is_designated and not is_substitute:
                     return jsonify({
-                        "error": "This attendance register was recorded by another teacher. Only the original teacher or an administrator may modify it."
+                        "success": False,
+                        "code": "ATTENDANCE_EDIT_FORBIDDEN",
+                        "error": "This attendance register was recorded by another teacher. Only the original teacher, designated class teacher, active substitute, or an administrator may modify it.",
                     }), 403
 
     now_utc = utc_now()
+    active_term = Term.query.filter_by(school_id=school_id, is_active=True).first()
+
+    # Acquire DB-level unique session lock for new daily attendance submissions
+    if not att_session:
+        att_session = AttendanceSession(
+            school_id=school_id,
+            class_id=class_id,
+            date=date_obj,
+            academic_year_id=active_term.academic_year_id if active_term else None,
+            term_id=active_term.id if active_term else None,
+            recorded_by_user_id=current_user.id,
+            total_students=len(students),
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        db.session.add(att_session)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            # Concurrent simultaneous submission hit uq_attendance_session_school_class_date
+            att_session = AttendanceSession.query.filter_by(
+                school_id=school_id, class_id=class_id, date=date_obj
+            ).first()
+            existing_records = Attendance.query.filter_by(
+                school_id=school_id, class_id=class_id, date=date_obj
+            ).all()
+            return _already_saved_response()
+
     present_c = 0
     absent_c = 0
     remarks_map = data.get("remarks") or {}
@@ -3058,7 +3226,7 @@ def api_teacher_attendance(class_id):
             rec.status = status
             if student_remark is not None:
                 rec.remarks = student_remark
-            rec.recorded_by_id = teacher_rec.id if teacher_rec else current_user.id
+            rec.recorded_by_id = current_user.id
             rec.updated_at = now_utc
         else:
             db.session.add(
@@ -3069,7 +3237,7 @@ def api_teacher_attendance(class_id):
                     date=date_obj,
                     status=status,
                     remarks=student_remark,
-                    recorded_by_id=teacher_rec.id if teacher_rec else current_user.id,
+                    recorded_by_id=current_user.id,
                     updated_at=now_utc,
                 )
             )
@@ -3092,20 +3260,35 @@ def api_teacher_attendance(class_id):
                         "attendance",
                     )
 
-    action_label = "updated" if existing_count > 0 else "saved"
+    att_session.present_count = present_c
+    att_session.absent_count = absent_c
+    att_session.total_students = len(students)
+    att_session.updated_at = now_utc
+
+    action_label = "updated" if already_exists else "saved"
     record_activity(
         "attendance",
-        "attendance_recorded",
+        "attendance_corrected" if already_exists else "attendance_recorded",
         f"Attendance register {action_label} for {school_class.name} ({date_obj.isoformat()}) — {present_c} present, {absent_c} absent.",
         school_id=school_id,
         target_type="class",
         target_id=school_class.name,
         commit=False,
     )
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing_records = Attendance.query.filter_by(
+            school_id=school_id, class_id=class_id, date=date_obj
+        ).all()
+        return _already_saved_response()
+
     return jsonify({
+        "success": True,
         "message": f"Attendance register {action_label} for {school_class.name} ({date_obj.isoformat()}).",
         "already_recorded": True,
+        "session_id": att_session.id,
         "saved": len(students),
         "present_count": present_c,
         "absent_count": absent_c,
@@ -3162,31 +3345,30 @@ def api_teacher_create_assignment():
         if class_subjects and subject_id not in class_subjects:
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
-    # File attachment processing (up to 10MB)
+    # File attachment processing (up to 10MB via persistent private storage)
     attachment_path = None
     attachment_name = None
     attachment_type = None
 
     uploaded_file = request.files.get("file") or request.files.get("attachment")
     if uploaded_file and uploaded_file.filename:
-        if not allowed_file(uploaded_file.filename):
-            return jsonify({"error": "Attachment type not allowed. Supported types: PDF, DOC, DOCX, PNG, JPG, TXT."}), 400
-
-        uploaded_file.seek(0, os.SEEK_END)
-        file_length = uploaded_file.tell()
-        uploaded_file.seek(0)
-        if file_length > 10 * 1024 * 1024:
-            return jsonify({"error": "Attachment file size exceeds the 10 MB limit."}), 400
-
-        clean_orig = secure_filename(uploaded_file.filename)
-        filename = f"assign_{school_id}_{int(utc_now().timestamp())}_{clean_orig}"
-        save_dir = os.path.join(current_app.config["UPLOAD_FOLDER"], "assignments")
-        os.makedirs(save_dir, exist_ok=True)
-        uploaded_file.save(os.path.join(save_dir, filename))
-
-        attachment_path = f"assignments/{filename}"
-        attachment_name = uploaded_file.filename
-        attachment_type = uploaded_file.filename.rsplit(".", 1)[1].lower() if "." in uploaded_file.filename else "unknown"
+        try:
+            stored = storage_service.upload_file(
+                uploaded_file,
+                school_id=school_id,
+                category="assignments",
+                max_bytes=10 * 1024 * 1024,
+                local_dir=current_app.config.get("ASSIGNMENT_UPLOAD") or current_app.config.get("UPLOAD_FOLDER"),
+            )
+            attachment_path = stored["stored_ref"]
+            attachment_name = stored["original_name"]
+            attachment_type = stored["ext"]
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
 
     a = Assignment(
         school_id=school_id,
@@ -3201,17 +3383,27 @@ def api_teacher_create_assignment():
         attachment_name=attachment_name,
         attachment_type=attachment_type,
     )
-    db.session.add(a)
-    record_activity(
-        "assignment",
-        "assignment_created",
-        f"Assignment '{title}' created for class ID {class_id}.",
-        school_id=school_id,
-        target_type="assignment",
-        target_id=title,
-        commit=False,
-    )
-    db.session.commit()
+    try:
+        db.session.add(a)
+        record_activity(
+            "assignment",
+            "assignment_created",
+            f"Assignment '{title}' created for class ID {class_id}.",
+            school_id=school_id,
+            target_type="assignment",
+            target_id=title,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if attachment_path:
+            storage_service.delete_file(
+                attachment_path,
+                local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to save assignment record: %s", exc)
+        return jsonify({"error": "Failed to save assignment. Please try again."}), 500
     return jsonify({"message": "Assignment created successfully.", "id": a.id}), 201
 
 
@@ -3228,14 +3420,10 @@ def api_download_assignment_attachment(assignment_id: int):
         authorized = True
     elif current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if teacher_rec:
-            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
-            if assignment.class_id in assigned_cids or assignment.teacher_id == teacher_rec.id:
-                authorized = True
+        if teacher_rec and assignment.teacher_id == teacher_rec.id:
+            authorized = True
     elif current_user.role == "student":
-        student_rec = Student.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not student_rec:
-            student_rec = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+        student_rec = _resolve_current_student(school_id)
         if student_rec and student_rec.class_id == assignment.class_id:
             authorized = True
     elif current_user.role == "parent":
@@ -3243,23 +3431,28 @@ def api_download_assignment_attachment(assignment_id: int):
         if parent_rec:
             links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
             for lk in links:
-                if lk.student and lk.student.class_id == assignment.class_id:
+                if lk.student and lk.student.school_id == school_id and lk.student.class_id == assignment.class_id:
                     authorized = True
                     break
 
     if not authorized:
         return jsonify({"error": "You are not authorized to download this assignment attachment."}), 403
 
-    filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], assignment.attachment_path)
-    if not os.path.exists(filepath):
-        filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], os.path.basename(assignment.attachment_path))
-    if not os.path.exists(filepath):
-        return jsonify({"error": "Attachment file not found on disk."}), 404
+    try:
+        file_buf, content_type = storage_service.download_file(
+            assignment.attachment_path,
+            local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Attachment file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
 
     return send_file(
-        filepath,
+        file_buf,
+        mimetype=content_type,
         as_attachment=True,
-        download_name=assignment.attachment_name or os.path.basename(filepath),
+        download_name=assignment.attachment_name or os.path.basename(assignment.attachment_path),
     )
 
 
@@ -3528,28 +3721,32 @@ def api_teacher_upload_material():
         if class_subjects and subject_id not in class_subjects:
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
-    file.seek(0, os.SEEK_END)
-    file_size = file.tell()
-    file.seek(0)
-    if file_size > 15 * 1024 * 1024:
-        return jsonify({"error": "Study material exceeds the 15 MB limit."}), 400
+    try:
+        stored = storage_service.upload_file(
+            file,
+            school_id=school_id,
+            category="materials",
+            max_bytes=15 * 1024 * 1024,
+            local_dir=current_app.config.get("UPLOAD_FOLDER"),
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
 
     try:
-        filename = f"{school_id}_{int(utc_now().timestamp())}_{secure_filename(file.filename)}"
-        upload_folder = current_app.config.get("UPLOAD_FOLDER") or "/tmp/uploads"
-        os.makedirs(upload_folder, exist_ok=True)
-        file.save(os.path.join(upload_folder, filename))
-
         mat = Material(
             school_id=school_id,
             title=title,
             description=description,
-            filename=filename,
+            filename=stored["stored_ref"],
             teacher_id=teacher_rec.id if teacher_rec else None,
             class_id=class_id,
             subject_id=subject_id,
             term_id=term_id_int,
-            file_size=file_size,
+            file_size=stored["file_size"],
             is_archived=False,
         )
         db.session.add(mat)
@@ -3557,6 +3754,10 @@ def api_teacher_upload_material():
         return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
     except Exception as exc:
         db.session.rollback()
+        storage_service.delete_file(
+            stored["stored_ref"],
+            local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+        )
         current_app.logger.exception("Failed to save study material: %s", exc)
         return jsonify({"error": "Failed to upload study material. Please try again."}), 500
 
@@ -3572,33 +3773,38 @@ def api_download_material(material_id: int):
         authorized = True
     elif current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if teacher_rec:
-            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
-            if mat.class_id in assigned_cids or mat.teacher_id == teacher_rec.id:
-                authorized = True
-    elif current_user.role == "student":
-        student_rec = Student.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not student_rec:
-            student_rec = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
-        if student_rec and student_rec.class_id == mat.class_id:
+        if teacher_rec and mat.teacher_id == teacher_rec.id:
             authorized = True
+    elif current_user.role == "student":
+        if not getattr(mat, "is_archived", False):
+            student_rec = _resolve_current_student(school_id)
+            if student_rec and student_rec.class_id == mat.class_id:
+                authorized = True
     elif current_user.role == "parent":
-        parent_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if parent_rec:
-            links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
-            for lk in links:
-                if lk.student and lk.student.class_id == mat.class_id:
-                    authorized = True
-                    break
+        if not getattr(mat, "is_archived", False):
+            parent_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+            if parent_rec:
+                links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
+                for lk in links:
+                    if lk.student and lk.student.school_id == school_id and lk.student.class_id == mat.class_id:
+                        authorized = True
+                        break
 
     if not authorized:
         return jsonify({"error": "You are not authorized to download this study material."}), 403
 
-    filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], mat.filename)
-    if not os.path.exists(filepath):
-        return jsonify({"error": "Material file not found on disk."}), 404
+    try:
+        file_buf, content_type = storage_service.download_file(
+            mat.filename,
+            local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Material file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
 
-    return send_file(filepath, as_attachment=True, download_name=mat.filename)
+    download_name = os.path.basename(mat.filename.split("?")[0]) if mat.filename else f"material_{mat.id}"
+    return send_file(file_buf, mimetype=content_type, as_attachment=True, download_name=download_name)
 
 
 @api.route("/materials/<int:material_id>/archive", methods=["POST"])
@@ -3609,7 +3815,7 @@ def api_archive_material(material_id: int):
 
     if current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not teacher_rec or (mat.teacher_id != teacher_rec.id and mat.teacher_id is not None):
+        if not teacher_rec or mat.teacher_id != teacher_rec.id:
             return jsonify({"error": "Only the authoring teacher or administrator can archive this material."}), 403
     elif current_user.role != "admin":
         return jsonify({"error": "Unauthorized."}), 403
@@ -3636,30 +3842,379 @@ def api_delete_material(material_id: int):
 
     if current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not teacher_rec or (mat.teacher_id != teacher_rec.id and mat.teacher_id is not None):
+        if not teacher_rec or mat.teacher_id != teacher_rec.id:
             return jsonify({"error": "Only the authoring teacher or administrator can delete this material."}), 403
     elif current_user.role != "admin":
         return jsonify({"error": "Unauthorized."}), 403
 
     try:
-        # Delete file from disk if present
-        if mat.filename:
-            upload_folder = current_app.config.get("UPLOAD_FOLDER") or "/tmp/uploads"
-            filepath = os.path.join(upload_folder, mat.filename)
-            if os.path.exists(filepath):
-                try:
-                    os.remove(filepath)
-                except OSError:
-                    pass
-
+        stored_ref = mat.filename
         title = mat.title
         db.session.delete(mat)
         db.session.commit()
+        if stored_ref:
+            storage_service.delete_file(
+                stored_ref,
+                local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+            )
         return jsonify({"message": f"Material '{title}' deleted successfully."})
     except Exception as exc:
         db.session.rollback()
         current_app.logger.exception("Failed to delete study material %s: %s", material_id, exc)
         return jsonify({"error": "Failed to delete study material."}), 500
+
+
+@api.route("/teacher/assignments/<int:assignment_id>", methods=["DELETE"])
+@login_required
+def api_delete_assignment(assignment_id: int):
+    school_id = get_current_school_id()
+    a = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or a.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can delete this assignment."}), 403
+    elif current_user.role != "admin":
+        return jsonify({"error": "Unauthorized."}), 403
+
+    subs_count = Submission.query.filter_by(school_id=school_id, assignment_id=a.id).count()
+    if subs_count > 0:
+        return jsonify({
+            "error": "This assignment already has student submissions and cannot be deleted to preserve grading history."
+        }), 400
+
+    title = a.title
+    att_ref = a.attachment_path
+    db.session.delete(a)
+    db.session.commit()
+    if att_ref:
+        storage_service.delete_file(
+            att_ref,
+            local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    return jsonify({"message": f"Assignment '{title}' deleted successfully."})
+
+
+# ══════════════════════════════════════════════════════════════════
+#  CLASSROOM NOTES MODULE (Teacher / Student / Parent / Admin)
+# ══════════════════════════════════════════════════════════════════
+
+def _save_classroom_note_file(uploaded_file, school_id: int):
+    if not uploaded_file or not uploaded_file.filename:
+        return None, None, None, None
+    stored = storage_service.upload_file(
+        uploaded_file,
+        school_id=school_id,
+        category="classroom_notes",
+        max_bytes=15 * 1024 * 1024,
+        local_dir=current_app.config.get("CLASSROOM_NOTES_UPLOAD")
+        or os.path.join(current_app.config.get("UPLOAD_FOLDER", "/tmp/uploads"), "classroom_notes"),
+    )
+    return stored["stored_ref"], stored["original_name"], stored["ext"], stored["file_size"]
+
+
+@api.route("/teacher/notes", methods=["GET", "POST"])
+@login_required
+def api_teacher_notes():
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    teacher_rec = None
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found for your account."}), 403
+
+    if request.method == "GET":
+        q = ClassroomNote.query.filter_by(school_id=school_id)
+        if current_user.role == "teacher":
+            q = q.filter_by(teacher_id=teacher_rec.id)
+        notes = q.order_by(ClassroomNote.created_at.desc()).all()
+        class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+        subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+        teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in Teacher.query.filter_by(school_id=school_id).all()}
+        return jsonify({
+            "notes": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "description": n.description or "",
+                    "topic": n.topic or "",
+                    "class_id": n.class_id,
+                    "class_name": class_map.get(n.class_id, "—"),
+                    "subject_id": n.subject_id,
+                    "subject_name": subj_map.get(n.subject_id, "—"),
+                    "teacher_id": n.teacher_id,
+                    "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                    "has_attachment": bool(n.attachment_path),
+                    "attachment_name": n.attachment_name,
+                    "attachment_type": n.attachment_type,
+                    "file_size": n.file_size,
+                    "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                    "is_published": bool(n.is_published),
+                    "is_archived": bool(n.is_archived),
+                    "created_at": n.created_at.isoformat() if n.created_at else None,
+                    "is_author": bool(teacher_rec and n.teacher_id == teacher_rec.id),
+                }
+                for n in notes
+            ]
+        })
+
+    # POST: Create new classroom note
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    topic = (data.get("topic") or "").strip() or None
+    class_id = data.get("class_id")
+    subject_id = data.get("subject_id")
+    pub_date_str = (data.get("publication_date") or "").strip()
+    raw_pub = data.get("is_published", "true")
+    is_published = str(raw_pub).lower() not in ("false", "0", "no", "draft")
+
+    if not all([title, class_id, subject_id]):
+        return jsonify({"error": "Title, class, and subject are required."}), 400
+
+    try:
+        class_id = int(class_id)
+        subject_id = int(subject_id)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid class or subject."}), 400
+
+    if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
+        return jsonify({"error": "Invalid class."}), 404
+    if not Subject.query.filter_by(id=subject_id, school_id=school_id).first():
+        return jsonify({"error": "Invalid subject."}), 404
+
+    if current_user.role == "teacher":
+        assigned_cids, _, class_subj_map = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        if class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to upload classroom notes for this class."}), 403
+        class_subjects = class_subj_map.get(class_id, [])
+        if class_subjects and subject_id not in class_subjects:
+            return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
+
+    publication_date = datetime.date.today()
+    if pub_date_str:
+        try:
+            publication_date = datetime.datetime.strptime(pub_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"error": "Invalid publication date format (expected YYYY-MM-DD)."}), 400
+
+    uploaded_file = request.files.get("file") or request.files.get("attachment")
+    try:
+        stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+
+    note = ClassroomNote(
+        school_id=school_id,
+        teacher_id=teacher_rec.id if teacher_rec else None,
+        created_by_id=current_user.id,
+        class_id=class_id,
+        subject_id=subject_id,
+        title=title,
+        description=description,
+        topic=topic,
+        attachment_path=stored_name,
+        attachment_name=orig_name,
+        attachment_type=ext,
+        file_size=file_size,
+        publication_date=publication_date,
+        is_published=is_published,
+        is_archived=False,
+    )
+    try:
+        db.session.add(note)
+        record_activity(
+            "classroom_notes",
+            "note_created",
+            f"Classroom note '{title}' uploaded for class ID {class_id}.",
+            school_id=school_id,
+            target_type="classroom_note",
+            target_id=title,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if stored_name:
+            storage_service.delete_file(
+                stored_name,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to persist classroom note record: %s", exc)
+        return jsonify({"error": "Failed to save classroom note. Please try again."}), 500
+    return jsonify({"message": "Classroom note saved successfully.", "id": note.id}), 201
+
+
+@api.route("/teacher/notes/<int:note_id>", methods=["PUT", "DELETE"])
+@login_required
+def api_teacher_note_detail(note_id: int):
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or note.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can modify this classroom note."}), 403
+
+    if request.method == "DELETE":
+        stored_ref = note.attachment_path
+        title = note.title
+        try:
+            db.session.delete(note)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            current_app.logger.exception("Failed to delete classroom note %s: %s", note_id, exc)
+            return jsonify({"error": "Failed to delete classroom note."}), 500
+        if stored_ref:
+            storage_service.delete_file(
+                stored_ref,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        return jsonify({"message": f"Classroom note '{title}' deleted successfully."})
+
+    # PUT: Update title, description, topic, publication_date, is_published, or replace attachment
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    if "title" in data and (data.get("title") or "").strip():
+        note.title = data.get("title").strip()
+    if "description" in data:
+        note.description = (data.get("description") or "").strip()
+    if "topic" in data:
+        note.topic = (data.get("topic") or "").strip() or None
+    if "publication_date" in data and (data.get("publication_date") or "").strip():
+        try:
+            note.publication_date = datetime.datetime.strptime(data.get("publication_date").strip(), "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"error": "Invalid publication date format."}), 400
+    if "is_published" in data:
+        note.is_published = str(data.get("is_published")).lower() not in ("false", "0", "no", "draft")
+
+    old_attachment_ref = note.attachment_path
+    new_attachment_ref = None
+    uploaded_file = request.files.get("file") or request.files.get("attachment")
+    if uploaded_file and uploaded_file.filename:
+        try:
+            stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+        new_attachment_ref = stored_name
+        note.attachment_path = stored_name
+        note.attachment_name = orig_name
+        note.attachment_type = ext
+        note.file_size = file_size
+
+    note.updated_at = utc_now()
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if new_attachment_ref:
+            storage_service.delete_file(
+                new_attachment_ref,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to update classroom note %s: %s", note_id, exc)
+        return jsonify({"error": "Failed to update classroom note."}), 500
+
+    # Clean up old attachment only AFTER DB commit succeeds
+    if new_attachment_ref and old_attachment_ref and old_attachment_ref != new_attachment_ref:
+        storage_service.delete_file(
+            old_attachment_ref,
+            local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+
+    return jsonify({"message": f"Classroom note '{note.title}' updated successfully.", "id": note.id})
+
+
+@api.route("/teacher/notes/<int:note_id>/archive", methods=["POST"])
+@login_required
+def api_archive_classroom_note(note_id: int):
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or note.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can archive this classroom note."}), 403
+
+    data = request.get_json(silent=True) or {}
+    new_status = data.get("is_archived")
+    note.is_archived = (not bool(note.is_archived)) if new_status is None else bool(new_status)
+    note.updated_at = utc_now()
+    db.session.commit()
+    return jsonify({
+        "message": f"Classroom note '{note.title}' has been {'archived' if note.is_archived else 'restored'}.",
+        "is_archived": note.is_archived,
+    })
+
+
+@api.route("/notes/<int:note_id>/download", methods=["GET"])
+@login_required
+def api_download_classroom_note(note_id: int):
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    authorized = False
+    if current_user.role == "admin":
+        authorized = True
+    elif current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if teacher_rec and note.teacher_id == teacher_rec.id:
+            authorized = True
+    elif current_user.role == "student":
+        if note.is_published and not note.is_archived:
+            stu = _resolve_current_student(school_id)
+            if stu and stu.class_id == note.class_id:
+                authorized = True
+    elif current_user.role == "parent":
+        if note.is_published and not note.is_archived:
+            p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+            if p:
+                links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
+                for lk in links:
+                    if lk.student and lk.student.school_id == school_id and lk.student.class_id == note.class_id:
+                        authorized = True
+                        break
+
+    if not authorized:
+        return jsonify({"error": "You are not authorized to download this classroom note."}), 403
+
+    if not note.attachment_path:
+        return jsonify({"error": "This classroom note does not have a file attachment."}), 404
+
+    try:
+        file_buf, content_type = storage_service.download_file(
+            note.attachment_path,
+            local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Attachment file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
+
+    return send_file(
+        file_buf,
+        mimetype=content_type,
+        as_attachment=True,
+        download_name=note.attachment_name or os.path.basename(note.attachment_path.split("?")[0]),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3673,16 +4228,16 @@ def api_student_overview():
     if err:
         return err
     school_id = get_current_school_id()
-    stu = None
-    if current_user.student_id:
-        stu = Student.query.filter_by(id=current_user.student_id, school_id=school_id).first()
-    if not stu:
-        stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+    stu = _resolve_current_student(school_id)
     if not stu:
         return jsonify({"error": "Student profile not found."}), 404
 
+    school_obj = db.session.get(School, school_id)
     school_class = SchoolClass.query.filter_by(id=stu.class_id, school_id=school_id).first()
     terms = Term.query.filter_by(school_id=school_id).all()
+    active_term_obj = next((t for t in terms if t.is_active), terms[0] if terms else None)
+    active_ay = db.session.get(AcademicYear, active_term_obj.academic_year_id) if (active_term_obj and active_term_obj.academic_year_id) else None
+
     # Only show published / approved examination marks to students
     results = (
         Result.query.filter_by(school_id=school_id, student_id=stu.id)
@@ -3693,6 +4248,16 @@ def api_student_overview():
     assignments = (
         Assignment.query.filter_by(school_id=school_id, class_id=stu.class_id)
         .order_by(Assignment.created_at.desc())
+        .all()
+    )
+    classroom_notes = (
+        ClassroomNote.query.filter_by(
+            school_id=school_id,
+            class_id=stu.class_id,
+            is_published=True,
+            is_archived=False,
+        )
+        .order_by(ClassroomNote.created_at.desc())
         .all()
     )
     submissions = {
@@ -3715,9 +4280,18 @@ def api_student_overview():
     )
     timetable = Timetable.query.filter_by(school_id=school_id, class_id=stu.class_id).all()
     teachers = Teacher.query.filter_by(school_id=school_id).all()
-    teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in teachers}
     subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
     term_map = {t.id: t.name for t in terms}
+
+    class_teacher_name = None
+    if school_class:
+        active_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=school_id, class_id=school_class.id, status="active"
+        ).first()
+        ct_id = active_alloc.teacher_id if active_alloc else school_class.class_teacher_id
+        if ct_id and ct_id in teacher_map:
+            class_teacher_name = teacher_map[ct_id]
 
     # Attendance statistics
     att_records = Attendance.query.filter_by(school_id=school_id, student_id=stu.id).order_by(Attendance.date.desc()).all()
@@ -3725,6 +4299,8 @@ def api_student_overview():
     abs_c = sum(1 for a in att_records if a.status in ("Absent", "Sick", "Excused"))
     tot_d = len(att_records)
     att_rate = round(pres_c / tot_d * 100, 1) if tot_d > 0 else 100.0
+
+    class_name_str = school_class.name if school_class else "—"
 
     return jsonify({
         "student": {
@@ -3734,8 +4310,15 @@ def api_student_overview():
             "last_name": stu.last_name,
             "gender": stu.gender,
             "class_id": stu.class_id,
-            "class_name": school_class.name if school_class else "—",
+            "class_name": class_name_str,
+            "class_teacher_name": class_teacher_name,
+            "school_name": school_obj.name if school_obj else None,
         },
+        "active_term": {
+            "id": active_term_obj.id,
+            "name": active_term_obj.name,
+            "academic_year": active_ay.year if active_ay else str(datetime.date.today().year),
+        } if active_term_obj else None,
         "fee_balances": [
             {
                 "term_id": t.id,
@@ -3773,10 +4356,13 @@ def api_student_overview():
             {
                 "id": a.id,
                 "title": a.title,
-                "description": a.description,
+                "description": a.description or "",
                 "subject_name": subj_map.get(a.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(a.teacher_id, "School Staff"),
                 "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                 "deadline": a.deadline.isoformat() if a.deadline else None,
+                "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                 "has_attachment": bool(getattr(a, "attachment_path", None)),
                 "attachment_name": getattr(a, "attachment_name", None),
                 "attachment_type": getattr(a, "attachment_type", None),
@@ -3790,13 +4376,34 @@ def api_student_overview():
             {
                 "id": m.id,
                 "title": m.title,
-                "description": m.description,
+                "description": m.description or "",
                 "filename": m.filename,
                 "file_size": getattr(m, "file_size", None),
                 "subject_name": subj_map.get(m.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(m.teacher_id, "School Staff"),
+                "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
             }
             for m in materials
             if not getattr(m, "is_archived", False)
+        ],
+        "classroom_notes": [
+            {
+                "id": n.id,
+                "title": n.title,
+                "description": n.description or "",
+                "topic": n.topic or "",
+                "subject_name": subj_map.get(n.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                "has_attachment": bool(n.attachment_path),
+                "attachment_name": n.attachment_name,
+                "attachment_type": n.attachment_type,
+                "file_size": n.file_size,
+                "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+            }
+            for n in classroom_notes
         ],
         "announcements": [
             {
@@ -3830,7 +4437,7 @@ def api_student_overview():
                     "status": a.status,
                     "remarks": a.remarks or "",
                 }
-                for a in att_records[:20]
+                for a in att_records[:30]
             ],
         },
         "terms": [
@@ -3851,7 +4458,9 @@ def api_student_submit_assignment(assignment_id):
     if err:
         return err
     school_id = get_current_school_id()
-    stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first_or_404()
+    stu = _resolve_current_student(school_id)
+    if not stu:
+        return jsonify({"error": "Student profile not found."}), 404
     assignment = Assignment.query.filter_by(id=assignment_id, school_id=school_id, class_id=stu.class_id).first_or_404()
     file = request.files.get("file")
 
@@ -3899,10 +4508,14 @@ def api_parent_overview():
     links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all() if p else []
     children = [link.student for link in links if link.student and link.student.school_id == school_id]
 
+    school_obj = db.session.get(School, school_id)
     terms = Term.query.filter_by(school_id=school_id).all()
+    active_term_obj = next((t for t in terms if t.is_active), terms[0] if terms else None)
+    active_ay = db.session.get(AcademicYear, active_term_obj.academic_year_id) if (active_term_obj and active_term_obj.academic_year_id) else None
     term_map = {t.id: t.name for t in terms}
     class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
     subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in Teacher.query.filter_by(school_id=school_id).all()}
 
     children_payload = []
     class_ids = []
@@ -3950,6 +4563,17 @@ def api_parent_overview():
             .order_by(Material.id.desc())
             .all()
         )
+        child_notes = (
+            ClassroomNote.query.filter_by(
+                school_id=school_id,
+                class_id=child.class_id,
+                is_published=True,
+                is_archived=False,
+            )
+            .order_by(ClassroomNote.created_at.desc())
+            .all()
+        )
+        child_class_name = class_map.get(child.class_id, "—")
         children_payload.append({
             "id": child.id,
             "admission_no": child.admission_no,
@@ -3957,7 +4581,13 @@ def api_parent_overview():
             "last_name": child.last_name,
             "gender": child.gender,
             "class_id": child.class_id,
-            "class_name": class_map.get(child.class_id, "—"),
+            "class_name": child_class_name,
+            "school_name": school_obj.name if school_obj else None,
+            "active_term": {
+                "id": active_term_obj.id,
+                "name": active_term_obj.name,
+                "academic_year": active_ay.year if active_ay else str(datetime.date.today().year),
+            } if active_term_obj else None,
             "exams": [
                 {
                     "id": ex.id,
@@ -3977,10 +4607,13 @@ def api_parent_overview():
                 {
                     "id": a.id,
                     "title": a.title,
-                    "description": a.description,
+                    "description": a.description or "",
                     "subject_name": subj_map.get(a.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(a.teacher_id, "School Staff"),
                     "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                     "deadline": a.deadline.isoformat() if a.deadline else None,
+                    "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                     "has_attachment": bool(getattr(a, "attachment_path", None)),
                     "attachment_name": getattr(a, "attachment_name", None),
                     "attachment_type": getattr(a, "attachment_type", None),
@@ -3991,13 +4624,34 @@ def api_parent_overview():
                 {
                     "id": m.id,
                     "title": m.title,
-                    "description": m.description,
+                    "description": m.description or "",
                     "filename": m.filename,
                     "file_size": getattr(m, "file_size", None),
                     "subject_name": subj_map.get(m.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(m.teacher_id, "School Staff"),
+                    "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
                 }
                 for m in child_materials
                 if not getattr(m, "is_archived", False)
+            ],
+            "classroom_notes": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "description": n.description or "",
+                    "topic": n.topic or "",
+                    "subject_name": subj_map.get(n.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                    "has_attachment": bool(n.attachment_path),
+                    "attachment_name": n.attachment_name,
+                    "attachment_type": n.attachment_type,
+                    "file_size": n.file_size,
+                    "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                    "created_at": n.created_at.isoformat() if n.created_at else None,
+                }
+                for n in child_notes
             ],
             "fee_balances": [
                 {
@@ -4107,6 +4761,9 @@ def api_parent_overview():
 @api.route("/billing/plans", methods=["GET"])
 @login_required
 def api_billing_plans():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
     school_id = get_current_school_id()
     school = School.query.filter_by(id=school_id, is_active=True).first_or_404()
     subs = (
@@ -6272,11 +6929,7 @@ def api_student_timetable():
         return err
     school_id = get_current_school_id()
 
-    stu = None
-    if current_user.student_id:
-        stu = Student.query.filter_by(id=current_user.student_id, school_id=school_id).first()
-    if not stu:
-        stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+    stu = _resolve_current_student(school_id)
     if not stu or not stu.class_id:
         return jsonify({"timetable": []})
 
@@ -6310,11 +6963,7 @@ def api_student_attendance():
         return err
     school_id = get_current_school_id()
 
-    stu = None
-    if current_user.student_id:
-        stu = Student.query.filter_by(id=current_user.student_id, school_id=school_id).first()
-    if not stu:
-        stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+    stu = _resolve_current_student(school_id)
     if not stu:
         return jsonify({"error": "Student not found."}), 404
 

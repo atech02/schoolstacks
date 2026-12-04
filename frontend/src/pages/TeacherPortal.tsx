@@ -19,12 +19,14 @@ import {
   DonutChart,
   QuickActionGrid,
 } from '../components/dashboard';
+import { getDeadlineStatus } from '../utils/deadlines';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
   { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill', section: 'CLASSROOM' },
   { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check', section: 'CLASSROOM' },
   { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'ACADEMICS' },
   { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill', section: 'ACADEMICS' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'ACADEMICS' },
   { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
@@ -51,7 +53,23 @@ export const TeacherPortal: React.FC = () => {
     updated_at: string | null;
   } | null>(null);
   const [attIsEditing, setAttIsEditing] = useState(false);
+  const [savingAtt, setSavingAtt] = useState(false);
   const [attRemarksMap, setAttRemarksMap] = useState<Record<number, string>>({});
+
+  // Classroom Notes form & edit modal
+  const [noteForm, setNoteForm] = useState({
+    title: '',
+    description: '',
+    topic: '',
+    class_id: '',
+    subject_id: '',
+    publication_date: new Date().toISOString().slice(0, 10),
+    is_published: true,
+  });
+  const [noteFile, setNoteFile] = useState<File | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
+  const [editingNote, setEditingNote] = useState<any | null>(null);
+  const [editNoteFile, setEditNoteFile] = useState<File | null>(null);
 
   // Results state
   const [resClassId, setResClassId] = useState('');
@@ -112,10 +130,13 @@ export const TeacherPortal: React.FC = () => {
       const res = await apiFetch(`/api/teacher/attendance/${classId}?date=${date}`);
       setAttStudents(res.students || []);
       const nextMap: Record<number, string> = {};
+      const nextRemarks: Record<number, string> = {};
       (res.students || []).forEach((s: any) => {
         nextMap[s.id] = s.status || 'Present';
+        nextRemarks[s.id] = s.remarks || '';
       });
       setAttMap(nextMap);
+      setAttRemarksMap(nextRemarks);
       setAttInfo({
         already_recorded: Boolean(res.already_recorded),
         present_count: res.present_count || 0,
@@ -130,27 +151,37 @@ export const TeacherPortal: React.FC = () => {
   };
 
   const saveAttendance = async () => {
+    if (savingAtt || !attClassId) return;
+    setSavingAtt(true);
+    setError(null);
+    setMessage(null);
     try {
+      // Initial submission ALWAYS sends allow_edit: false so server & DB enforce one-time submission
+      const isCorrectionUpdate = Boolean(attInfo?.already_recorded && attIsEditing);
       const res = await apiFetch(`/api/teacher/attendance/${attClassId}`, {
         method: 'POST',
         body: JSON.stringify({
           date: attDate,
           records: attMap,
           remarks: attRemarksMap,
-          allow_edit: attIsEditing,
+          allow_edit: isCorrectionUpdate,
         }),
       });
+      setAttIsEditing(false);
       setMessage(res.message || 'Daily attendance register successfully saved.');
       await loadAttendanceSheet(attClassId, attDate);
       await loadOverview();
     } catch (err: any) {
       if (err.code === 'ATTENDANCE_ALREADY_SAVED' || err.status === 409) {
+        setMessage(null);
         setError(err.message || 'Daily attendance for this class and date has already been saved.');
         setAttIsEditing(false);
         await loadAttendanceSheet(attClassId, attDate);
       } else {
         setError(err.message);
       }
+    } finally {
+      setSavingAtt(false);
     }
   };
 
@@ -295,6 +326,106 @@ export const TeacherPortal: React.FC = () => {
     }
   };
 
+  const handleCreateNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setSavingNote(true);
+    try {
+      const fd = new FormData();
+      fd.append('title', noteForm.title);
+      fd.append('description', noteForm.description);
+      fd.append('topic', noteForm.topic);
+      fd.append('class_id', noteForm.class_id);
+      fd.append('subject_id', noteForm.subject_id);
+      fd.append('publication_date', noteForm.publication_date);
+      fd.append('is_published', String(noteForm.is_published));
+      if (noteFile) fd.append('file', noteFile);
+
+      const res = await apiFetch('/api/teacher/notes', {
+        method: 'POST',
+        body: fd,
+      });
+      setMessage(res.message || 'Classroom note uploaded successfully.');
+      setNoteForm({
+        title: '',
+        description: '',
+        topic: '',
+        class_id: '',
+        subject_id: '',
+        publication_date: new Date().toISOString().slice(0, 10),
+        is_published: true,
+      });
+      setNoteFile(null);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleUpdateNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingNote) return;
+    setError(null);
+    setMessage(null);
+    setSavingNote(true);
+    try {
+      const fd = new FormData();
+      fd.append('title', editingNote.title || '');
+      fd.append('description', editingNote.description || '');
+      fd.append('topic', editingNote.topic || '');
+      fd.append('is_published', String(Boolean(editingNote.is_published)));
+      if (editingNote.publication_date) {
+        fd.append('publication_date', editingNote.publication_date);
+      }
+      if (editNoteFile) fd.append('file', editNoteFile);
+
+      const res = await apiFetch(`/api/teacher/notes/${editingNote.id}`, {
+        method: 'PUT',
+        body: fd,
+      });
+      setMessage(res.message || 'Classroom note updated.');
+      setEditingNote(null);
+      setEditNoteFile(null);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleArchiveNote = async (noteId: number, currentStatus: boolean) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch(`/api/teacher/notes/${noteId}/archive`, {
+        method: 'POST',
+        body: JSON.stringify({ is_archived: !currentStatus }),
+      });
+      setMessage(res.message);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleDeleteNote = async (noteId: number) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch(`/api/teacher/notes/${noteId}`, {
+        method: 'DELETE',
+      });
+      setMessage(res.message);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
   if (loading) return <LoadingState message="Loading Teacher Portal..." />;
 
   const classes = data?.classes || [];
@@ -302,6 +433,7 @@ export const TeacherPortal: React.FC = () => {
   const exams = data?.exams || [];
   const assignments = data?.assignments || [];
   const materials = data?.materials || [];
+  const classroomNotes = data?.classroom_notes || [];
   const announcements = data?.announcements || [];
   const classSubjectMap: Record<number, number[]> = data?.class_subject_map || {};
 
@@ -321,14 +453,19 @@ export const TeacherPortal: React.FC = () => {
       ? subjects.filter((s: any) => classSubjectMap[Number(matClassId)].includes(s.id))
       : subjects;
 
+  const availableNoteSubjects =
+    noteForm.class_id && classSubjectMap[Number(noteForm.class_id)]
+      ? subjects.filter((s: any) => classSubjectMap[Number(noteForm.class_id)].includes(s.id))
+      : subjects;
+
   // Live attendance counts
   const presentCount = Object.values(attMap).filter((v) => v === 'Present').length;
   const absentCount = Object.values(attMap).filter((v) => v === 'Absent').length;
 
   return (
     <AppLayout
-      title={`Teacher Portal — ${data?.teacher?.first_name || ''} ${data?.teacher?.last_name || ''}`}
-      subtitle={`Staff No: ${data?.teacher?.staff_no || '—'} • Specialization: ${data?.teacher?.specialization || 'General'}`}
+      title="Teacher Portal"
+      subtitle={`Specialization: ${data?.teacher?.specialization || 'General'} • Assigned Classes: ${classes.length}`}
       navItems={TEACHER_NAV}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
@@ -904,12 +1041,14 @@ export const TeacherPortal: React.FC = () => {
 
               <div className="d-flex justify-content-end gap-2">
                 <Button
-                  variant={attInfo?.already_recorded && !attIsEditing ? 'secondary' : 'accent'}
+                  variant={attInfo?.already_recorded && !attIsEditing ? 'outline' : 'accent'}
                   icon={attInfo?.already_recorded && !attIsEditing ? 'bi-lock-fill' : 'bi-check2-circle'}
-                  disabled={!attIsEditing}
+                  disabled={!attIsEditing || savingAtt}
                   onClick={saveAttendance}
                 >
-                  {attInfo?.already_recorded
+                  {savingAtt
+                    ? 'Saving Attendance...'
+                    : attInfo?.already_recorded
                     ? attIsEditing
                       ? 'Update Register Changes'
                       : 'Attendance Already Saved'
@@ -1207,15 +1346,30 @@ export const TeacherPortal: React.FC = () => {
             </Card>
           </div>
           <div className="col-lg-7">
-            <Card title="Published Assignments & Submissions">
+            <Card title="My Published Assignments & Submissions" subtitle="Only assignments authored by you appear here">
               <DataTable
                 rows={assignments}
                 columns={[
-                  { header: 'Title', render: (a) => <span className="fw-bold">{a.title}</span> },
+                  {
+                    header: 'Title & Description',
+                    render: (a) => (
+                      <div>
+                        <div className="fw-bold text-dark">{a.title}</div>
+                        {a.description && <div className="small text-muted">{a.description}</div>}
+                        <div className="small text-secondary mt-1">
+                          <i className="bi bi-person me-1" />
+                          {a.teacher_name || `${data?.teacher?.first_name || ''} ${data?.teacher?.last_name || ''}`.trim() || 'You'}
+                        </div>
+                      </div>
+                    ),
+                  },
                   { header: 'Class / Subject', render: (a) => `${a.class_name} • ${a.subject_name}` },
                   {
                     header: 'Deadline',
-                    render: (a) => a.deadline?.slice(0, 10) || '—',
+                    render: (a) => {
+                      const dl = getDeadlineStatus(a.deadline);
+                      return <Badge variant={dl.variant}>{dl.label}</Badge>;
+                    },
                   },
                   {
                     header: 'Attachment',
@@ -1250,6 +1404,242 @@ export const TeacherPortal: React.FC = () => {
                   },
                 ]}
               />
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* ── CLASSROOM NOTES TAB ── */}
+      {activeTab === 'notes' && (
+        <div className="row g-4">
+          <div className="col-lg-5">
+            <Card
+              title="Upload Classroom Notes"
+              subtitle="Share lesson notes with your assigned classes (PDF, DOC/DOCX, PPT/PPTX, JPG, PNG)"
+            >
+              <form onSubmit={handleCreateNote}>
+                <FormField label="Note Title" required>
+                  <input
+                    className="edu-input"
+                    value={noteForm.title}
+                    onChange={(e) => setNoteForm({ ...noteForm, title: e.target.value })}
+                    placeholder="e.g. Week 4 — Quadratic Equations Summary"
+                    required
+                  />
+                </FormField>
+                <FormField label="Topic / Chapter (Optional)">
+                  <input
+                    className="edu-input"
+                    value={noteForm.topic}
+                    onChange={(e) => setNoteForm({ ...noteForm, topic: e.target.value })}
+                    placeholder="e.g. Chapter 3: Algebra"
+                  />
+                </FormField>
+                <div className="row g-2">
+                  <div className="col-6">
+                    <FormField label="Assigned Class" required>
+                      <select
+                        className="edu-select"
+                        value={noteForm.class_id}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, class_id: e.target.value, subject_id: '' })
+                        }
+                        required
+                      >
+                        <option value="">-- Class --</option>
+                        {classes.map((c: any) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Assigned Subject" required>
+                      <select
+                        className="edu-select"
+                        value={noteForm.subject_id}
+                        onChange={(e) => setNoteForm({ ...noteForm, subject_id: e.target.value })}
+                        disabled={!noteForm.class_id}
+                        required
+                      >
+                        <option value="">-- Subject --</option>
+                        {availableNoteSubjects.map((s: any) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+                <div className="row g-2">
+                  <div className="col-6">
+                    <FormField label="Publication Date">
+                      <input
+                        type="date"
+                        className="edu-input"
+                        value={noteForm.publication_date}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, publication_date: e.target.value })
+                        }
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Visibility">
+                      <select
+                        className="edu-select"
+                        value={noteForm.is_published ? 'published' : 'draft'}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, is_published: e.target.value === 'published' })
+                        }
+                      >
+                        <option value="published">Published (Visible to Class)</option>
+                        <option value="draft">Draft (Private)</option>
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+                <FormField label="Lesson Description / Notes Summary">
+                  <textarea
+                    rows={3}
+                    className="edu-textarea"
+                    value={noteForm.description}
+                    onChange={(e) => setNoteForm({ ...noteForm, description: e.target.value })}
+                    placeholder="Key takeaways, board summary, or reading instructions..."
+                  />
+                </FormField>
+                <FormField label="Attachment (PDF, DOC, DOCX, PPT, PPTX, JPG, PNG — max 15MB)">
+                  <input
+                    type="file"
+                    className="edu-input"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png"
+                    onChange={(e) => setNoteFile(e.target.files?.[0] || null)}
+                  />
+                  {noteFile && (
+                    <div className="d-flex align-items-center justify-content-between mt-1 p-2 bg-light rounded border small">
+                      <span className="text-truncate me-2">
+                        <i className="bi bi-paperclip me-1" />
+                        {noteFile.name}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-link text-danger p-0 text-decoration-none"
+                        onClick={() => setNoteFile(null)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </FormField>
+                <Button
+                  type="submit"
+                  variant="accent"
+                  className="w-100"
+                  icon="bi-journal-plus"
+                  disabled={savingNote}
+                >
+                  {savingNote ? 'Uploading Note...' : 'Upload Classroom Note'}
+                </Button>
+              </form>
+            </Card>
+          </div>
+
+          <div className="col-lg-7">
+            <Card
+              title="My Uploaded Classroom Notes"
+              subtitle="Only classroom notes authored by you appear here"
+            >
+              {classroomNotes.length === 0 ? (
+                <div className="text-center py-5 text-muted">
+                  <i className="bi bi-journal-bookmark fs-1 d-block mb-2 opacity-50" />
+                  <div className="fw-semibold">No Classroom Notes Uploaded Yet</div>
+                  <div className="small">
+                    Upload your first classroom note using the form to share lesson notes with your students.
+                  </div>
+                </div>
+              ) : (
+                <DataTable
+                  rows={classroomNotes}
+                  columns={[
+                    {
+                      header: 'Note Details',
+                      render: (n) => (
+                        <div>
+                          <div className="fw-bold text-dark">
+                            {n.title}{' '}
+                            {!n.is_published && <Badge variant="mustard">Draft</Badge>}
+                            {n.is_archived && <Badge variant="neutral">Archived</Badge>}
+                          </div>
+                          {n.topic && <div className="small text-primary">Topic: {n.topic}</div>}
+                          {n.description && <div className="small text-muted">{n.description}</div>}
+                          <div className="small text-secondary mt-1">
+                            <i className="bi bi-person me-1" />
+                            {n.teacher_name || 'You'}
+                          </div>
+                        </div>
+                      ),
+                    },
+                    { header: 'Class / Subject', render: (n) => `${n.class_name} • ${n.subject_name}` },
+                    {
+                      header: 'Date',
+                      render: (n) =>
+                        n.publication_date
+                          ? new Date(n.publication_date).toLocaleDateString('en-GB', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : '—',
+                    },
+                    {
+                      header: 'Actions',
+                      render: (n) => (
+                        <div className="d-flex flex-wrap gap-1">
+                          {n.has_attachment && (
+                            <a
+                              href={`/api/notes/${n.id}/download`}
+                              className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                              title="Download attachment"
+                            >
+                              <i className="bi bi-download" />
+                            </a>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="Edit note"
+                            onClick={() => {
+                              setEditingNote({ ...n });
+                              setEditNoteFile(null);
+                            }}
+                          >
+                            <i className="bi bi-pencil" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={n.is_archived ? 'primary' : 'outline'}
+                            title={n.is_archived ? 'Restore note' : 'Archive note'}
+                            onClick={() => handleArchiveNote(n.id, n.is_archived)}
+                          >
+                            <i className={`bi ${n.is_archived ? 'bi-arrow-clockwise' : 'bi-archive'}`} />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="Delete note"
+                            onClick={() => handleDeleteNote(n.id)}
+                          >
+                            <i className="bi bi-trash text-danger" />
+                          </Button>
+                        </div>
+                      ),
+                    },
+                  ]}
+                />
+              )}
             </Card>
           </div>
         </div>
@@ -1324,6 +1714,7 @@ export const TeacherPortal: React.FC = () => {
                   <input
                     type="file"
                     className="edu-input"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png,.txt"
                     onChange={(e) => setMatFile(e.target.files?.[0] || null)}
                     required
                   />
@@ -1335,22 +1726,29 @@ export const TeacherPortal: React.FC = () => {
             </Card>
           </div>
           <div className="col-lg-7">
-            <Card title="Study Materials Archive">
+            <Card title="My Study Materials" subtitle="Only study materials uploaded by you appear here">
               <DataTable
                 rows={materials}
                 columns={[
                   {
-                    header: 'Title',
+                    header: 'Title & Description',
                     render: (m) => (
                       <div>
                         <span className="fw-bold">{m.title}</span>
                         {m.is_archived && <span className="badge bg-secondary ms-1">Archived</span>}
                         <div className="small text-muted">{m.description}</div>
+                        <div className="small text-secondary mt-1">
+                          <i className="bi bi-person me-1" />
+                          {m.teacher_name || 'You'}
+                        </div>
                       </div>
                     ),
                   },
-                  { header: 'Class', render: (m) => m.class_name },
-                  { header: 'Subject', render: (m) => m.subject_name },
+                  { header: 'Class / Subject', render: (m) => `${m.class_name} • ${m.subject_name}` },
+                  {
+                    header: 'Deadline',
+                    render: () => <Badge variant="neutral">No deadline</Badge>,
+                  },
                   {
                     header: 'Actions',
                     render: (m) => (
@@ -1379,6 +1777,98 @@ export const TeacherPortal: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Edit Classroom Note Modal */}
+      <Modal
+        open={Boolean(editingNote)}
+        title="Edit Classroom Note"
+        onClose={() => {
+          setEditingNote(null);
+          setEditNoteFile(null);
+        }}
+      >
+        {editingNote && (
+          <form onSubmit={handleUpdateNote}>
+            <FormField label="Note Title" required>
+              <input
+                className="edu-input"
+                value={editingNote.title || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, title: e.target.value })}
+                required
+              />
+            </FormField>
+            <FormField label="Topic / Chapter">
+              <input
+                className="edu-input"
+                value={editingNote.topic || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, topic: e.target.value })}
+              />
+            </FormField>
+            <FormField label="Description">
+              <textarea
+                rows={3}
+                className="edu-textarea"
+                value={editingNote.description || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, description: e.target.value })}
+              />
+            </FormField>
+            <div className="row g-2">
+              <div className="col-6">
+                <FormField label="Publication Date">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={editingNote.publication_date || ''}
+                    onChange={(e) =>
+                      setEditingNote({ ...editingNote, publication_date: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-6">
+                <FormField label="Visibility">
+                  <select
+                    className="edu-select"
+                    value={editingNote.is_published ? 'published' : 'draft'}
+                    onChange={(e) =>
+                      setEditingNote({
+                        ...editingNote,
+                        is_published: e.target.value === 'published',
+                      })
+                    }
+                  >
+                    <option value="published">Published</option>
+                    <option value="draft">Draft</option>
+                  </select>
+                </FormField>
+              </div>
+            </div>
+            <FormField label="Replace Attachment (Optional)">
+              <input
+                type="file"
+                className="edu-input"
+                accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png"
+                onChange={(e) => setEditNoteFile(e.target.files?.[0] || null)}
+              />
+            </FormField>
+            <div className="d-flex justify-content-end gap-2 mt-3">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setEditingNote(null);
+                  setEditNoteFile(null);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" variant="accent" disabled={savingNote}>
+                {savingNote ? 'Saving...' : 'Save Changes'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       {/* ── ANNOUNCEMENTS TAB ── */}
       {activeTab === 'announcements' && (

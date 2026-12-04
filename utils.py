@@ -431,7 +431,7 @@ def find_user_for_login(identifier: str, school_subdomain: str | None = None, ta
         clean_sub = school_subdomain.strip().lower()
         resolved_school = School.query.filter_by(subdomain=clean_sub, is_active=True).first()
 
-    # 2. School-scoped lookup (username or email case-insensitive)
+    # 2. School-scoped lookup (username, email, student admission_no, or teacher staff_no — case-insensitive)
     if resolved_school:
         user = User.query.filter(
             User.school_id == resolved_school.id,
@@ -439,6 +439,31 @@ def find_user_for_login(identifier: str, school_subdomain: str | None = None, ta
         ).first()
         if user:
             return user
+
+        # Fallback: Student lookup by admission_no within resolved school
+        from models import Student, Teacher
+        stu = Student.query.filter(
+            Student.school_id == resolved_school.id,
+            func.lower(Student.admission_no) == id_lower,
+        ).first()
+        if stu:
+            if stu.user_id:
+                u = User.query.filter_by(id=stu.user_id, school_id=resolved_school.id).first()
+                if u:
+                    return u
+            u = User.query.filter_by(student_id=stu.id, school_id=resolved_school.id).first()
+            if u:
+                return u
+
+        # Fallback: Teacher lookup by staff_no within resolved school
+        tchr = Teacher.query.filter(
+            Teacher.school_id == resolved_school.id,
+            func.lower(Teacher.staff_no) == id_lower,
+        ).first()
+        if tchr and tchr.user_id:
+            u = User.query.filter_by(id=tchr.user_id, school_id=resolved_school.id).first()
+            if u:
+                return u
 
     # 3. Single-school convenience fallback
     if not resolved_school:
@@ -451,11 +476,24 @@ def find_user_for_login(identifier: str, school_subdomain: str | None = None, ta
             if user:
                 return user
 
-    # 4. Global fallback across users (by email or username)
+    # 4. Global fallback across users (by email, username, or student admission_no)
     user = User.query.filter(
         (func.lower(User.username) == id_lower) | (func.lower(User.email) == id_lower)
     ).first()
-    return user
+    if user:
+        return user
+
+    from models import Student
+    stu_global = Student.query.filter(func.lower(Student.admission_no) == id_lower).first()
+    if stu_global:
+        if stu_global.user_id:
+            u = db.session.get(User, stu_global.user_id)
+            if u:
+                return u
+        u = User.query.filter_by(student_id=stu_global.id).first()
+        if u:
+            return u
+    return None
 
 
 def handle_superadmin_recovery(data: dict | None = None, header_token: str | None = None) -> tuple[dict, int]:
