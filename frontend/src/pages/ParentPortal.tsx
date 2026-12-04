@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
+import { useAuth } from '../hooks/useAuth';
 import {
   AlertBanner,
   Badge,
@@ -13,20 +14,28 @@ import {
   Modal,
   StatCard,
 } from '../components/ui';
+import {
+  DashboardHeader,
+  StatisticCard as ModernStatCard,
+  DonutChart,
+  QuickActionGrid,
+} from '../components/dashboard';
 
 const PARENT_NAV: NavItem[] = [
-  { id: 'overview', label: 'Children Overview', icon: 'bi-people-fill' },
-  { id: 'fees', label: 'Pay School Fees', icon: 'bi-credit-card-2-front-fill' },
-  { id: 'results', label: 'Exam Results & Reports', icon: 'bi-award-fill' },
-  { id: 'exams', label: 'Examination Schedule', icon: 'bi-calendar-event-fill' },
-  { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill' },
-  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill' },
-  { id: 'attendance', label: 'Attendance History', icon: 'bi-calendar-check-fill' },
-  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill' },
+  { id: 'overview', label: 'Children Overview', icon: 'bi-people-fill', section: 'FAMILY PORTAL' },
+  { id: 'results', label: 'Exam Results & Reports', icon: 'bi-award-fill', section: 'STUDENT PROGRESS' },
+  { id: 'attendance', label: 'Attendance History', icon: 'bi-calendar-check-fill', section: 'STUDENT PROGRESS' },
+  { id: 'timetable', label: 'Child Timetable', icon: 'bi-calendar3-week', section: 'STUDENT PROGRESS' },
+  { id: 'exams', label: 'Examination Schedule', icon: 'bi-calendar-event-fill', section: 'STUDENT PROGRESS' },
+  { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill', section: 'STUDENT PROGRESS' },
+  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'STUDENT PROGRESS' },
+  { id: 'fees', label: 'Pay School Fees', icon: 'bi-credit-card-2-front-fill', section: 'FINANCE' },
+  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
 ];
 
 export const ParentPortal: React.FC = () => {
   const navigate = useNavigate();
+  const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('overview');
   const [data, setData] = useState<any>(null);
   const [selectedChildId, setSelectedChildId] = useState<number | null>(null);
@@ -139,36 +148,180 @@ export const ParentPortal: React.FC = () => {
         </Card>
       ) : (
         <>
+          <DashboardHeader
+            title="Guardian & Family Portal"
+            userName={data?.parent?.first_name ? `${data.parent.first_name} ${data.parent.last_name}` : user?.username || 'Parent'}
+            userRole="Guardian Portal"
+            schoolName={school?.name || child.school_name || 'SchoolStacks Academy'}
+            academicTerm={child.terms?.[0]?.name || 'Term 1'}
+            academicYear="2026"
+            badgeText={`Viewing: ${child.first_name} ${child.last_name}`}
+            badgeVariant="gold"
+            quickStats={[
+              {
+                label: 'Class',
+                value: child.class_name,
+                icon: 'bi-door-open',
+              },
+              {
+                label: 'Tuition Balance',
+                value: `K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(0)}`,
+                icon: 'bi-wallet2',
+              },
+              {
+                label: 'Enrolled Children',
+                value: children.length,
+                icon: 'bi-people',
+              },
+            ]}
+            actions={
+              Number(child.fee_balances?.[0]?.balance || 0) > 0 ? (
+                <Button
+                  size="sm"
+                  variant="accent"
+                  icon="bi-phone"
+                  onClick={() => {
+                    const b = child.fee_balances?.[0];
+                    if (b) {
+                      setCheckoutItem({
+                        studentId: child.id,
+                        studentName: `${child.first_name} ${child.last_name}`,
+                        termId: b.term_id,
+                        termName: b.term_name,
+                        balance: b.balance,
+                      });
+                      setPayAmount(String(b.balance));
+                    }
+                  }}
+                >
+                  Pay Child Fees
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon="bi-award"
+                  onClick={() => setActiveTab('results')}
+                >
+                  View Reports
+                </Button>
+              )
+            }
+          />
+
+          {/* Child Switcher Pills (If multiple children linked) */}
+          {children.length > 1 && (
+            <div className="card border-0 mb-4 bg-white shadow-sm p-2 rounded-3">
+              <div className="d-flex align-items-center gap-2 flex-wrap">
+                <span className="small fw-bold text-muted ps-2">Select Student:</span>
+                {children.map((c: any) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`btn btn-sm rounded-pill fw-semibold ${
+                      child.id === c.id
+                        ? 'btn-primary px-3 shadow-sm'
+                        : 'btn-outline-secondary px-3 border-0'
+                    }`}
+                    onClick={() => setSelectedChildId(c.id)}
+                  >
+                    <i className="bi bi-person-fill me-1" />
+                    {c.first_name} ({c.class_name})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quick Actions Grid */}
+          <div className="mb-4">
+            <QuickActionGrid
+              columns={4}
+              actions={[
+                {
+                  icon: 'bi-credit-card-2-front-fill',
+                  label: 'Pay School Fees',
+                  description: 'Mobile money online checkout',
+                  color: '#D97706',
+                  badge: Number(child.fee_balances?.[0]?.balance || 0) > 0 ? `K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(0)}` : undefined,
+                  onClick: () => setActiveTab('fees'),
+                },
+                {
+                  icon: 'bi-award-fill',
+                  label: 'Academic Results',
+                  description: 'Term marks & PDF report card',
+                  color: '#002583',
+                  onClick: () => setActiveTab('results'),
+                },
+                {
+                  icon: 'bi-calendar3-week',
+                  label: 'Child Timetable',
+                  description: 'Weekly subjects & periods',
+                  color: '#7C3AED',
+                  onClick: () => setActiveTab('timetable'),
+                },
+                {
+                  icon: 'bi-calendar-check-fill',
+                  label: 'Attendance History',
+                  description: 'Daily presence & absences',
+                  color: '#059669',
+                  onClick: () => setActiveTab('attendance'),
+                },
+              ]}
+            />
+          </div>
+
+          {/* Modern Statistic Cards */}
           <div className="row g-3 mb-4">
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-person-badge-fill"
-                label="Selected Child"
+                label="Active Student"
                 value={`${child.first_name} ${child.last_name}`}
                 variant="blue"
+                trend={{
+                  text: `Admission: ${child.admission_no || '-'}`,
+                  positive: true,
+                }}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-door-open-fill"
                 label="Enrolled Class"
                 value={child.class_name}
+                variant="purple"
+                trend={{
+                  text: child.class_teacher_name ? `Class Teacher: ${child.class_teacher_name}` : 'Enrolled',
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('timetable')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-wallet2"
-                label="Outstanding Balance"
+                label="Outstanding Fees"
                 value={`K${Number(child.fee_balances?.[0]?.balance || 0).toFixed(2)}`}
-                variant="mustard"
-                accentTop
+                variant={Number(child.fee_balances?.[0]?.balance || 0) > 0 ? 'rose' : 'emerald'}
+                trend={{
+                  text: Number(child.fee_balances?.[0]?.balance || 0) > 0 ? 'Payment Outstanding' : 'Fees Cleared',
+                  positive: Number(child.fee_balances?.[0]?.balance || 0) <= 0,
+                }}
+                onClick={() => setActiveTab('fees')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-calendar2-check-fill"
                 label="Attendance Logs"
                 value={child.attendance?.length || 0}
+                variant="emerald"
+                trend={{
+                  text: `${child.attendance?.filter((a: any) => a.status === 'Present').length || 0} Present Days`,
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('attendance')}
               />
             </div>
           </div>
@@ -272,16 +425,14 @@ export const ParentPortal: React.FC = () => {
               title={`Academic Results — ${child.first_name}`}
               className="mb-4"
               actions={
-                child.fee_balances?.[0] && (
-                  <a
-                    href={`/student/report-card/${child.id}/${child.fee_balances[0].term_id}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="edu-btn edu-btn-primary edu-btn-sm"
-                  >
-                    <i className="bi bi-file-earmark-pdf" /> Download PDF Report Card
-                  </a>
-                )
+                <a
+                  href={`/student/report-card/${child.id}/${child.terms?.[0]?.id || child.fee_balances?.[0]?.term_id || 1}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
+                >
+                  <i className="bi bi-file-earmark-pdf-fill me-1" /> Download Official Report Card (PDF)
+                </a>
               }
             >
               <DataTable
@@ -293,6 +444,60 @@ export const ParentPortal: React.FC = () => {
                   { header: 'Grade', render: (r) => <Badge variant="mustard">{r.grade}</Badge> },
                 ]}
               />
+            </Card>
+          )}
+
+          {/* ── CHILD TIMETABLE ── */}
+          {activeTab === 'timetable' && (
+            <Card
+              title={`Weekly Class Timetable — ${child.first_name} (${child.class_name})`}
+              subtitle="Daily lesson periods, subjects, and classroom venues"
+              className="mb-4"
+            >
+              {!child.timetable || child.timetable.length === 0 ? (
+                <div className="text-center py-4 text-muted">
+                  <i className="bi bi-calendar3-week fs-1 mb-2 d-block" />
+                  <div className="fw-bold">No Timetable Published</div>
+                  <div className="small">The school administrator has not published a timetable for {child.class_name} yet.</div>
+                </div>
+              ) : (
+                <div className="d-flex flex-column gap-3">
+                  {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
+                    const daySlots = child.timetable.filter((t: any) => t.day.toLowerCase() === day.toLowerCase());
+                    return (
+                      <div key={day} className="border rounded p-3 bg-light">
+                        <div className="d-flex justify-content-between align-items-center mb-2">
+                          <h6 className="fw-bold text-primary mb-0">{day}</h6>
+                          <Badge variant={daySlots.length > 0 ? 'blue' : 'neutral'}>
+                            {daySlots.length} Lesson{daySlots.length === 1 ? '' : 's'}
+                          </Badge>
+                        </div>
+                        {daySlots.length === 0 ? (
+                          <div className="text-muted small fst-italic">No classes scheduled on {day}.</div>
+                        ) : (
+                          <div className="row g-2">
+                            {daySlots.map((slot: any) => (
+                              <div key={slot.id} className="col-md-6 col-lg-4">
+                                <div className="card p-2 shadow-sm border h-100 bg-white">
+                                  <div className="d-flex justify-content-between align-items-center mb-1">
+                                    <span className="badge bg-primary-subtle text-primary fw-bold">
+                                      {slot.start_time} - {slot.end_time}
+                                    </span>
+                                    <span className="small text-muted">
+                                      <i className="bi bi-geo-alt me-1" /> {slot.room || 'Main Class'}
+                                    </span>
+                                  </div>
+                                  <div className="fw-bold fs-6 text-dark">{slot.subject_name}</div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </Card>
           )}
 
@@ -430,22 +635,72 @@ export const ParentPortal: React.FC = () => {
 
           {/* ── ATTENDANCE TAB ── */}
           {activeTab === 'attendance' && (
-            <Card title={`Attendance Log — ${child.first_name}`}>
-              <DataTable
-                rows={child.attendance || []}
-                columns={[
-                  { header: 'Date', render: (a) => a.date },
-                  {
-                    header: 'Status',
-                    render: (a) => (
-                      <Badge variant={a.status === 'Present' ? 'success' : 'danger'}>
-                        {a.status}
-                      </Badge>
-                    ),
-                  },
-                ]}
-              />
-            </Card>
+            <>
+              <div className="row g-3 mb-4">
+                <div className="col-sm-6 col-xl-3">
+                  <StatCard
+                    icon="bi-pie-chart-fill"
+                    label="Attendance Rate"
+                    value={`${child.attendance_stats?.rate ?? 100}%`}
+                    variant="blue"
+                  />
+                </div>
+                <div className="col-sm-6 col-xl-3">
+                  <StatCard
+                    icon="bi-check-circle-fill"
+                    label="Days Present"
+                    value={child.attendance_stats?.present ?? 0}
+                    variant="blue"
+                  />
+                </div>
+                <div className="col-sm-6 col-xl-3">
+                  <StatCard
+                    icon="bi-x-circle-fill"
+                    label="Days Absent"
+                    value={child.attendance_stats?.absent ?? 0}
+                    variant="mustard"
+                  />
+                </div>
+                <div className="col-sm-6 col-xl-3">
+                  <StatCard
+                    icon="bi-calendar-check"
+                    label="Recorded Sessions"
+                    value={child.attendance_stats?.total ?? (child.attendance?.length || 0)}
+                  />
+                </div>
+              </div>
+
+              <Card
+                title={`Attendance Register — ${child.first_name} ${child.last_name}`}
+                subtitle={`Showing last 30 recorded roll calls for class ${child.class_name}`}
+              >
+                <DataTable
+                  rows={child.attendance || []}
+                  columns={[
+                    {
+                      header: 'Date',
+                      render: (a) => <span className="fw-bold">{a.date}</span>,
+                    },
+                    {
+                      header: 'Status',
+                      render: (a) => {
+                        let badgeVar: any = 'neutral';
+                        if (a.status === 'Present') badgeVar = 'success';
+                        else if (a.status === 'Late') badgeVar = 'mustard';
+                        else if (a.status === 'Absent') badgeVar = 'danger';
+                        else if (a.status === 'Sick') badgeVar = 'mustard';
+                        else if (a.status === 'Excused') badgeVar = 'blue';
+                        return <Badge variant={badgeVar}>{a.status}</Badge>;
+                      },
+                    },
+                    {
+                      header: 'Remarks',
+                      render: (a) => a.remarks || '—',
+                    },
+                  ]}
+                />
+              </Card>
+            </>
           )}
 
           {/* ── ANNOUNCEMENTS TAB ── */}

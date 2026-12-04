@@ -137,6 +137,41 @@ def create_app(config_class=Config):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         return resp
 
+    # ── Global API Error Handlers ─────────────────────────────────
+    from werkzeug.exceptions import HTTPException
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(e):
+        if request.path.startswith("/api/") or request.is_json or "application/json" in request.headers.get("Accept", ""):
+            response = jsonify({
+                "success": False,
+                "error": e.description or e.name,
+                "message": e.description or e.name,
+                "code": f"HTTP_{e.code}",
+            })
+            response.status_code = e.code
+            return response
+        return e
+
+    @app.errorhandler(Exception)
+    def handle_generic_exception(e):
+        logger.exception("Unhandled server exception at %s: %s", request.path, str(e))
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+
+        if request.path.startswith("/api/") or request.is_json or "application/json" in request.headers.get("Accept", ""):
+            response = jsonify({
+                "success": False,
+                "error": "Internal server error",
+                "message": "A server error occurred while processing your request. Please try again or contact support if the problem persists.",
+                "code": "INTERNAL_SERVER_ERROR",
+            })
+            response.status_code = 500
+            return response
+        raise e
+
     # ── Health check & PWA root routes ────────────────────────────
     @app.route("/health")
     def health():
@@ -176,7 +211,10 @@ def create_app(config_class=Config):
         app.config["ASSIGNMENT_UPLOAD"],
         app.config["ANNOUNCEMENT_UPLOAD"],
     ]:
-        os.makedirs(folder, exist_ok=True)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            pass
 
     # ── DB init, non-destructive column migrations + superadmin ───
     with app.app_context():
@@ -191,20 +229,58 @@ def create_app(config_class=Config):
     return app
 
 
+logger = logging.getLogger(__name__)
+
+
 def _create_superadmin(app):
-    sa_email = app.config["SUPERADMIN_EMAIL"]
-    if not User.query.filter_by(role="superadmin").first():
-        password = os.environ.get("ADMIN_PASSWORD", "SuperAdmin123!")
-        sa = User(
-            school_id=None,
-            username="superadmin",
-            email=sa_email,
-            password_hash=generate_password_hash(password),
-            role="superadmin",
-            is_verified=True,
-        )
-        db.session.add(sa)
-        db.session.commit()
+    """
+    Secure bootstrap for the initial Platform Super Administrator account.
+    - Idempotent: Does not overwrite or recreate if a superadmin account already exists.
+    - Secure: Reads initial email and password strictly from server-side environment variables.
+    - Email is normalized to lowercase and trimmed.
+    - Password is never stored in plain text; hashed using werkzeug generate_password_hash.
+    - Initial superadmin is flagged with must_change_password=True to require a password update on first login.
+    - In production, if SUPERADMIN_PASSWORD (or legacy ADMIN_PASSWORD) is missing, account creation
+      is skipped with explicit setup instructions rather than creating an insecure default account.
+    """
+    sa_email = (
+        os.environ.get("SUPERADMIN_EMAIL")
+        or app.config.get("SUPERADMIN_EMAIL")
+        or "superadmin@edumanage.zm"
+    ).strip().lower()
+
+    existing_sa = User.query.filter_by(role="superadmin").first()
+    if existing_sa:
+        if not existing_sa.email and sa_email:
+            existing_sa.email = sa_email
+            db.session.commit()
+        return
+
+    sa_password = os.environ.get("SUPERADMIN_PASSWORD") or os.environ.get("ADMIN_PASSWORD")
+
+    if not sa_password:
+        if app.config.get("TESTING"):
+            sa_password = "SuperAdmin123!"
+        else:
+            logger.warning(
+                "[SETUP REQUIRED] SUPERADMIN_PASSWORD environment variable is not configured. "
+                "Initial Super Administrator bootstrap was safely skipped. "
+                "To bootstrap the superadmin account, configure SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in your Vercel or server environment."
+            )
+            return
+
+    sa = User(
+        school_id=None,
+        username="superadmin",
+        email=sa_email,
+        password_hash=generate_password_hash(sa_password),
+        role="superadmin",
+        is_verified=True,
+        must_change_password=True,
+    )
+    db.session.add(sa)
+    db.session.commit()
+    logger.info("[SECURITY] Initial Super Administrator account '%s' created with must_change_password requirement.", sa_email)
 
 
 def _start_scheduler(app):

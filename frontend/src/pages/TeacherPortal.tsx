@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
+import { useAuth } from '../hooks/useAuth';
 import {
   AlertBanner,
   Badge,
@@ -12,17 +13,25 @@ import {
   Modal,
   StatCard,
 } from '../components/ui';
+import {
+  DashboardHeader,
+  StatisticCard as ModernStatCard,
+  DonutChart,
+  QuickActionGrid,
+} from '../components/dashboard';
 
 const TEACHER_NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2' },
-  { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill' },
-  { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check' },
-  { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill' },
-  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill' },
-  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill' },
+  { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
+  { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill', section: 'CLASSROOM' },
+  { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check', section: 'CLASSROOM' },
+  { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill', section: 'ACADEMICS' },
+  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'ACADEMICS' },
+  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
 ];
 
 export const TeacherPortal: React.FC = () => {
+  const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -42,6 +51,7 @@ export const TeacherPortal: React.FC = () => {
     updated_at: string | null;
   } | null>(null);
   const [attIsEditing, setAttIsEditing] = useState(false);
+  const [attRemarksMap, setAttRemarksMap] = useState<Record<number, string>>({});
 
   // Results state
   const [resClassId, setResClassId] = useState('');
@@ -49,6 +59,12 @@ export const TeacherPortal: React.FC = () => {
   const [resExamId, setResExamId] = useState('');
   const [resStudents, setResStudents] = useState<any[]>([]);
   const [marksMap, setMarksMap] = useState<Record<number, string>>({});
+  const [resRemarksMap, setResRemarksMap] = useState<Record<number, string>>({});
+  const [resOverallStatus, setResOverallStatus] = useState<string>('unrecorded');
+
+  // Timetable state
+  const [timetableData, setTimetableData] = useState<any[]>([]);
+  const [timetableLoading, setTimetableLoading] = useState(false);
 
   // Assignment form & submissions modal
   const [assignForm, setAssignForm] = useState({
@@ -74,7 +90,9 @@ export const TeacherPortal: React.FC = () => {
     try {
       const res = await apiFetch('/api/teacher/overview');
       setData(res);
-      if (res.classes?.[0] && !attClassId) {
+      if (res.assigned_class?.id && !attClassId) {
+        setAttClassId(String(res.assigned_class.id));
+      } else if (res.classes?.[0] && !attClassId) {
         setAttClassId(String(res.classes[0].id));
       }
     } catch (err: any) {
@@ -118,17 +136,25 @@ export const TeacherPortal: React.FC = () => {
         body: JSON.stringify({
           date: attDate,
           records: attMap,
+          remarks: attRemarksMap,
           allow_edit: attIsEditing,
         }),
       });
-      setMessage(res.message);
+      setMessage(res.message || 'Daily attendance register successfully saved.');
       await loadAttendanceSheet(attClassId, attDate);
+      await loadOverview();
     } catch (err: any) {
-      setError(err.message);
+      if (err.code === 'ATTENDANCE_ALREADY_SAVED' || err.status === 409) {
+        setError(err.message || 'Daily attendance for this class and date has already been saved.');
+        setAttIsEditing(false);
+        await loadAttendanceSheet(attClassId, attDate);
+      } else {
+        setError(err.message);
+      }
     }
   };
 
-  const markAllStatus = (status: 'Present' | 'Absent') => {
+  const markAllStatus = (status: 'Present' | 'Absent' | 'Late' | 'Excused' | 'Sick') => {
     const updated: Record<number, string> = {};
     attStudents.forEach((s) => {
       updated[s.id] = status;
@@ -143,23 +169,31 @@ export const TeacherPortal: React.FC = () => {
         `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`
       );
       setResStudents(res.students || []);
+      setResOverallStatus(res.overall_status || 'unrecorded');
       const m: Record<number, string> = {};
+      const rem: Record<number, string> = {};
       (res.students || []).forEach((s: any) => {
         m[s.id] = s.marks !== '' && s.marks !== undefined ? String(s.marks) : '';
+        rem[s.id] = s.remarks || '';
       });
       setMarksMap(m);
+      setResRemarksMap(rem);
     } catch (err: any) {
       setError(err.message);
     }
   };
 
-  const saveResults = async () => {
+  const saveResults = async (action: 'save_draft' | 'submit_for_approval' = 'submit_for_approval') => {
     try {
       const res = await apiFetch(
         `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`,
         {
           method: 'POST',
-          body: JSON.stringify({ marks: marksMap }),
+          body: JSON.stringify({
+            marks: marksMap,
+            remarks: resRemarksMap,
+            action,
+          }),
         }
       );
       setMessage(res.message);
@@ -168,6 +202,24 @@ export const TeacherPortal: React.FC = () => {
       setError(err.message);
     }
   };
+
+  const loadTimetable = useCallback(async () => {
+    setTimetableLoading(true);
+    try {
+      const res = await apiFetch('/api/teacher/timetable');
+      setTimetableData(res.timetable || []);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setTimetableLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'timetable') {
+      loadTimetable();
+    }
+  }, [activeTab, loadTimetable]);
 
   const handleCreateAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,12 +263,14 @@ export const TeacherPortal: React.FC = () => {
     fd.append('class_id', matClassId);
     fd.append('subject_id', matSubjId);
     fd.append('file', matFile);
+    setError(null);
+    setMessage(null);
     try {
       const res = await apiFetch('/api/teacher/materials', {
         method: 'POST',
         body: fd,
       });
-      setMessage(res.message);
+      setMessage(res.message || 'Study material uploaded successfully.');
       setMatTitle('');
       setMatDesc('');
       setMatFile(null);
@@ -227,6 +281,8 @@ export const TeacherPortal: React.FC = () => {
   };
 
   const handleArchiveMaterial = async (materialId: number, currentStatus: boolean) => {
+    setError(null);
+    setMessage(null);
     try {
       const res = await apiFetch(`/api/materials/${materialId}/archive`, {
         method: 'POST',
@@ -291,40 +347,257 @@ export const TeacherPortal: React.FC = () => {
 
       {activeTab === 'dashboard' && (
         <>
+          <DashboardHeader
+            title="Teacher Academic Workspace"
+            userName={user?.username || 'Teacher'}
+            userRole={
+              data?.assigned_class
+                ? data.assigned_class.is_substitute
+                  ? 'Active Substitute Class Teacher'
+                  : 'Designated Class Teacher'
+                : 'Teaching Faculty'
+            }
+            schoolName={school?.name || 'SchoolStacks Academy'}
+            academicTerm={data?.active_term?.name || 'Term 1'}
+            academicYear={data?.active_term?.academic_year || '2026'}
+            badgeText={data?.assigned_class ? `Class Teacher: ${data.assigned_class.name}` : 'Faculty Member'}
+            badgeVariant="gold"
+            quickStats={[
+              {
+                label: 'Assigned Roll',
+                value: data?.assigned_class?.total_students || 0,
+                icon: 'bi-people-fill',
+              },
+              {
+                label: "Today's Roll Call",
+                value: data?.assigned_class?.attendance_status === 'submitted' ? 'Submitted' : 'Pending',
+                icon: 'bi-calendar-check',
+              },
+            ]}
+            actions={
+              data?.assigned_class && (
+                <Button
+                  size="sm"
+                  variant="accent"
+                  icon="bi-clipboard2-check-fill"
+                  onClick={() => {
+                    setAttClassId(String(data.assigned_class.id));
+                    setActiveTab('attendance');
+                    loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                  }}
+                >
+                  Take Roll Call
+                </Button>
+              )
+            }
+          />
+
+          {/* Quick Actions Grid */}
+          <div className="mb-4">
+            <QuickActionGrid
+              columns={4}
+              actions={[
+                {
+                  icon: 'bi-clipboard2-check-fill',
+                  label: 'Mark Attendance',
+                  description: 'Daily classroom register',
+                  color: '#002583',
+                  badge: data?.assigned_class?.attendance_status !== 'submitted' ? 'Due' : undefined,
+                  onClick: () => {
+                    if (data?.assigned_class?.id) {
+                      setAttClassId(String(data.assigned_class.id));
+                      loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                    }
+                    setActiveTab('attendance');
+                  },
+                },
+                {
+                  icon: 'bi-journal-plus',
+                  label: 'Record Exam Marks',
+                  description: 'Enter term test scores',
+                  color: '#059669',
+                  onClick: () => setActiveTab('results'),
+                },
+                {
+                  icon: 'bi-calendar3-week',
+                  label: 'View Timetable',
+                  description: 'Weekly schedule & periods',
+                  color: '#7C3AED',
+                  onClick: () => setActiveTab('timetable'),
+                },
+                {
+                  icon: 'bi-file-earmark-plus',
+                  label: 'New Assignment',
+                  description: 'Post student coursework',
+                  color: '#D97706',
+                  onClick: () => setActiveTab('assignments'),
+                },
+              ]}
+            />
+          </div>
+
+          {/* Modern Statistic Cards */}
           <div className="row g-3 mb-4">
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-door-open-fill"
                 label="Assigned Classes"
                 value={classes.length}
                 variant="blue"
+                trend={{
+                  text: data?.assigned_class ? `Class Teacher: ${data.assigned_class.name}` : `${classes.length} Teaching Groups`,
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('timetable')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-book-fill"
-                label="Assigned Subjects"
+                label="Teaching Subjects"
                 value={subjects.length}
+                variant="purple"
+                trend={{
+                  text: 'Curriculum Subjects',
+                  positive: null,
+                }}
+                onClick={() => setActiveTab('results')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
+                icon="bi-calendar2-check-fill"
+                label="Class Attendance"
+                value={
+                  data?.assigned_class?.attendance_status === 'submitted'
+                    ? 'Marked'
+                    : 'Pending'
+                }
+                variant={data?.assigned_class?.attendance_status === 'submitted' ? 'emerald' : 'amber'}
+                trend={{
+                  text: data?.assigned_class
+                    ? `${data.assigned_class.present_count || 0} Present / ${data.assigned_class.absent_count || 0} Absent`
+                    : 'No Classroom Assigned',
+                  positive: data?.assigned_class?.attendance_status === 'submitted',
+                }}
+                onClick={() => setActiveTab('attendance')}
+              />
+            </div>
+            <div className="col-sm-6 col-xl-3">
+              <ModernStatCard
                 icon="bi-clipboard2-check-fill"
                 label="Active Assignments"
                 value={assignments.length}
-                variant="mustard"
-                accentTop
-              />
-            </div>
-            <div className="col-sm-6 col-xl-3">
-              <StatCard
-                icon="bi-folder2-open"
-                label="Study Materials"
-                value={materials.length}
+                variant="amber"
+                trend={{
+                  text: `${assignments.reduce((sum: number, a: any) => sum + (a.submissions_count || 0), 0)} Submissions`,
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('assignments')}
               />
             </div>
           </div>
 
+          {/* Assigned Classroom Card & Gender/Attendance Donut */}
+          {data?.assigned_class && (
+            <div className="row g-4 mb-4">
+              <div className="col-lg-7">
+                <Card
+                  title={`Assigned Class: ${data.assigned_class.name}`}
+                  subtitle={`Designated classroom overview & timetable schedule`}
+                  actions={
+                    <Button
+                      size="sm"
+                      variant="accent"
+                      icon="bi-calendar-check"
+                      onClick={() => {
+                        setAttClassId(String(data.assigned_class.id));
+                        setActiveTab('attendance');
+                        loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                      }}
+                    >
+                      Take Roll Call
+                    </Button>
+                  }
+                >
+                  <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 pb-3 border-bottom mb-3">
+                    <div>
+                      <span className="badge bg-primary-subtle text-primary border border-primary-subtle me-2">
+                        {data.assigned_class.is_substitute ? 'Substitute Teacher' : 'Class Teacher'}
+                      </span>
+                      <span className="fw-semibold text-dark">
+                        Total Roll: {data.assigned_class.total_students} Students
+                      </span>
+                    </div>
+                    {data.assigned_class.attendance_status === 'submitted' ? (
+                      <span className="badge bg-success-subtle text-success border border-success-subtle px-2 py-1">
+                        <i className="bi bi-check-circle-fill me-1" />
+                        Today Marked ({data.assigned_class.present_count} Present, {data.assigned_class.absent_count} Absent)
+                      </span>
+                    ) : (
+                      <span className="badge bg-warning-subtle text-warning-emphasis border border-warning px-2 py-1">
+                        <i className="bi bi-exclamation-triangle-fill me-1" />
+                        Today's Attendance Pending
+                      </span>
+                    )}
+                  </div>
+
+                  {data.assigned_class.timetable && data.assigned_class.timetable.length > 0 ? (
+                    <div>
+                      <div className="text-uppercase text-muted fw-bold small mb-2" style={{ fontSize: '11px', letterSpacing: '0.05em' }}>
+                        <i className="bi bi-calendar3-week me-1" /> Daily Schedule & Periods
+                      </div>
+                      <div className="d-flex gap-2 flex-wrap">
+                        {data.assigned_class.timetable.slice(0, 6).map((tt: any) => (
+                          <div key={tt.id} className="p-2.5 border rounded-3 bg-light small flex-grow-1" style={{ minWidth: 140 }}>
+                            <div className="fw-semibold text-dark text-truncate">{tt.subject_name}</div>
+                            <div className="text-muted" style={{ fontSize: '11px' }}>
+                              {tt.day} &bull; {tt.start_time} - {tt.end_time}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-muted small py-2">No timetable entries registered for this class.</div>
+                  )}
+                </Card>
+              </div>
+
+              <div className="col-lg-5">
+                <Card title="Student Demographics & Attendance" subtitle="Class composition">
+                  <DonutChart
+                    data={[
+                      {
+                        label: 'Boys',
+                        value: data.assigned_class.boys_count || 0,
+                        color: '#3B82F6',
+                      },
+                      {
+                        label: 'Girls',
+                        value: data.assigned_class.girls_count || 0,
+                        color: '#EC4899',
+                      },
+                      {
+                        label: 'Present Today',
+                        value: data.assigned_class.present_count || 0,
+                        color: '#10B981',
+                      },
+                      {
+                        label: 'Absent Today',
+                        value: data.assigned_class.absent_count || 0,
+                        color: '#EF4444',
+                      },
+                    ]}
+                    centerValue={data.assigned_class.total_students}
+                    centerLabel="Total Roll"
+                  />
+                </Card>
+              </div>
+            </div>
+          )}
+
+          {/* Assignments & Announcements Row */}
           <div className="row g-4 mb-4">
             <div className="col-lg-7">
               <Card
@@ -348,7 +621,7 @@ export const TeacherPortal: React.FC = () => {
                           <a
                             href={`/api/assignments/${a.id}/attachment`}
                             download
-                            className="edu-btn edu-btn-outline edu-btn-sm"
+                            className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
                           >
                             <i className="bi bi-paperclip" /> File
                           </a>
@@ -375,20 +648,20 @@ export const TeacherPortal: React.FC = () => {
                 }
               >
                 {announcements.length === 0 ? (
-                  <div className="text-muted small">No announcements posted yet.</div>
+                  <div className="text-muted small py-3 text-center">No announcements posted yet.</div>
                 ) : (
-                  <div className="d-flex flex-column gap-3">
+                  <div className="d-flex flex-column gap-2.5">
                     {announcements.slice(0, 3).map((ann: any) => (
                       <div
                         key={ann.id}
-                        className="p-3 rounded-2 border"
-                        style={{ background: 'var(--color-surface)' }}
+                        className="p-3 rounded-3 border"
+                        style={{ background: '#FFFFFF' }}
                       >
                         <div className="d-flex justify-content-between align-items-center mb-1">
-                          <span className="fw-bold text-primary">{ann.title}</span>
-                          <span className="text-muted small">{ann.created_at?.slice(0, 10)}</span>
+                          <span className="fw-bold text-dark small">{ann.title}</span>
+                          <span className="text-muted" style={{ fontSize: '11px' }}>{ann.created_at?.slice(0, 10)}</span>
                         </div>
-                        <div className="small text-muted">{ann.message}</div>
+                        <div className="small text-secondary">{ann.message}</div>
                       </div>
                     ))}
                   </div>
@@ -397,6 +670,69 @@ export const TeacherPortal: React.FC = () => {
             </div>
           </div>
         </>
+      )}
+
+      {/* ── TIMETABLE TAB ── */}
+      {activeTab === 'timetable' && (
+        <Card
+          title="My Weekly Teaching Timetable"
+          subtitle="Assigned lesson periods, classes, subjects and room allocations"
+          actions={
+            <Button size="sm" variant="outline" onClick={loadTimetable}>
+              <i className="bi bi-arrow-clockwise me-1" /> Refresh
+            </Button>
+          }
+        >
+          {timetableLoading ? (
+            <LoadingState message="Loading weekly timetable schedule..." />
+          ) : timetableData.length === 0 ? (
+            <div className="text-center py-4 text-muted">
+              <i className="bi bi-calendar3-week fs-1 mb-2 d-block" />
+              <div className="fw-bold">No Timetable Periods Assigned</div>
+              <div className="small">Your school administrator has not scheduled lesson periods for your profile yet.</div>
+            </div>
+          ) : (
+            <div className="d-flex flex-column gap-4">
+              {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
+                const daySlots = timetableData.filter((t) => t.day.toLowerCase() === day.toLowerCase());
+                return (
+                  <div key={day} className="border rounded p-3 bg-light">
+                    <div className="d-flex justify-content-between align-items-center mb-2">
+                      <h6 className="fw-bold text-primary mb-0">{day}</h6>
+                      <Badge variant={daySlots.length > 0 ? 'blue' : 'neutral'}>
+                        {daySlots.length} Lesson{daySlots.length === 1 ? '' : 's'}
+                      </Badge>
+                    </div>
+                    {daySlots.length === 0 ? (
+                      <div className="text-muted small fst-italic">No classes scheduled on {day}.</div>
+                    ) : (
+                      <div className="row g-2">
+                        {daySlots.map((slot) => (
+                          <div key={slot.id} className="col-md-6 col-lg-4">
+                            <div className="card p-2 shadow-sm border h-100 bg-white">
+                              <div className="d-flex justify-content-between align-items-center mb-1">
+                                <span className="badge bg-primary-subtle text-primary fw-bold">
+                                  {slot.start_time} - {slot.end_time}
+                                </span>
+                                <span className="small text-muted">
+                                  <i className="bi bi-geo-alt me-1" /> {slot.room}
+                                </span>
+                              </div>
+                              <div className="fw-bold fs-6 text-dark">{slot.subject_name}</div>
+                              <div className="small text-secondary">
+                                <i className="bi bi-door-closed me-1" /> Class: <strong>{slot.class_name}</strong>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
       )}
 
       {/* ── ATTENDANCE TAB ── */}
@@ -420,7 +756,7 @@ export const TeacherPortal: React.FC = () => {
                 <option value="">-- Select Your Class --</option>
                 {classes.map((c: any) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {c.name} {data?.assigned_class?.id === c.id ? '★ (My Assigned Class)' : ''}
                   </option>
                 ))}
               </select>
@@ -518,14 +854,14 @@ export const TeacherPortal: React.FC = () => {
                 <table className="edu-table">
                   <thead>
                     <tr>
-                      <th style={{ width: '20%' }}>Admission No</th>
-                      <th style={{ width: '45%' }}>Student Name</th>
-                      <th style={{ width: '35%' }}>Status</th>
+                      <th style={{ width: '15%' }}>Admission No</th>
+                      <th style={{ width: '30%' }}>Student Name</th>
+                      <th style={{ width: '25%' }}>Status</th>
+                      <th style={{ width: '30%' }}>Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
                     {attStudents.map((s) => {
-                      const isPresent = attMap[s.id] === 'Present';
                       return (
                         <tr key={s.id}>
                           <td>
@@ -535,26 +871,29 @@ export const TeacherPortal: React.FC = () => {
                             {s.first_name} {s.last_name}
                           </td>
                           <td>
-                            <div className="d-flex gap-2">
-                              <Button
-                                size="sm"
-                                variant={isPresent ? 'accent' : 'outline'}
-                                disabled={!attIsEditing}
-                                icon="bi-check-lg"
-                                onClick={() => setAttMap({ ...attMap, [s.id]: 'Present' })}
-                              >
-                                Present
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant={!isPresent ? 'danger' : 'outline'}
-                                disabled={!attIsEditing}
-                                icon="bi-x-lg"
-                                onClick={() => setAttMap({ ...attMap, [s.id]: 'Absent' })}
-                              >
-                                Absent
-                              </Button>
-                            </div>
+                            <select
+                              className="edu-select py-1"
+                              disabled={!attIsEditing}
+                              value={attMap[s.id] || 'Present'}
+                              onChange={(e) => setAttMap({ ...attMap, [s.id]: e.target.value })}
+                            >
+                              <option value="Present">Present</option>
+                              <option value="Late">Late</option>
+                              <option value="Absent">Absent</option>
+                              <option value="Excused">Excused</option>
+                              <option value="Sick">Sick</option>
+                            </select>
+                          </td>
+                          <td>
+                            <input
+                              className="edu-input py-1"
+                              placeholder="Optional note"
+                              disabled={!attIsEditing}
+                              value={attRemarksMap[s.id] || ''}
+                              onChange={(e) =>
+                                setAttRemarksMap({ ...attRemarksMap, [s.id]: e.target.value })
+                              }
+                            />
                           </td>
                         </tr>
                       );
@@ -565,12 +904,16 @@ export const TeacherPortal: React.FC = () => {
 
               <div className="d-flex justify-content-end gap-2">
                 <Button
-                  variant="accent"
-                  icon="bi-check2-circle"
+                  variant={attInfo?.already_recorded && !attIsEditing ? 'secondary' : 'accent'}
+                  icon={attInfo?.already_recorded && !attIsEditing ? 'bi-lock-fill' : 'bi-check2-circle'}
                   disabled={!attIsEditing}
                   onClick={saveAttendance}
                 >
-                  {attInfo?.already_recorded ? 'Update Register Changes' : 'Save Daily Attendance'}
+                  {attInfo?.already_recorded
+                    ? attIsEditing
+                      ? 'Update Register Changes'
+                      : 'Attendance Already Saved'
+                    : 'Save Daily Attendance'}
                 </Button>
               </div>
             </>
@@ -646,14 +989,58 @@ export const TeacherPortal: React.FC = () => {
 
           {resStudents.length > 0 && (
             <>
+              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-2 bg-light border rounded">
+                <div className="d-flex align-items-center gap-2">
+                  <span className="small fw-bold">Submission Status:</span>
+                  <Badge
+                    variant={
+                      resOverallStatus === 'published'
+                        ? 'success'
+                        : resOverallStatus === 'submitted'
+                        ? 'mustard'
+                        : 'neutral'
+                    }
+                  >
+                    {resOverallStatus.toUpperCase()}
+                  </Badge>
+                  {resOverallStatus === 'submitted' && (
+                    <span className="small text-muted fst-italic">
+                      Submitted for Administrator Approval
+                    </span>
+                  )}
+                  {resOverallStatus === 'published' && (
+                    <span className="small text-success fst-italic">
+                      Approved & Published to Students / Parents
+                    </span>
+                  )}
+                </div>
+                <div className="d-flex gap-2">
+                  <Button
+                    variant="outline"
+                    icon="bi-save"
+                    onClick={() => saveResults('save_draft')}
+                  >
+                    Save as Draft
+                  </Button>
+                  <Button
+                    variant="accent"
+                    icon="bi-send-check-fill"
+                    onClick={() => saveResults('submit_for_approval')}
+                  >
+                    Submit for Approval
+                  </Button>
+                </div>
+              </div>
+
               <div className="edu-table-wrap mb-3">
                 <table className="edu-table">
                   <thead>
                     <tr>
-                      <th>Admission No</th>
-                      <th>Student Name</th>
-                      <th>Exam Score (0 - 100%)</th>
-                      <th>Calculated ECZ Grade</th>
+                      <th style={{ width: '15%' }}>Admission No</th>
+                      <th style={{ width: '25%' }}>Student Name</th>
+                      <th style={{ width: '18%' }}>Score (0 - 100%)</th>
+                      <th style={{ width: '12%' }}>Grade</th>
+                      <th style={{ width: '30%' }}>Performance Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -663,7 +1050,7 @@ export const TeacherPortal: React.FC = () => {
                         <td className="fw-bold">
                           {s.first_name} {s.last_name}
                         </td>
-                        <td style={{ maxWidth: 160 }}>
+                        <td style={{ maxWidth: 140 }}>
                           <input
                             type="number"
                             min={0}
@@ -678,14 +1065,21 @@ export const TeacherPortal: React.FC = () => {
                         <td>
                           <Badge variant="mustard">{s.grade}</Badge>
                         </td>
+                        <td>
+                          <input
+                            className="edu-input py-1"
+                            placeholder="Student remarks"
+                            value={resRemarksMap[s.id] ?? ''}
+                            onChange={(e) =>
+                              setResRemarksMap({ ...resRemarksMap, [s.id]: e.target.value })
+                            }
+                          />
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <Button variant="accent" icon="bi-save" onClick={saveResults}>
-                Save Exam Marks
-              </Button>
             </>
           )}
         </Card>

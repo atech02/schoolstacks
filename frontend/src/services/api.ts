@@ -6,6 +6,7 @@ export interface UserInfo {
   school_id: number | null;
   student_id: number | null;
   is_verified: boolean;
+  must_change_password?: boolean;
 }
 
 export interface SchoolInfo {
@@ -42,11 +43,15 @@ export interface BootstrapPayload {
 export class ApiError extends Error {
   status: number;
   subscriptionExpired?: boolean;
+  code?: string;
+  data?: any;
 
-  constructor(message: string, status: number, subscriptionExpired = false) {
+  constructor(message: string, status: number, subscriptionExpired = false, code?: string, data?: any) {
     super(message);
     this.status = status;
     this.subscriptionExpired = subscriptionExpired;
+    this.code = code;
+    this.data = data;
   }
 }
 
@@ -68,17 +73,32 @@ export async function apiFetch<T = any>(
   let payload: any = null;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    payload = await response.json();
+    try {
+      payload = await response.json();
+    } catch {
+      payload = { message: 'Invalid JSON response from server' };
+    }
   } else {
     const text = await response.text();
-    payload = { message: text };
+    if (text.includes('<html') || text.includes('<!doctype') || text.includes('<body')) {
+      const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
+      const cleanTitle = titleMatch ? titleMatch[1].trim() : `HTTP ${response.status}`;
+      payload = {
+        message: `Server returned an error (${cleanTitle}). Please try again later.`,
+        error: cleanTitle,
+      };
+    } else {
+      payload = { message: text.slice(0, 300) };
+    }
   }
 
   if (!response.ok) {
     throw new ApiError(
       payload?.error || payload?.message || `Request failed (${response.status})`,
       response.status,
-      Boolean(payload?.subscription_expired)
+      Boolean(payload?.subscription_expired),
+      payload?.code,
+      payload?.data
     );
   }
 
