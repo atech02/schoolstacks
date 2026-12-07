@@ -20,6 +20,7 @@ import {
   QuickActionGrid,
 } from '../components/dashboard';
 import { getDeadlineStatus } from '../utils/deadlines';
+import { preparePrivateFileUpload, formatFileSize } from '../utils/fileUpload';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
@@ -68,6 +69,9 @@ export const TeacherPortal: React.FC = () => {
   });
   const [noteFile, setNoteFile] = useState<File | null>(null);
   const [savingNote, setSavingNote] = useState(false);
+  const [savingAssign, setSavingAssign] = useState(false);
+  const [savingMat, setSavingMat] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [editingNote, setEditingNote] = useState<any | null>(null);
   const [editNoteFile, setEditNoteFile] = useState<File | null>(null);
 
@@ -254,6 +258,10 @@ export const TeacherPortal: React.FC = () => {
 
   const handleCreateAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setSavingAssign(true);
+    setUploadProgress(null);
     try {
       const fd = new FormData();
       fd.append('title', assignForm.title);
@@ -263,12 +271,25 @@ export const TeacherPortal: React.FC = () => {
       fd.append('assignment_date', assignForm.assignment_date);
       fd.append('due_date', assignForm.due_date);
       if (assignFile) {
-        fd.append('file', assignFile);
+        const prep = await preparePrivateFileUpload(assignFile, {
+          category: 'assignments',
+          classId: assignForm.class_id,
+          subjectId: assignForm.subject_id,
+          maxBytes: 10 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || assignFile.name);
+        } else {
+          fd.append('file', assignFile);
+        }
       }
       const res = await apiFetch('/api/teacher/assignments', {
         method: 'POST',
         body: fd,
       });
+      setUploadProgress(100);
       setMessage(res.message);
       setAssignForm({
         title: '',
@@ -282,25 +303,45 @@ export const TeacherPortal: React.FC = () => {
       await loadOverview();
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setSavingAssign(false);
+      setUploadProgress(null);
     }
   };
 
   const handleMaterialUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matFile) return;
-    const fd = new FormData();
-    fd.append('title', matTitle);
-    fd.append('description', matDesc);
-    fd.append('class_id', matClassId);
-    fd.append('subject_id', matSubjId);
-    fd.append('file', matFile);
     setError(null);
     setMessage(null);
+    setSavingMat(true);
+    setUploadProgress(null);
     try {
+      const fd = new FormData();
+      fd.append('title', matTitle);
+      fd.append('description', matDesc);
+      fd.append('class_id', matClassId);
+      fd.append('subject_id', matSubjId);
+
+      const prep = await preparePrivateFileUpload(matFile, {
+        category: 'materials',
+        classId: matClassId,
+        subjectId: matSubjId,
+        maxBytes: 15 * 1024 * 1024,
+        onProgress: setUploadProgress,
+      });
+      if (prep.mode === 'client' && prep.uploaded_blob_url) {
+        fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+        fd.append('uploaded_file_name', prep.uploaded_file_name || matFile.name);
+      } else {
+        fd.append('file', matFile);
+      }
+
       const res = await apiFetch('/api/teacher/materials', {
         method: 'POST',
         body: fd,
       });
+      setUploadProgress(100);
       setMessage(res.message || 'Study material uploaded successfully.');
       setMatTitle('');
       setMatDesc('');
@@ -308,6 +349,9 @@ export const TeacherPortal: React.FC = () => {
       await loadOverview();
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setSavingMat(false);
+      setUploadProgress(null);
     }
   };
 
@@ -331,6 +375,7 @@ export const TeacherPortal: React.FC = () => {
     setError(null);
     setMessage(null);
     setSavingNote(true);
+    setUploadProgress(null);
     try {
       const fd = new FormData();
       fd.append('title', noteForm.title);
@@ -340,12 +385,27 @@ export const TeacherPortal: React.FC = () => {
       fd.append('subject_id', noteForm.subject_id);
       fd.append('publication_date', noteForm.publication_date);
       fd.append('is_published', String(noteForm.is_published));
-      if (noteFile) fd.append('file', noteFile);
+      if (noteFile) {
+        const prep = await preparePrivateFileUpload(noteFile, {
+          category: 'classroom_notes',
+          classId: noteForm.class_id,
+          subjectId: noteForm.subject_id,
+          maxBytes: 15 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || noteFile.name);
+        } else {
+          fd.append('file', noteFile);
+        }
+      }
 
       const res = await apiFetch('/api/teacher/notes', {
         method: 'POST',
         body: fd,
       });
+      setUploadProgress(100);
       setMessage(res.message || 'Classroom note uploaded successfully.');
       setNoteForm({
         title: '',
@@ -362,6 +422,7 @@ export const TeacherPortal: React.FC = () => {
       setError(err.message);
     } finally {
       setSavingNote(false);
+      setUploadProgress(null);
     }
   };
 
@@ -371,6 +432,7 @@ export const TeacherPortal: React.FC = () => {
     setError(null);
     setMessage(null);
     setSavingNote(true);
+    setUploadProgress(null);
     try {
       const fd = new FormData();
       fd.append('title', editingNote.title || '');
@@ -380,12 +442,27 @@ export const TeacherPortal: React.FC = () => {
       if (editingNote.publication_date) {
         fd.append('publication_date', editingNote.publication_date);
       }
-      if (editNoteFile) fd.append('file', editNoteFile);
+      if (editNoteFile) {
+        const prep = await preparePrivateFileUpload(editNoteFile, {
+          category: 'classroom_notes',
+          classId: editingNote.class_id,
+          subjectId: editingNote.subject_id,
+          maxBytes: 15 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || editNoteFile.name);
+        } else {
+          fd.append('file', editNoteFile);
+        }
+      }
 
       const res = await apiFetch(`/api/teacher/notes/${editingNote.id}`, {
         method: 'PUT',
         body: fd,
       });
+      setUploadProgress(100);
       setMessage(res.message || 'Classroom note updated.');
       setEditingNote(null);
       setEditNoteFile(null);
@@ -394,6 +471,7 @@ export const TeacherPortal: React.FC = () => {
       setError(err.message);
     } finally {
       setSavingNote(false);
+      setUploadProgress(null);
     }
   };
 
@@ -1339,8 +1417,26 @@ export const TeacherPortal: React.FC = () => {
                     </div>
                   )}
                 </FormField>
-                <Button type="submit" variant="accent" className="w-100" icon="bi-send-fill">
-                  Publish Assignment
+                {savingAssign && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading attachment to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
+                <Button type="submit" variant="accent" className="w-100" icon="bi-send-fill" disabled={savingAssign}>
+                  {savingAssign ? 'Publishing Assignment...' : 'Publish Assignment'}
                 </Button>
               </form>
             </Card>
@@ -1522,7 +1618,7 @@ export const TeacherPortal: React.FC = () => {
                     <div className="d-flex align-items-center justify-content-between mt-1 p-2 bg-light rounded border small">
                       <span className="text-truncate me-2">
                         <i className="bi bi-paperclip me-1" />
-                        {noteFile.name}
+                        {noteFile.name} ({formatFileSize(noteFile.size)})
                       </span>
                       <button
                         type="button"
@@ -1534,6 +1630,24 @@ export const TeacherPortal: React.FC = () => {
                     </div>
                   )}
                 </FormField>
+                {savingNote && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
                 <Button
                   type="submit"
                   variant="accent"
@@ -1718,9 +1832,42 @@ export const TeacherPortal: React.FC = () => {
                     onChange={(e) => setMatFile(e.target.files?.[0] || null)}
                     required
                   />
+                  {matFile && (
+                    <div className="d-flex align-items-center justify-content-between mt-1 p-2 bg-light rounded border small">
+                      <span className="text-truncate me-2">
+                        <i className="bi bi-paperclip me-1" />
+                        {matFile.name} ({formatFileSize(matFile.size)})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-link text-danger p-0 text-decoration-none"
+                        onClick={() => setMatFile(null)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
                 </FormField>
-                <Button type="submit" variant="accent" className="w-100" icon="bi-upload">
-                  Upload Material
+                {savingMat && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
+                <Button type="submit" variant="accent" className="w-100" icon="bi-upload" disabled={savingMat}>
+                  {savingMat ? 'Uploading Material...' : 'Upload Material'}
                 </Button>
               </form>
             </Card>

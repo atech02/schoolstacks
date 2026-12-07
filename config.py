@@ -65,7 +65,8 @@ class Config:
 
     # ── Uploads & Persistent Private Object Storage (Vercel Blob) ──
     BLOB_READ_WRITE_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
-    VERCEL_BLOB_API_URL = os.environ.get("VERCEL_BLOB_API_URL", "https://blob.vercel-storage.com").strip()
+    BLOB_STORE_ID = os.environ.get("BLOB_STORE_ID", "").strip()
+    VERCEL_BLOB_API_URL = os.environ.get("VERCEL_BLOB_API_URL", "https://vercel.com/api/blob").strip()
     _upload_base = "/tmp/uploads" if os.environ.get("VERCEL") else os.path.join(BASE_DIR, "uploads")
     UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", os.path.join(_upload_base, "materials"))
     ASSIGNMENT_UPLOAD = os.environ.get("ASSIGNMENT_UPLOAD", os.path.join(_upload_base, "assignments"))

@@ -1,36 +1,47 @@
 """
-services/storage_service.py — Persistent Private Object Storage Service (Vercel Blob).
+services/storage_service.py — Persistent Private Object Storage Service (Vercel Blob v12).
 
-Architecture:
-- Production / Vercel Blob mode (when BLOB_READ_WRITE_TOKEN is configured):
-  Uploads objects to a PRIVATE Vercel Blob store via the official Vercel Blob REST API
-  (`https://blob.vercel-storage.com`) with `x-access: private` and
-  `Authorization: Bearer <BLOB_READ_WRITE_TOKEN>`.
-  Private blob URLs are NEVER exposed to clients. All downloads are streamed through
-  authenticated Flask endpoints that verify school/tenant isolation, role, class,
-  parent-child linkage, and teacher ownership.
-- Local development / unit test mode (when BLOB_READ_WRITE_TOKEN is unset and not on Vercel):
-  Stores files under the configured local upload directory using the same tenant-scoped
-  key layout (`schools/<school_id>/<category>/<filename>`), preserving identical API
-  semantics and error handling.
-- Safety on Vercel without credentials:
-  If running on Vercel (`VERCEL=1`) without `BLOB_READ_WRITE_TOKEN`, uploads fail
-  explicitly with `StorageConfigurationError` instead of silently writing to ephemeral `/tmp`.
+Architecture (verified against official @vercel/blob protocol v12):
+- API Endpoint: https://vercel.com/api/blob
+  - PUT  /?pathname=<encoded>        (private upload)
+  - POST /delete                     (delete by URL list)
+  - GET  ?url=<encoded_blob_url>     (head/metadata verification)
+  - GET  <private_blob_url>          (authenticated private download via Bearer token)
+- Required Headers:
+  - Authorization: Bearer <BLOB_READ_WRITE_TOKEN>
+  - x-api-version: 12
+  - x-vercel-blob-access: private
+  - x-vercel-blob-store-id: <store_id>
+- Large File Uploads (> 4.0 MB, bypassing Vercel's 4.5 MB serverless body limit):
+  - Server generates a short-lived, narrowly scoped `vercel_blob_client_<storeId>_...`
+    HMAC-SHA256 client upload token locked to exact pathname, max size, content type,
+    and private access. BLOB_READ_WRITE_TOKEN is NEVER exposed to the browser.
+  - Browser uploads directly to Vercel Blob, then calls the authenticated Flask
+    completion endpoint, which verifies the object server-side before committing DB metadata.
+- Local dev / unit test mode:
+  - When BLOB_READ_WRITE_TOKEN is unset and not running on Vercel (`VERCEL=1`),
+    stores files under the configured local upload directory.
 """
+import base64
+import hashlib
+import hmac
 import io
-import os
-import mimetypes
+import json
 import logging
+import mimetypes
+import os
+import secrets
 import time
-from urllib.parse import quote
+from urllib.parse import urlencode, urlparse
 import requests
 from flask import current_app
 from werkzeug.utils import secure_filename
 
 logger = logging.getLogger(__name__)
 
-VERCEL_BLOB_API_URL = "https://blob.vercel-storage.com"
-VERCEL_BLOB_API_VERSION = "7"
+VERCEL_BLOB_API_URL = "https://vercel.com/api/blob"
+VERCEL_BLOB_API_VERSION = "12"
+SERVER_DIRECT_UPLOAD_SAFE_LIMIT = 4 * 1024 * 1024  # 4 MB safe threshold below Vercel's 4.5 MB limit
 
 
 class StorageError(Exception):
@@ -53,12 +64,27 @@ def is_blob_url(stored_ref: str | None) -> bool:
 
 
 def _get_blob_token() -> str:
-    token = (
+    return (
         current_app.config.get("BLOB_READ_WRITE_TOKEN")
         or os.environ.get("BLOB_READ_WRITE_TOKEN")
         or ""
     ).strip()
-    return token
+
+
+def _parse_store_id(token: str) -> str:
+    """Extract store ID from BLOB_READ_WRITE_TOKEN (`vercel_blob_rw_<storeId>_...`) or BLOB_STORE_ID."""
+    if token:
+        parts = token.split("_")
+        if len(parts) >= 4 and parts[3]:
+            return parts[3]
+    env_store = (
+        current_app.config.get("BLOB_STORE_ID")
+        or os.environ.get("BLOB_STORE_ID")
+        or ""
+    ).strip()
+    if env_store.startswith("store_"):
+        return env_store[len("store_"):]
+    return env_store
 
 
 def _get_blob_api_url() -> str:
@@ -97,6 +123,85 @@ def build_object_pathname(school_id: int, category: str, original_name: str) -> 
     return f"schools/{int(school_id)}/{safe_cat}/{ts}_{safe_name}"
 
 
+def _extract_blob_error_detail(resp) -> tuple[str, str]:
+    """
+    Safely parse Vercel Blob error response without ever exposing secrets/tokens.
+    Returns (error_code, sanitized_user_message).
+    """
+    code = ""
+    raw_msg = ""
+    try:
+        payload = resp.json()
+        err_obj = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err_obj, dict):
+            code = str(err_obj.get("code") or "")
+            raw_msg = str(err_obj.get("message") or "")
+        elif isinstance(payload, dict):
+            code = str(payload.get("code") or "")
+            raw_msg = str(payload.get("message") or "")
+    except Exception:
+        raw_msg = (getattr(resp, "text", "") or "")[:200]
+
+    # Strip anything that looks like a bearer token
+    if "vercel_blob_" in raw_msg or "Bearer " in raw_msg:
+        raw_msg = "Storage authentication or request validation error."
+
+    status = getattr(resp, "status_code", 0)
+    if status in (401, 403):
+        return code or "access_denied", "Storage authentication failed. Please contact your system administrator."
+    if status == 413:
+        return code or "file_too_large", "The selected file exceeds the maximum allowed upload size."
+    if status == 429:
+        return code or "rate_limited", "Storage service is temporarily busy. Please retry in a moment."
+    if status == 400:
+        if raw_msg:
+            return code or "bad_request", f"File upload rejected by storage: {raw_msg[:180]}"
+        return code or "bad_request", "File upload request was rejected by storage. Please check the file format and try again."
+    return code or f"http_{status}", "Persistent storage is temporarily unavailable. Please try again."
+
+
+def _build_api_headers(token: str, store_id: str, extra: dict | None = None) -> dict:
+    req_id = f"{store_id or 'blob'}:{int(time.time() * 1000)}:{secrets.token_hex(4)}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "x-api-version": VERCEL_BLOB_API_VERSION,
+        "x-api-blob-request-id": req_id,
+        "x-api-blob-request-attempt": "0",
+    }
+    if store_id:
+        headers["x-vercel-blob-store-id"] = store_id
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def validate_upload_metadata(
+    filename: str,
+    file_size: int | None,
+    *,
+    max_bytes: int = 15 * 1024 * 1024,
+) -> tuple[str, str]:
+    """Validate filename extension and file size; return (ext, content_type)."""
+    if not filename:
+        raise ValueError("A file attachment is required.")
+    ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
+    allowed = current_app.config.get("ALLOWED_EXTENSIONS", set())
+    if not ext or ext not in allowed:
+        raise ValueError(
+            "Attachment type not allowed. Supported formats: "
+            + ", ".join(sorted(e.upper() for e in allowed))
+            + "."
+        )
+    if file_size is not None:
+        if file_size <= 0:
+            raise ValueError("Uploaded file is empty.")
+        if file_size > max_bytes:
+            limit_mb = round(max_bytes / (1024 * 1024))
+            raise ValueError(f"File size exceeds the {limit_mb} MB limit.")
+    content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    return ext, content_type
+
+
 def upload_file(
     file_storage,
     *,
@@ -108,30 +213,11 @@ def upload_file(
     """
     Validate and upload a Werkzeug FileStorage object to persistent Private Vercel Blob
     (or local storage in non-Vercel dev/test environments).
-
-    Returns:
-        {
-            "stored_ref": str,       # Private Vercel Blob URL or local relative key
-            "original_name": str,    # Original user filename
-            "content_type": str,     # MIME type
-            "ext": str,              # Lowercase extension without dot
-            "file_size": int,        # Size in bytes
-            "backend": str,          # "vercel_blob" | "local"
-        }
     """
     if not file_storage or not getattr(file_storage, "filename", None):
         raise ValueError("A file attachment is required.")
 
     original_name = file_storage.filename
-    ext = original_name.rsplit(".", 1)[1].lower() if "." in original_name else ""
-    allowed = current_app.config.get("ALLOWED_EXTENSIONS", set())
-    if not ext or ext not in allowed:
-        raise ValueError(
-            "Attachment type not allowed. Supported formats: "
-            + ", ".join(sorted(e.upper() for e in allowed))
-            + "."
-        )
-
     raw_bytes = file_storage.read()
     file_size = len(raw_bytes)
     try:
@@ -139,17 +225,8 @@ def upload_file(
     except Exception:
         pass
 
-    if file_size == 0:
-        raise ValueError("Uploaded file is empty.")
-    if file_size > max_bytes:
-        limit_mb = round(max_bytes / (1024 * 1024))
-        raise ValueError(f"File size exceeds the {limit_mb} MB limit.")
-
-    content_type = (
-        getattr(file_storage, "mimetype", None)
-        or mimetypes.guess_type(original_name)[0]
-        or "application/octet-stream"
-    )
+    ext, guessed_ctype = validate_upload_metadata(original_name, file_size, max_bytes=max_bytes)
+    content_type = getattr(file_storage, "mimetype", None) or guessed_ctype or "application/octet-stream"
     pathname = build_object_pathname(school_id, category, original_name)
 
     token = _get_blob_token()
@@ -192,31 +269,53 @@ def upload_file(
 
 
 def _put_vercel_blob_private(*, pathname: str, data: bytes, content_type: str, token: str) -> str:
-    """Upload bytes to a PRIVATE Vercel Blob store via REST API."""
+    """
+    Upload bytes to a PRIVATE Vercel Blob store using the official v12 REST API:
+      PUT https://vercel.com/api/blob/?pathname=<encoded>
+      Headers: Authorization, x-api-version: 12, x-vercel-blob-access: private,
+               x-vercel-blob-store-id, x-content-type, x-add-random-suffix: 1
+    """
     api_base = _get_blob_api_url()
-    encoded_path = quote(pathname.lstrip("/"), safe="/")
-    url = f"{api_base}/{encoded_path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "x-api-version": VERCEL_BLOB_API_VERSION,
-        "x-content-type": content_type,
-        "x-access": "private",
-        "x-add-random-suffix": "1",
-    }
+    store_id = _parse_store_id(token)
+    query = urlencode({"pathname": pathname.lstrip("/")})
+    url = f"{api_base}/?{query}"
+
+    headers = _build_api_headers(
+        token,
+        store_id,
+        extra={
+            "x-vercel-blob-access": "private",
+            "x-content-type": content_type,
+            "x-add-random-suffix": "1",
+        },
+    )
+
     try:
         resp = requests.put(url, data=data, headers=headers, timeout=30)
     except requests.RequestException as exc:
-        logger.error("Vercel Blob upload network error for %s: %s", pathname, exc)
+        logger.error(
+            "storage_op=upload_private filename=%s size=%s content_type=%s status=network_error error=%s",
+            os.path.basename(pathname),
+            len(data),
+            content_type,
+            type(exc).__name__,
+        )
         raise StorageError("Unable to reach persistent file storage. Please try again.") from exc
 
+    vercel_req_id = getattr(resp, "headers", {}).get("x-vercel-id", "") if hasattr(resp, "headers") else ""
     if resp.status_code not in (200, 201):
+        err_code, user_msg = _extract_blob_error_detail(resp)
         logger.error(
-            "Vercel Blob upload failed (HTTP %s) for %s: %s",
+            "storage_op=upload_private filename=%s size=%s content_type=%s http_status=%s error_code=%s vercel_request_id=%s detail=%s",
+            os.path.basename(pathname),
+            len(data),
+            content_type,
             resp.status_code,
-            pathname,
-            resp.text[:300],
+            err_code,
+            vercel_req_id,
+            user_msg,
         )
-        raise StorageError(f"Persistent storage upload failed (HTTP {resp.status_code}).")
+        raise StorageError(user_msg)
 
     try:
         payload = resp.json()
@@ -227,7 +326,160 @@ def _put_vercel_blob_private(*, pathname: str, data: bytes, content_type: str, t
     if not blob_url:
         raise StorageError("Persistent storage did not return an object reference.")
 
+    logger.info(
+        "storage_op=upload_private filename=%s size=%s content_type=%s http_status=%s vercel_request_id=%s result=ok",
+        os.path.basename(pathname),
+        len(data),
+        content_type,
+        resp.status_code,
+        vercel_req_id,
+    )
     return blob_url
+
+
+def generate_client_upload_token(
+    *,
+    school_id: int,
+    category: str,
+    filename: str,
+    file_size: int,
+    content_type: str | None = None,
+    max_bytes: int = 15 * 1024 * 1024,
+    ttl_seconds: int = 120,
+) -> dict:
+    """
+    Generate a short-lived, narrowly scoped Vercel Blob client upload token
+    (`vercel_blob_client_<storeId>_...`) for direct browser-to-Blob uploads of files
+    larger than Vercel's 4.5 MB serverless request-body limit.
+
+    NEVER returns BLOB_READ_WRITE_TOKEN.
+    """
+    ext, guessed_ctype = validate_upload_metadata(filename, file_size, max_bytes=max_bytes)
+    resolved_ctype = (content_type or guessed_ctype or "application/octet-stream").strip()
+    pathname = build_object_pathname(school_id, category, filename)
+
+    token = _get_blob_token()
+    if not token:
+        raise StorageConfigurationError(
+            "Persistent object storage is not configured for direct client uploads."
+        )
+
+    store_id = _parse_store_id(token)
+    if not store_id:
+        raise StorageConfigurationError("Invalid Blob storage token configuration.")
+
+    valid_until_ms = int((time.time() + ttl_seconds) * 1000)
+    token_payload_obj = {
+        "pathname": pathname,
+        "validUntil": valid_until_ms,
+        "maximumSizeInBytes": int(max_bytes),
+        "allowedContentTypes": [resolved_ctype],
+        "addRandomSuffix": True,
+        "allowOverwrite": False,
+    }
+    payload_b64 = base64.b64encode(
+        json.dumps(token_payload_obj, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    signature_hex = hmac.new(
+        token.encode("utf-8"),
+        payload_b64.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    inner = f"{signature_hex}.{payload_b64}".encode("utf-8")
+    client_token = f"vercel_blob_client_{store_id}_{base64.b64encode(inner).decode('ascii')}"
+
+    api_base = _get_blob_api_url()
+    upload_url = f"{api_base}/?{urlencode({'pathname': pathname})}"
+
+    logger.info(
+        "storage_op=generate_client_token filename=%s size=%s content_type=%s ttl=%ss",
+        os.path.basename(pathname),
+        file_size,
+        resolved_ctype,
+        ttl_seconds,
+    )
+    return {
+        "client_token": client_token,
+        "upload_url": upload_url,
+        "pathname": pathname,
+        "store_id": store_id,
+        "api_version": VERCEL_BLOB_API_VERSION,
+        "access": "private",
+        "content_type": resolved_ctype,
+        "ext": ext,
+        "max_bytes": max_bytes,
+    }
+
+
+def verify_private_blob(
+    blob_url: str,
+    *,
+    school_id: int,
+    category: str,
+    max_bytes: int = 15 * 1024 * 1024,
+) -> dict:
+    """
+    Server-side verification of a client-uploaded private Vercel Blob before persisting
+    metadata to PostgreSQL. Enforces:
+      - Private store hostname (*.private.blob.vercel-storage.com)
+      - Tenant-isolated pathname prefix (`schools/<school_id>/<category>/`)
+      - Object actually exists in the configured private Blob store via server-side metadata check
+      - Size <= max_bytes
+    """
+    if not is_blob_url(blob_url):
+        raise ValueError("Invalid uploaded file reference.")
+
+    parsed = urlparse(blob_url)
+    host = (parsed.hostname or "").lower()
+    if not host.endswith(".private.blob.vercel-storage.com"):
+        raise ValueError("Uploaded file must reside in private Vercel Blob storage.")
+
+    expected_prefix = f"/schools/{int(school_id)}/{secure_filename(category)}/"
+    if not parsed.path.startswith(expected_prefix):
+        raise ValueError("Uploaded file path does not match your school workspace.")
+
+    token = _get_blob_token()
+    if not token:
+        raise StorageConfigurationError("BLOB_READ_WRITE_TOKEN is required to verify uploaded files.")
+
+    store_id = _parse_store_id(token)
+    api_base = _get_blob_api_url()
+    head_url = f"{api_base}?{urlencode({'url': blob_url})}"
+    headers = _build_api_headers(token, store_id)
+
+    try:
+        resp = requests.get(head_url, headers=headers, timeout=20)
+    except requests.RequestException as exc:
+        logger.error("storage_op=verify_private status=network_error error=%s", type(exc).__name__)
+        raise StorageError("Unable to verify uploaded file with persistent storage.") from exc
+
+    if resp.status_code == 404:
+        raise StorageFileNotFoundError("Uploaded file could not be found in private storage.")
+    if resp.status_code != 200:
+        err_code, user_msg = _extract_blob_error_detail(resp)
+        logger.error(
+            "storage_op=verify_private http_status=%s error_code=%s detail=%s",
+            resp.status_code,
+            err_code,
+            user_msg,
+        )
+        raise StorageError(user_msg)
+
+    meta = resp.json()
+    size = int(meta.get("size") or 0)
+    if size <= 0:
+        raise ValueError("Uploaded file is empty.")
+    if size > max_bytes:
+        delete_file(blob_url)
+        limit_mb = round(max_bytes / (1024 * 1024))
+        raise ValueError(f"Uploaded file exceeds the {limit_mb} MB limit.")
+
+    return {
+        "stored_ref": meta.get("url") or blob_url,
+        "pathname": meta.get("pathname") or parsed.path.lstrip("/"),
+        "file_size": size,
+        "content_type": meta.get("contentType") or "application/octet-stream",
+    }
 
 
 def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tuple[io.BytesIO, str]:
@@ -235,8 +487,7 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
     Fetch file bytes from Private Vercel Blob (using server-side Bearer auth)
     or local storage (for dev/test or legacy local paths).
 
-    Never returns or redirects to a raw storage URL; returns (BytesIO, content_type)
-    so the authenticated Flask route streams the bytes directly to the authorised user.
+    Never exposes raw private URLs to clients.
     """
     if not stored_ref:
         raise StorageFileNotFoundError("No file reference recorded.")
@@ -247,21 +498,25 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
             raise StorageConfigurationError(
                 "BLOB_READ_WRITE_TOKEN is required to download private stored files."
             )
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "x-api-version": VERCEL_BLOB_API_VERSION,
-        }
+        store_id = _parse_store_id(token)
+        headers = _build_api_headers(token, store_id)
         try:
             resp = requests.get(stored_ref, headers=headers, timeout=30)
         except requests.RequestException as exc:
-            logger.error("Vercel Blob download network error: %s", exc)
+            logger.error("storage_op=download_private status=network_error error=%s", type(exc).__name__)
             raise StorageError("Unable to retrieve file from persistent storage.") from exc
 
         if resp.status_code == 404:
             raise StorageFileNotFoundError("Requested file was not found in persistent storage.")
         if resp.status_code != 200:
-            logger.error("Vercel Blob download failed (HTTP %s)", resp.status_code)
-            raise StorageError(f"Persistent storage download failed (HTTP {resp.status_code}).")
+            err_code, user_msg = _extract_blob_error_detail(resp)
+            logger.error(
+                "storage_op=download_private http_status=%s error_code=%s detail=%s",
+                resp.status_code,
+                err_code,
+                user_msg,
+            )
+            raise StorageError(user_msg)
 
         content_type = resp.headers.get("Content-Type", "application/octet-stream")
         return io.BytesIO(resp.content), content_type
@@ -280,7 +535,6 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
     for root in candidate_dirs:
         root_abs = os.path.abspath(root)
         target_abs = os.path.abspath(os.path.join(root_abs, normalized_ref.replace("/", os.sep)))
-        # Prevent path traversal outside root_abs
         if not target_abs.startswith(root_abs + os.sep) and target_abs != root_abs:
             continue
         if os.path.isfile(target_abs):
@@ -294,9 +548,8 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
 
 def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) -> bool:
     """
-    Delete a file from Private Vercel Blob or local storage.
-    Returns True if deleted (or already absent), False if deletion failed.
-    Never raises on missing files so cleanup and DB deletion remain safe.
+    Delete a file from Private Vercel Blob (`POST https://vercel.com/api/blob/delete`)
+    or local storage. Logs cleanup failures safely for retry without crashing DB transactions.
     """
     if not stored_ref:
         return True
@@ -304,23 +557,27 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
     if is_blob_url(stored_ref):
         token = _get_blob_token()
         if not token:
-            logger.warning("Cannot delete Vercel Blob object without BLOB_READ_WRITE_TOKEN.")
+            logger.warning("storage_op=delete_private result=skipped reason=missing_token")
             return False
+        store_id = _parse_store_id(token)
         api_base = _get_blob_api_url()
         url = f"{api_base}/delete"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "x-api-version": VERCEL_BLOB_API_VERSION,
-            "Content-Type": "application/json",
-        }
+        headers = _build_api_headers(token, store_id, extra={"Content-Type": "application/json"})
         try:
             resp = requests.post(url, json={"urls": [stored_ref]}, headers=headers, timeout=20)
             if resp.status_code in (200, 204, 404):
+                logger.info("storage_op=delete_private http_status=%s result=ok", resp.status_code)
                 return True
-            logger.warning("Vercel Blob delete returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            err_code, user_msg = _extract_blob_error_detail(resp)
+            logger.warning(
+                "storage_op=delete_private http_status=%s error_code=%s detail=%s",
+                resp.status_code,
+                err_code,
+                user_msg,
+            )
             return False
         except requests.RequestException as exc:
-            logger.warning("Vercel Blob delete error: %s", exc)
+            logger.warning("storage_op=delete_private status=network_error error=%s", type(exc).__name__)
             return False
 
     # Local dev / test delete
@@ -344,6 +601,6 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
                 os.remove(target_abs)
                 return True
             except OSError as exc:
-                logger.warning("Failed to delete local file %s: %s", target_abs, exc)
+                logger.warning("storage_op=delete_local error=%s", exc)
                 return False
     return True

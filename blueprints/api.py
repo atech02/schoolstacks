@@ -3345,13 +3345,35 @@ def api_teacher_create_assignment():
         if class_subjects and subject_id not in class_subjects:
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
-    # File attachment processing (up to 10MB via persistent private storage)
+    # File attachment processing (up to 10MB via direct server upload OR verified client upload for >4MB)
     attachment_path = None
     attachment_name = None
     attachment_type = None
 
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
     uploaded_file = request.files.get("file") or request.files.get("attachment")
-    if uploaded_file and uploaded_file.filename:
+    if uploaded_blob_url:
+        orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+        try:
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=10 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="assignments",
+                max_bytes=10 * 1024 * 1024,
+            )
+            attachment_path = verified["stored_ref"]
+            attachment_name = orig_name
+            attachment_type = ext
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageFileNotFoundError as fnf:
+            return jsonify({"error": str(fnf)}), 404
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+    elif uploaded_file and uploaded_file.filename:
         try:
             stored = storage_service.upload_file(
                 uploaded_file,
@@ -3679,16 +3701,18 @@ def api_teacher_upload_material():
     if err:
         return err
     school_id = get_current_school_id()
-    title = (request.form.get("title") or "").strip()
-    description = (request.form.get("description") or "").strip()
-    class_id = request.form.get("class_id")
-    subject_id = request.form.get("subject_id")
-    term_id = request.form.get("term_id")
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    class_id = data.get("class_id")
+    subject_id = data.get("subject_id")
+    term_id = data.get("term_id")
     file = request.files.get("file")
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
 
-    if not all([title, description, class_id, subject_id, file]) or not file.filename:
+    if not all([title, description, class_id, subject_id]) or (not uploaded_blob_url and (not file or not file.filename)):
         return jsonify({"error": "Title, description, class, subject, and file are required."}), 400
-    if not allowed_file(file.filename):
+    if not uploaded_blob_url and not allowed_file(file.filename):
         return jsonify({"error": "File type not allowed."}), 400
 
     try:
@@ -3722,15 +3746,27 @@ def api_teacher_upload_material():
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
     try:
-        stored = storage_service.upload_file(
-            file,
-            school_id=school_id,
-            category="materials",
-            max_bytes=15 * 1024 * 1024,
-            local_dir=current_app.config.get("UPLOAD_FOLDER"),
-        )
+        if uploaded_blob_url:
+            orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+            storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            stored = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="materials",
+                max_bytes=15 * 1024 * 1024,
+            )
+        else:
+            stored = storage_service.upload_file(
+                file,
+                school_id=school_id,
+                category="materials",
+                max_bytes=15 * 1024 * 1024,
+                local_dir=current_app.config.get("UPLOAD_FOLDER"),
+            )
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError as fnf:
+        return jsonify({"error": str(fnf)}), 404
     except storage_service.StorageConfigurationError as sce:
         return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
     except storage_service.StorageError as se:
@@ -3899,6 +3935,87 @@ def api_delete_assignment(assignment_id: int):
 #  CLASSROOM NOTES MODULE (Teacher / Student / Parent / Admin)
 # ══════════════════════════════════════════════════════════════════
 
+@api.route("/storage/client-upload-token", methods=["POST"])
+@login_required
+def api_storage_client_upload_token():
+    """
+    Issue a short-lived, narrowly scoped Vercel Blob client upload token for files
+    larger than Vercel's 4.5 MB serverless request body limit.
+    Enforces role, tenant isolation, teacher class/subject assignment, allowed
+    file extensions, and per-category max file size. Never exposes BLOB_READ_WRITE_TOKEN.
+    """
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or {}
+
+    category = (data.get("category") or "").strip().lower()
+    if category not in ("classroom_notes", "materials", "assignments"):
+        return jsonify({"error": "Invalid upload category."}), 400
+
+    filename = (data.get("filename") or "").strip()
+    content_type = (data.get("content_type") or "").strip() or None
+    try:
+        file_size = int(data.get("file_size") or 0)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid file size."}), 400
+
+    class_id = data.get("class_id")
+    subject_id = data.get("subject_id")
+    if class_id is not None and str(class_id).strip() != "":
+        try:
+            class_id = int(class_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid class selected."}), 400
+        if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
+            return jsonify({"error": "Invalid class."}), 404
+    else:
+        class_id = None
+
+    if subject_id is not None and str(subject_id).strip() != "":
+        try:
+            subject_id = int(subject_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid subject selected."}), 400
+        if not Subject.query.filter_by(id=subject_id, school_id=school_id).first():
+            return jsonify({"error": "Invalid subject."}), 404
+    else:
+        subject_id = None
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found for your account."}), 403
+        if class_id is None:
+            return jsonify({"error": "Assigned class is required to initiate a file upload."}), 400
+        assigned_cids, _, class_subj_map = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        if class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to upload files for this class."}), 403
+        class_subjects = class_subj_map.get(class_id, [])
+        if subject_id is not None and class_subjects and subject_id not in class_subjects:
+            return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
+
+    max_bytes = 10 * 1024 * 1024 if category == "assignments" else 15 * 1024 * 1024
+    try:
+        token_info = storage_service.generate_client_upload_token(
+            school_id=school_id,
+            category=category,
+            filename=filename,
+            file_size=file_size,
+            content_type=content_type,
+            max_bytes=max_bytes,
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_TOKEN_FAILED"}), 502
+
+    return jsonify(token_info), 200
+
+
 def _save_classroom_note_file(uploaded_file, school_id: int):
     if not uploaded_file or not uploaded_file.filename:
         return None, None, None, None
@@ -4001,11 +4118,25 @@ def api_teacher_notes():
         except ValueError:
             return jsonify({"error": "Invalid publication date format (expected YYYY-MM-DD)."}), 400
 
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
     uploaded_file = request.files.get("file") or request.files.get("attachment")
     try:
-        stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
+        if uploaded_blob_url:
+            orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="classroom_notes",
+                max_bytes=15 * 1024 * 1024,
+            )
+            stored_name, file_size = verified["stored_ref"], verified["file_size"]
+        else:
+            stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError as fnf:
+        return jsonify({"error": str(fnf)}), 404
     except storage_service.StorageConfigurationError as sce:
         return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
     except storage_service.StorageError as se:
@@ -4101,8 +4232,33 @@ def api_teacher_note_detail(note_id: int):
 
     old_attachment_ref = note.attachment_path
     new_attachment_ref = None
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
     uploaded_file = request.files.get("file") or request.files.get("attachment")
-    if uploaded_file and uploaded_file.filename:
+    if uploaded_blob_url:
+        orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+        try:
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="classroom_notes",
+                max_bytes=15 * 1024 * 1024,
+            )
+            stored_name, file_size = verified["stored_ref"], verified["file_size"]
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageFileNotFoundError as fnf:
+            return jsonify({"error": str(fnf)}), 404
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+        new_attachment_ref = stored_name
+        note.attachment_path = stored_name
+        note.attachment_name = orig_name
+        note.attachment_type = ext
+        note.file_size = file_size
+    elif uploaded_file and uploaded_file.filename:
         try:
             stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
         except ValueError as ve:

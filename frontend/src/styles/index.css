@@ -608,6 +608,26 @@ textarea:focus-visible {
   color: var(--color-strong-blue);
 }
 
+/* Parent Portal blue welcome banner action button (white surface, navy label) */
+.edu-btn.edu-parent-banner-btn {
+  background: #FFFFFF;
+  color: #002583;
+  border-color: #002583;
+}
+
+.edu-btn.edu-parent-banner-btn:hover:not(:disabled) {
+  background: #EEF3FF;
+  color: #002583;
+  border-color: #002583;
+}
+
+.edu-btn.edu-parent-banner-btn:focus-visible {
+  outline: 2px solid #FFB800;
+  outline-offset: 2px;
+  background: #EEF3FF;
+  color: #002583;
+}
+
 .edu-btn-danger {
   background: #FEF2F2;
   color: #B91C1C;

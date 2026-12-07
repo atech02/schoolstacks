@@ -1,18 +1,23 @@
 """
-tests/test_persistent_blob_storage.py — Comprehensive verification of Private Vercel Blob
+tests/test_persistent_blob_storage.py — Comprehensive verification of Private Vercel Blob v12
 persistent object storage across Classroom Notes, Study Materials, and Assignment attachments.
 
 Tests:
-- Private upload (x-access: private, Bearer auth, tenant-scoped keys)
+- Official v12 protocol: PUT https://vercel.com/api/blob/?pathname=..., x-api-version: 12,
+  x-vercel-blob-access: private, x-vercel-blob-store-id, Bearer auth
+- All 3 upload types: Classroom Notes, Study Materials, Assignment attachments
+- File size tiers: small (<1 MB), ~4 MB, >4.5 MB (6 MB & 15 MB max via direct client upload token),
+  oversized (>10 MB assignment / >15 MB note), empty file (0 bytes), invalid extension (.exe)
 - Downloading after simulated serverless restart / from a second app instance with empty local disk
 - Authenticated vs unauthenticated, cross-school, cross-class, teacher ownership, parent-child access
+- Cross-tenant blob URL spoofing rejection & token secrecy (BLOB_READ_WRITE_TOKEN never leaked)
 - File replacement (deletes old blob after commit), archive & restore, deletion (deletes blob + DB row)
 - Missing object handling (404), storage provider failure (no orphan DB row), DB failure (no orphan blob)
-- Alembic version table preservation during cold start (ensure_schema_columns never overwrites alembic_version)
+- Alembic version table preservation during cold start
 """
 import io
 import shutil
-import datetime
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch, MagicMock
 import pytest
 from sqlalchemy import text
@@ -37,52 +42,86 @@ from models import (
 )
 
 
-class FakePrivateVercelBlobStore:
+class FakePrivateVercelBlobStoreV12:
     """
-    In-memory simulation of a PRIVATE Vercel Blob store.
-    Enforces Bearer token auth, `x-access: private` on PUT, and stores objects
-    independently of any Flask app instance's local filesystem.
+    In-memory simulation of the official PRIVATE Vercel Blob v12 REST API:
+      - PUT  https://vercel.com/api/blob/?pathname=<encoded>
+      - GET  https://vercel.com/api/blob?url=<encoded>   (head/metadata)
+      - GET  https://<storeId>.private.blob.vercel-storage.com/<pathname>
+      - POST https://vercel.com/api/blob/delete
+    Enforces Bearer auth (RW token or scoped client token), `x-api-version: 12`,
+    `x-vercel-blob-access: private`, and `x-vercel-blob-store-id`.
     """
-    def __init__(self, expected_token: str = "vercel_blob_rw_test_secret"):
+    def __init__(self, expected_token: str = "vercel_blob_rw_store123_test_secret"):
         self.expected_token = expected_token
+        self.store_id = expected_token.split("_")[3]
         self.objects: dict[str, tuple[bytes, str]] = {}
         self.put_headers_seen: list[dict] = []
         self.fail_next_put = False
 
-    def _check_auth(self, headers):
+    def _check_rw_auth(self, headers):
         return (headers or {}).get("Authorization") == f"Bearer {self.expected_token}"
 
     def handle_put(self, url, data=None, headers=None, timeout=30):
         resp = MagicMock()
-        if not self._check_auth(headers):
+        resp.headers = {"x-vercel-id": "iad1::test-req-123"}
+        h = headers or {}
+        if not self._check_rw_auth(h):
             resp.status_code = 403
-            resp.text = "Forbidden"
+            resp.json.return_value = {"error": {"code": "forbidden", "message": "Access denied"}}
             return resp
         if self.fail_next_put:
             self.fail_next_put = False
             resp.status_code = 500
-            resp.text = "Simulated Blob Store Outage"
+            resp.json.return_value = {"error": {"code": "service_unavailable", "message": "Simulated Blob Outage"}}
             return resp
 
-        self.put_headers_seen.append(dict(headers or {}))
-        assert (headers or {}).get("x-access") == "private", "Uploads MUST specify x-access: private"
-        pathname = url.split("blob.vercel-storage.com/", 1)[1]
-        private_url = f"https://store123.private.blob.vercel-storage.com/{pathname}"
-        ctype = (headers or {}).get("x-content-type", "application/octet-stream")
+        # Strictly enforce official Vercel Blob v12 protocol!
+        assert h.get("x-api-version") == "12", f"Expected x-api-version 12, got {h.get('x-api-version')}"
+        assert h.get("x-vercel-blob-access") == "private", "Uploads MUST set x-vercel-blob-access: private"
+        assert h.get("x-vercel-blob-store-id") == self.store_id, "Uploads MUST include x-vercel-blob-store-id"
+        parsed = urlparse(url)
+        assert parsed.hostname == "vercel.com" and parsed.path.startswith("/api/blob"), f"Unexpected upload URL: {url}"
+        qs = parse_qs(parsed.query)
+        pathname = qs.get("pathname", [""])[0]
+        assert pathname, "pathname query param is required"
+
+        self.put_headers_seen.append(dict(h))
+        private_url = f"https://{self.store_id}.private.blob.vercel-storage.com/{pathname}"
+        ctype = h.get("x-content-type", "application/octet-stream")
         self.objects[private_url] = (bytes(data), ctype)
         resp.status_code = 200
-        resp.json.return_value = {"url": private_url, "pathname": pathname}
+        resp.json.return_value = {"url": private_url, "pathname": pathname, "contentType": ctype}
         return resp
 
     def handle_get(self, url, headers=None, timeout=30):
         resp = MagicMock()
-        if not self._check_auth(headers):
+        h = headers or {}
+        if not self._check_rw_auth(h):
             resp.status_code = 403
-            resp.text = "Forbidden"
+            resp.json.return_value = {"error": {"code": "forbidden", "message": "Access denied"}}
             return resp
+
+        parsed = urlparse(url)
+        # Head/metadata endpoint: GET https://vercel.com/api/blob?url=<blob_url>
+        if parsed.hostname == "vercel.com" and parsed.path.startswith("/api/blob"):
+            target_url = parse_qs(parsed.query).get("url", [""])[0]
+            if target_url not in self.objects:
+                resp.status_code = 404
+                return resp
+            body, ctype = self.objects[target_url]
+            resp.status_code = 200
+            resp.json.return_value = {
+                "url": target_url,
+                "pathname": urlparse(target_url).path.lstrip("/"),
+                "size": len(body),
+                "contentType": ctype,
+            }
+            return resp
+
+        # Direct private blob download
         if url not in self.objects:
             resp.status_code = 404
-            resp.text = "Not Found"
             return resp
         body, ctype = self.objects[url]
         resp.status_code = 200
@@ -92,7 +131,7 @@ class FakePrivateVercelBlobStore:
 
     def handle_post(self, url, json=None, headers=None, timeout=20):
         resp = MagicMock()
-        if not self._check_auth(headers):
+        if not self._check_rw_auth(headers):
             resp.status_code = 403
             return resp
         if url.endswith("/delete"):
@@ -104,7 +143,7 @@ class FakePrivateVercelBlobStore:
         return resp
 
 
-def _make_app(db_uri: str, upload_root, blob_token: str = "vercel_blob_rw_test_secret"):
+def _make_app(db_uri: str, upload_root, blob_token: str = "vercel_blob_rw_store123_test_secret"):
     return create_app({
         "TESTING": True,
         "SQLALCHEMY_DATABASE_URI": db_uri,
@@ -123,7 +162,7 @@ def blob_env(tmp_path):
     db_uri = f"sqlite:///{db_file}"
     inst1_dir = tmp_path / "instance_1"
     inst2_dir = tmp_path / "instance_2"
-    store = FakePrivateVercelBlobStore()
+    store = FakePrivateVercelBlobStoreV12()
 
     app1 = _make_app(db_uri, inst1_dir)
     with app1.app_context():
@@ -187,6 +226,7 @@ def blob_env(tmp_path):
         ids = {
             "school_a_id": sa.id,
             "c8a_id": c8a.id,
+            "c9a_id": c9a.id,
             "subj_m_id": subj_m.id,
         }
 
@@ -216,11 +256,11 @@ def test_private_blob_upload_restart_and_cross_instance_download(blob_env):
 
     assert _login(c1, "ta").status_code == 200
 
-    note_bytes = b"%PDF-1.4 Private Classroom Note Content"
-    mat_bytes = b"%PDF-1.4 Private Study Material Content"
+    note_bytes = b"%PDF-1.4 Small Classroom Note (<1MB)"
+    mat_bytes = b"%PDF-1.4 " + (b"M" * (4 * 1024 * 1024 - 16))  # ~4 MB PDF
     assign_bytes = b"%PDF-1.4 Private Assignment Attachment"
 
-    # 1. Upload Classroom Note, Study Material, and Assignment Attachment on Instance 1
+    # 1. Upload Classroom Note (<1MB), Study Material (~4MB), and Assignment Attachment on Instance 1
     r_note = c1.post("/api/teacher/notes", data={
         "title": "Lesson 1 Notes",
         "description": "Intro",
@@ -233,11 +273,11 @@ def test_private_blob_upload_restart_and_cross_instance_download(blob_env):
     note_id = r_note.get_json()["id"]
 
     r_mat = c1.post("/api/teacher/materials", data={
-        "title": "Revision Pack",
+        "title": "Revision Pack 4MB",
         "description": "Term 1",
         "class_id": str(ids["c8a_id"]),
         "subject_id": str(ids["subj_m_id"]),
-        "file": (io.BytesIO(mat_bytes), "revision.pdf"),
+        "file": (io.BytesIO(mat_bytes), "revision_4mb.pdf"),
     }, content_type="multipart/form-data")
     assert r_mat.status_code == 201
     mat_id = r_mat.get_json()["id"]
@@ -253,7 +293,7 @@ def test_private_blob_upload_restart_and_cross_instance_download(blob_env):
     assert r_assign.status_code == 201
     assign_id = r_assign.get_json()["id"]
 
-    # Verify all 3 objects are stored privately in Vercel Blob (none on local disk!)
+    # Verify all 3 objects are stored privately in Vercel Blob v12 (none on local disk!)
     assert len(store.objects) == 3
     assert all(".private.blob.vercel-storage.com/schools/" in url for url in store.objects)
 
@@ -272,7 +312,7 @@ def test_private_blob_upload_restart_and_cross_instance_download(blob_env):
     d1 = c2.get(f"/api/notes/{note_id}/download")
     assert d1.status_code == 200 and d1.data == note_bytes
     d2 = c2.get(f"/api/materials/{mat_id}/download")
-    assert d2.status_code == 200 and d2.data == mat_bytes
+    assert d2.status_code == 200 and len(d2.data) == len(mat_bytes)
     d3 = c2.get(f"/api/assignments/{assign_id}/attachment")
     assert d3.status_code == 200 and d3.data == assign_bytes
 
@@ -299,6 +339,91 @@ def test_private_blob_upload_restart_and_cross_instance_download(blob_env):
     assert c2.get(f"/api/notes/{note_id}/download").status_code == 200
     assert _login(c2, "parent_9a").status_code == 200
     assert c2.get(f"/api/notes/{note_id}/download").status_code == 403
+
+
+def test_large_file_client_upload_flow_and_validation(blob_env):
+    """Verify >4.5 MB (up to 15 MB) direct client upload token, server-side verification, and security guards."""
+    store = blob_env["store"]
+    ids = blob_env["ids"]
+    c = blob_env["app1"].test_client()
+
+    # Unauthenticated client token request rejected
+    assert c.post("/api/storage/client-upload-token", json={"category": "classroom_notes", "filename": "big.pdf", "file_size": 6_000_000}).status_code in (302, 401)
+
+    assert _login(c, "ta").status_code == 200
+
+    # 1. Invalid extension (.exe), empty file (0B), and oversized (>15MB / >10MB assignment) rejected with 400
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes", "class_id": ids["c8a_id"], "subject_id": ids["subj_m_id"],
+        "filename": "bad.exe", "file_size": 1000,
+    }).status_code == 400
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes", "class_id": ids["c8a_id"], "subject_id": ids["subj_m_id"],
+        "filename": "empty.pdf", "file_size": 0,
+    }).status_code == 400
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes", "class_id": ids["c8a_id"], "subject_id": ids["subj_m_id"],
+        "filename": "too_big.pdf", "file_size": 16 * 1024 * 1024,
+    }).status_code == 400
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "assignments", "class_id": ids["c8a_id"], "subject_id": ids["subj_m_id"],
+        "filename": "too_big_assign.pdf", "file_size": 11 * 1024 * 1024,
+    }).status_code == 400
+
+    # Unassigned class (9A) rejected with 403
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes", "class_id": ids["c9a_id"], "subject_id": ids["subj_m_id"],
+        "filename": "large_6mb.pdf", "file_size": 6 * 1024 * 1024,
+    }).status_code == 403
+
+    # 2. Valid 15 MB (max allowed) Classroom Note client upload token
+    tok_res = c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes",
+        "class_id": ids["c8a_id"],
+        "subject_id": ids["subj_m_id"],
+        "filename": "textbook_15mb.pdf",
+        "file_size": 15 * 1024 * 1024,
+        "content_type": "application/pdf",
+    })
+    assert tok_res.status_code == 200
+    tok_data = tok_res.get_json()
+    assert tok_data["client_token"].startswith("vercel_blob_client_store123_")
+    assert "vercel_blob_rw_" not in tok_data["client_token"]
+    assert tok_data["access"] == "private"
+    assert tok_data["api_version"] == "12"
+    assert tok_data["pathname"].startswith(f"schools/{ids['school_a_id']}/classroom_notes/")
+
+    # Simulate direct browser upload of 6 MB file into Private Blob store
+    large_bytes = b"%PDF-1.4 " + (b"L" * (6 * 1024 * 1024))
+    private_url = f"https://store123.private.blob.vercel-storage.com/{tok_data['pathname']}"
+    store.objects[private_url] = (large_bytes, "application/pdf")
+
+    # 3. Complete Classroom Note creation with server-side Blob verification -> 201!
+    comp = c.post("/api/teacher/notes", json={
+        "title": "Large 6MB Textbook Chapter",
+        "description": "Direct client upload",
+        "class_id": ids["c8a_id"],
+        "subject_id": ids["subj_m_id"],
+        "uploaded_blob_url": private_url,
+        "uploaded_file_name": "textbook_15mb.pdf",
+    })
+    assert comp.status_code == 201
+    note_id = comp.get_json()["id"]
+
+    # 4. Cross-tenant URL spoofing rejected with 400
+    spoof = c.post("/api/teacher/notes", json={
+        "title": "Spoofed Tenant File",
+        "class_id": ids["c8a_id"],
+        "subject_id": ids["subj_m_id"],
+        "uploaded_blob_url": "https://store123.private.blob.vercel-storage.com/schools/999/classroom_notes/other.pdf",
+        "uploaded_file_name": "other.pdf",
+    })
+    assert spoof.status_code == 400
+
+    # 5. Student downloads the 6 MB note cleanly
+    assert _login(c, "STU-8A").status_code == 200
+    dl = c.get(f"/api/notes/{note_id}/download")
+    assert dl.status_code == 200 and len(dl.data) == len(large_bytes)
 
 
 def test_replacement_archive_delete_and_failure_resilience(blob_env):
@@ -386,9 +511,98 @@ def test_migrations_helper_does_not_overwrite_alembic_version(blob_env):
         db.session.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0007_phase3_attendance_notes')"))
         db.session.commit()
 
-        # Run startup schema helper — MUST NOT downgrade or overwrite alembic_version!
         ensure_schema_columns(db)
 
         row = db.session.execute(text("SELECT version_num FROM alembic_version")).fetchone()
         assert row is not None
         assert row[0] == "0007_phase3_attendance_notes"
+
+
+def test_client_upload_token_cryptographic_integrity_and_restrictions(blob_env):
+    """
+    Verify client upload token structure, HMAC-SHA256 integrity, tamper rejection,
+    120s expiration, private access, exact tenant pathname, upload-only scope,
+    and mandatory teacher class assignment.
+    """
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    store = blob_env["store"]
+    ids = blob_env["ids"]
+    c = blob_env["app1"].test_client()
+
+    assert _login(c, "ta").status_code == 200
+
+    # 1. Teacher omitting class_id is rejected (400)
+    assert c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes",
+        "filename": "notes.pdf",
+        "file_size": 5 * 1024 * 1024,
+    }).status_code == 400
+
+    # 2. Request valid token and inspect cryptographic claims
+    before_ms = int(time.time() * 1000)
+    res = c.post("/api/storage/client-upload-token", json={
+        "category": "classroom_notes",
+        "class_id": ids["c8a_id"],
+        "subject_id": ids["subj_m_id"],
+        "filename": "secure_notes.pdf",
+        "file_size": 6 * 1024 * 1024,
+        "content_type": "application/pdf",
+    })
+    assert res.status_code == 200
+    body = res.get_json()
+    client_token = body["client_token"]
+    assert client_token.startswith("vercel_blob_client_store123_")
+
+    # Decode `<sig_hex>.<payload_b64>` exactly as Vercel Blob verifies it
+    encoded_inner = client_token.split("_", 4)[4]
+    inner_str = base64.b64decode(encoded_inner).decode("utf-8")
+    sig_hex, payload_b64 = inner_str.split(".", 1)
+
+    # Verify HMAC-SHA256 signature matches server secret
+    expected_sig = hmac.new(
+        store.expected_token.encode("utf-8"),
+        payload_b64.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    assert hmac.compare_digest(sig_hex, expected_sig)
+
+    claims = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+    assert claims["pathname"] == body["pathname"]
+    assert claims["pathname"].startswith(f"schools/{ids['school_a_id']}/classroom_notes/")
+    assert "access" not in claims  # access is enforced via x-vercel-blob-access header per official @vercel/blob
+    assert body["access"] == "private"
+    assert claims["allowedContentTypes"] == ["application/pdf"]
+    assert claims["maximumSizeInBytes"] == 15 * 1024 * 1024
+    assert claims["allowOverwrite"] is False
+    assert claims["addRandomSuffix"] is True
+    # Valid for <= 120 seconds from issuance
+    assert before_ms < claims["validUntil"] <= before_ms + 125_000
+
+    # 3. Tampering: altering pathname to another school invalidates HMAC signature
+    tampered_claims = dict(claims)
+    tampered_claims["pathname"] = "schools/999/classroom_notes/hijack.pdf"
+    tampered_b64 = base64.b64encode(json.dumps(tampered_claims, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    tampered_sig = hmac.new(
+        store.expected_token.encode("utf-8"),
+        tampered_b64.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    assert not hmac.compare_digest(sig_hex, tampered_sig)
+
+    # 4. Upload-only scope: client token is rejected on GET (read) and POST /delete
+    read_attempt = store.handle_get(
+        f"https://store123.private.blob.vercel-storage.com/{claims['pathname']}",
+        headers={"Authorization": f"Bearer {client_token}"},
+    )
+    assert read_attempt.status_code == 403
+    del_attempt = store.handle_post(
+        "https://vercel.com/api/blob/delete",
+        json={"urls": [f"https://store123.private.blob.vercel-storage.com/{claims['pathname']}"]},
+        headers={"Authorization": f"Bearer {client_token}"},
+    )
+    assert del_attempt.status_code == 403

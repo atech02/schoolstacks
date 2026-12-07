@@ -274,8 +274,8 @@ export const ParentPortal: React.FC = () => {
                       size="sm"
                       variant="outline"
                       icon="bi-award"
+                      className="edu-parent-banner-btn"
                       onClick={() => setActiveTab('results')}
-                      style={{ color: '#FFFFFF', borderColor: 'rgba(255,255,255,0.45)' }}
                     >
                       Report Cards
                     </Button>
