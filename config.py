@@ -62,6 +62,7 @@ class Config:
     APP_PROTOCOL = os.environ.get("APP_PROTOCOL", "https" if IS_PRODUCTION else "http")
     SUPERADMIN_EMAIL = os.environ.get("SUPERADMIN_EMAIL", "superadmin@edumanage.zm")
     SUPERADMIN_RECOVERY_TOKEN = os.environ.get("SUPERADMIN_RECOVERY_TOKEN", "").strip()
+    CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
 
     # ── Uploads & Persistent Private Object Storage (Vercel Blob) ──
     BLOB_READ_WRITE_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()

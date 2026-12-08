@@ -3,6 +3,7 @@ blueprints/api.py — Comprehensive JSON API layer for the React + TypeScript fr
 Preserves all Flask business logic, SQLAlchemy models, multi-tenant school isolation,
 role/ownership authorization, and Lipila payment workflows.
 """
+import hmac
 import os
 import random
 import datetime
@@ -8147,15 +8148,46 @@ def api_admin_calls():
     return jsonify({"message": "Call logged successfully.", "id": log_entry.id}), 201
 
 
+def _verify_cron_request():
+    """
+    Fail-closed authentication for scheduled cron endpoints.
+    - Rejects with 503 when CRON_SECRET is missing or empty/whitespace.
+    - Requires a strict `Authorization: Bearer <secret>` header (no query params).
+    - Compares secrets in constant time using `hmac.compare_digest`.
+    - Never logs or exposes secret values.
+    """
+    raw_cfg = current_app.config.get("CRON_SECRET")
+    expected_secret = (str(raw_cfg) if raw_cfg is not None else "").strip()
+    if not expected_secret:
+        expected_secret = os.getenv("CRON_SECRET", "").strip()
+
+    if not expected_secret:
+        current_app.logger.warning("Rejected cron request: CRON_SECRET is not configured.")
+        return jsonify({"error": "Cron authentication is not configured."}), 503
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split(" ", 1)
+    if len(parts) != 2 or parts[0] != "Bearer":
+        return jsonify({"error": "Unauthorized"}), 401
+
+    provided_token = parts[1].strip()
+    if not provided_token or " " in provided_token:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    if not hmac.compare_digest(
+        provided_token.encode("utf-8"),
+        expected_secret.encode("utf-8"),
+    ):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    return None
+
+
 @api.route("/cron/daily-sms-tasks", methods=["GET", "POST"])
 def api_cron_daily_sms_tasks():
-    expected_secret = (current_app.config.get("CRON_SECRET") or os.getenv("CRON_SECRET", "")).strip()
-    if expected_secret:
-        auth_header = request.headers.get("Authorization", "")
-        token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else ""
-        query_key = request.args.get("key", "").strip()
-        if token != expected_secret and query_key != expected_secret:
-            return jsonify({"error": "Unauthorized"}), 401
+    auth_err = _verify_cron_request()
+    if auth_err:
+        return auth_err
 
     schools = School.query.all()
     results = []
