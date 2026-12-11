@@ -20,6 +20,7 @@ import {
 } from '../components/dashboard';
 import { getDeadlineStatus } from '../utils/deadlines';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 
 const PARENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -28,6 +29,7 @@ const PARENT_NAV: NavItem[] = [
   { id: 'results', label: 'Results & Report Cards', icon: 'bi-award-fill', section: 'ACADEMICS' },
   { id: 'exams', label: 'Examination Schedule', icon: 'bi-calendar-event-fill', section: 'ACADEMICS' },
   { id: 'timetable', label: 'Child Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMICS' },
   { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill', section: 'LEARNING' },
   { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'LEARNING' },
@@ -1122,6 +1124,14 @@ export const ParentPortal: React.FC = () => {
                 </div>
               )}
             </Card>
+          )}
+
+          {/* ══ 12b. ACADEMIC CALENDAR ══ */}
+          {activeTab === 'calendar' && (
+            <AcademicCalendarPanel
+              title="Academic Calendar"
+              subtitle="School dates, examinations, and assignment deadlines for your linked children (read-only)"
+            />
           )}
 
           {/* ══ 13. PROFILE & SETTINGS ══ */}

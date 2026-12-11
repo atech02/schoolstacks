@@ -23,11 +23,13 @@ import {
 import { getDeadlineStatus } from '../utils/deadlines';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { StudentAssignmentsPanel } from '../components/StudentAssignmentsPanel';
+import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'My Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
   { id: 'results', label: 'Exam Results & Report Card', icon: 'bi-award-fill', section: 'ACADEMICS' },
   { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMICS' },
   { id: 'attendance', label: 'My Attendance', icon: 'bi-calendar2-check-fill', section: 'ACADEMICS' },
   { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
   { id: 'assignments', label: 'Assignments', icon: 'bi-journal-text', section: 'LEARNING' },
@@ -792,6 +794,13 @@ export const StudentPortal: React.FC = () => {
             ]}
           />
         </Card>
+      )}
+
+      {!loading && activeTab === 'calendar' && (
+        <AcademicCalendarPanel
+          title="Academic Calendar"
+          subtitle="Upcoming holidays, examinations, school events, and assignment deadlines"
+        />
       )}
 
       {!loading && activeTab === 'profile' && (

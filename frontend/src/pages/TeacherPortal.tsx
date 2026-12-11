@@ -23,12 +23,14 @@ import { getDeadlineStatus } from '../utils/deadlines';
 import { preparePrivateFileUpload, formatFileSize } from '../utils/fileUpload';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { TeacherSubmissionsModal } from '../components/TeacherSubmissionsModal';
+import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
   { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill', section: 'CLASSROOM' },
   { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check', section: 'CLASSROOM' },
   { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMICS' },
   { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'ACADEMICS' },
   { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill', section: 'ACADEMICS' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'ACADEMICS' },
@@ -2135,6 +2137,14 @@ export const TeacherPortal: React.FC = () => {
             </div>
           )}
         </Card>
+      )}
+
+      {/* ── Academic Calendar Tab ── */}
+      {!loading && activeTab === 'calendar' && (
+        <AcademicCalendarPanel
+          title="Academic Calendar"
+          subtitle="School events, class activities, exams, and assignment deadlines"
+        />
       )}
 
       {/* ── My Profile Tab ── */}

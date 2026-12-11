@@ -25,6 +25,7 @@ import {
 } from '../components/dashboard';
 import { ProfilePictureUploader, UserAvatar } from '../components/ProfileAvatar';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 
 const ADMIN_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard & Analytics', icon: 'bi-grid-1x2-fill', section: 'CORE MANAGEMENT' },
@@ -37,6 +38,7 @@ const ADMIN_NAV: NavItem[] = [
   { id: 'approvals', label: 'Results & Approvals', icon: 'bi-check2-circle', section: 'ACADEMIC ENGINE' },
   { id: 'report-cards', label: 'Report Cards', icon: 'bi-file-earmark-pdf-fill', section: 'ACADEMIC ENGINE' },
   { id: 'timetable', label: 'Timetable', icon: 'bi-calendar3-week', section: 'ACADEMIC ENGINE' },
+  { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMIC ENGINE' },
   { id: 'sms', label: 'SMS & Parent Communication', icon: 'bi-chat-dots-fill', section: 'COMMUNICATION & FINANCE' },
   { id: 'fees', label: 'Fees & Online Payments', icon: 'bi-cash-coin', section: 'COMMUNICATION & FINANCE' },
   { id: 'announcements', label: 'Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION & FINANCE' },
@@ -3954,6 +3956,13 @@ export const AdminPortal: React.FC = () => {
             </Card>
           )}
         </>
+      )}
+
+      {activeTab === 'calendar' && (
+        <AcademicCalendarPanel
+          title="School Academic Calendar & Reminders"
+          subtitle="Manage school events, holidays, term dates, exams, and assignment deadlines"
+        />
       )}
 
       {activeTab === 'profile' && (

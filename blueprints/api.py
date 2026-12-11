@@ -45,6 +45,7 @@ from models import (
     Notification,
     Material,
     Assignment,
+    CalendarEvent,
     Submission,
     SubmissionAttachment,
     ActivityLog,
@@ -10653,4 +10654,795 @@ def api_serve_avatar(target_type: str, target_id: int):
     resp = send_file(file_buf, mimetype=content_type, as_attachment=False)
     resp.headers["Cache-Control"] = "private, max-age=3600"
     return resp
+
+
+# ══════════════════════════════════════════════════════════════════
+#  PHASE 0010 — ACADEMIC CALENDAR & REMINDERS
+# ══════════════════════════════════════════════════════════════════
+
+_CALENDAR_CATEGORIES = {"event", "holiday", "academic", "exam", "meeting", "sports", "other"}
+_CALENDAR_AUDIENCES = {"all", "teachers", "students", "parents", "class"}
+
+
+def _parse_calendar_datetime(raw, *, field_label: str = "Date", end_of_day: bool = False) -> datetime.datetime:
+    """
+    Parse ISO-8601 date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DDTHH:MM[:SS][Z|+02:00]`)
+    into a timezone-safe naive UTC datetime. Raises ValueError on invalid input.
+    """
+    if raw is None:
+        raise ValueError(f"{field_label} is required.")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError(f"{field_label} is required.")
+
+    if len(s) == 10:
+        try:
+            d = datetime.datetime.strptime(s, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_label} format (expected YYYY-MM-DD).") from exc
+        return datetime.datetime.combine(
+            d,
+            datetime.time(23, 59, 59) if end_of_day else datetime.time(0, 0, 0),
+        )
+
+    try:
+        normalized = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_label} format (expected ISO date or datetime).") from exc
+
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _serialize_calendar_event(
+    ev: CalendarEvent,
+    *,
+    class_map: dict[int, str],
+    editable: bool = False,
+) -> dict:
+    return {
+        "id": f"event-{ev.id}",
+        "raw_id": ev.id,
+        "source": "calendar_event",
+        "title": ev.title,
+        "description": ev.description or "",
+        "category": ev.category or "event",
+        "start": ev.start_datetime.isoformat() if ev.start_datetime else None,
+        "end": ev.end_datetime.isoformat() if ev.end_datetime else None,
+        "all_day": bool(ev.all_day),
+        "location": ev.location or "",
+        "audience": ev.audience or "all",
+        "class_id": ev.class_id,
+        "class_name": class_map.get(ev.class_id, "") if ev.class_id else "",
+        "reminder_hours_before": int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24),
+        "editable": editable,
+        "meta": {},
+    }
+
+
+def _overlaps_range(
+    ev_start: datetime.datetime | None,
+    ev_end: datetime.datetime | None,
+    range_start: datetime.datetime | None,
+    range_end: datetime.datetime | None,
+) -> bool:
+    if not ev_start:
+        return False
+    eff_end = ev_end or ev_start
+    if range_start and eff_end < range_start:
+        return False
+    if range_end and ev_start > range_end:
+        return False
+    return True
+
+
+def _get_parent_linked_children(parent_rec: Parent | None, school_id: int) -> list[Student]:
+    if not parent_rec:
+        return []
+    seen = set()
+    out: list[Student] = []
+    links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
+    for lk in links:
+        if lk.student and lk.student.school_id == school_id and lk.student.id not in seen:
+            seen.add(lk.student.id)
+            out.append(lk.student)
+    for legacy_s in Student.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all():
+        if legacy_s.id not in seen:
+            seen.add(legacy_s.id)
+            out.append(legacy_s)
+    return out
+
+
+@api.route("/calendar/events", methods=["GET"])
+@login_required
+def api_calendar_feed():
+    """
+    Strictly read-only aggregated Academic Calendar feed scoped to the authenticated
+    user's school and role. Combines:
+      - CalendarEvent (school events, holidays, meetings, sports, academic dates)
+      - Term (academic term dates)
+      - Exam (examination schedules)
+      - Assignment (assignment deadlines integrated with Phase 0009)
+    """
+    school_id = get_current_school_id()
+    if not school_id:
+        return jsonify({"events": [], "classes": [], "permissions": {"can_create": False, "can_process_reminders": False}})
+
+    # Optional date range & category filters
+    range_start = None
+    range_end = None
+    if request.args.get("start"):
+        try:
+            range_start = _parse_calendar_datetime(request.args.get("start"), field_label="Start date", end_of_day=False)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    if request.args.get("end"):
+        try:
+            range_end = _parse_calendar_datetime(request.args.get("end"), field_label="End date", end_of_day=True)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    if range_start and range_end and range_end < range_start:
+        return jsonify({"error": "End date cannot be earlier than start date."}), 400
+
+    category_filter = (request.args.get("category") or "").strip().lower()
+
+    all_classes = SchoolClass.query.filter_by(school_id=school_id).order_by(SchoolClass.name.asc()).all()
+    class_map = {c.id: c.name for c in all_classes}
+    subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+    teacher_map = {t.id: t.full_name for t in Teacher.query.filter_by(school_id=school_id).all()}
+
+    role = current_user.role
+    assigned_cids: set[int] = set()
+    teacher_rec = None
+    student_rec = None
+    parent_children: list[Student] = []
+
+    if role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if teacher_rec:
+            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+    elif role == "student":
+        student_rec = _resolve_current_student(school_id)
+    elif role == "parent":
+        p_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        parent_children = _get_parent_linked_children(p_rec, school_id)
+        raw_child_id = request.args.get("child_id")
+        if raw_child_id:
+            try:
+                cid = int(raw_child_id)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid child_id parameter."}), 400
+            matched = [ch for ch in parent_children if ch.id == cid]
+            if not matched:
+                return jsonify({"error": "You are not authorized to view calendar items for this student."}), 403
+            parent_children = matched
+
+    items: list[dict] = []
+
+    # 1. School Calendar Events
+    cal_events = (
+        CalendarEvent.query.filter_by(school_id=school_id)
+        .order_by(CalendarEvent.start_datetime.asc())
+        .all()
+    )
+    child_class_ids = {ch.class_id for ch in parent_children if ch.class_id}
+    for ev in cal_events:
+        if not _overlaps_range(ev.start_datetime, ev.end_datetime, range_start, range_end):
+            continue
+        aud = (ev.audience or "all").lower()
+        visible = False
+        editable = False
+        if role == "admin":
+            visible = True
+            editable = True
+        elif role == "teacher":
+            if aud in ("all", "teachers") or ev.created_by_user_id == current_user.id:
+                visible = True
+            elif aud == "class" and ev.class_id in assigned_cids:
+                visible = True
+            editable = bool(ev.created_by_user_id == current_user.id and ev.class_id in assigned_cids)
+        elif role == "student":
+            if aud in ("all", "students"):
+                visible = True
+            elif aud == "class" and student_rec and ev.class_id == student_rec.class_id:
+                visible = True
+        elif role == "parent":
+            if aud in ("all", "parents"):
+                visible = True
+            elif aud == "class" and ev.class_id in child_class_ids:
+                visible = True
+
+        if visible:
+            items.append(_serialize_calendar_event(ev, class_map=class_map, editable=editable))
+
+    # 2. Academic Terms
+    for term in Term.query.filter_by(school_id=school_id).order_by(Term.start_date.asc()).all():
+        t_start = datetime.datetime.combine(term.start_date, datetime.time(0, 0, 0))
+        t_end = datetime.datetime.combine(term.end_date, datetime.time(23, 59, 59))
+        if not _overlaps_range(t_start, t_end, range_start, range_end):
+            continue
+        items.append({
+            "id": f"term-{term.id}",
+            "raw_id": term.id,
+            "source": "term",
+            "title": f"Academic Term: {term.name}",
+            "description": f"Term runs from {term.start_date.isoformat()} to {term.end_date.isoformat()}.",
+            "category": "term",
+            "start": t_start.isoformat(),
+            "end": t_end.isoformat(),
+            "all_day": True,
+            "location": "",
+            "audience": "all",
+            "class_id": None,
+            "class_name": "All Classes",
+            "reminder_hours_before": 0,
+            "editable": False,
+            "meta": {"is_active": bool(term.is_active)},
+        })
+
+    # 3. Examination Schedules
+    for ex in Exam.query.filter_by(school_id=school_id).all():
+        if (ex.status or "scheduled").lower() == "cancelled":
+            continue
+        d_start = ex.start_date or ex.date
+        if not d_start:
+            continue
+        d_end = ex.end_date or d_start
+        ex_start = datetime.datetime.combine(d_start, datetime.time(8, 0, 0))
+        ex_end = datetime.datetime.combine(d_end, datetime.time(16, 0, 0))
+        if not _overlaps_range(ex_start, ex_end, range_start, range_end):
+            continue
+
+        visible = False
+        if role == "admin":
+            visible = True
+        elif role == "teacher":
+            visible = ex.class_id is None or ex.class_id in assigned_cids
+        elif role == "student":
+            visible = ex.class_id is None or (student_rec is not None and ex.class_id == student_rec.class_id)
+        elif role == "parent":
+            visible = ex.class_id is None or ex.class_id in child_class_ids
+
+        if visible:
+            subj_name = subj_map.get(ex.subject_id, "All Subjects") if ex.subject_id else "All Subjects"
+            cls_name = class_map.get(ex.class_id, "All Classes") if ex.class_id else "All Classes"
+            time_note = f"{ex.start_time}–{ex.end_time}" if ex.start_time and ex.end_time else ""
+            items.append({
+                "id": f"exam-{ex.id}",
+                "raw_id": ex.id,
+                "source": "exam",
+                "title": f"Exam: {ex.name}",
+                "description": f"{ex.exam_type or 'Main'} Examination • {subj_name} ({cls_name}){' • ' + time_note if time_note else ''}",
+                "category": "exam",
+                "start": ex_start.isoformat(),
+                "end": ex_end.isoformat(),
+                "all_day": not bool(ex.start_time),
+                "location": ex.venue or "",
+                "audience": "class" if ex.class_id else "all",
+                "class_id": ex.class_id,
+                "class_name": cls_name,
+                "reminder_hours_before": 48,
+                "editable": False,
+                "meta": {
+                    "subject_name": subj_name,
+                    "exam_type": ex.exam_type or "Main",
+                    "start_time": ex.start_time or "",
+                    "end_time": ex.end_time or "",
+                },
+            })
+
+    # 4. Assignment Deadlines (Phase 0009 integration)
+    assign_query = Assignment.query.filter_by(school_id=school_id)
+    if role == "teacher" and teacher_rec:
+        if assigned_cids:
+            assign_query = assign_query.filter(
+                db.or_(Assignment.teacher_id == teacher_rec.id, Assignment.class_id.in_(assigned_cids))
+            )
+        else:
+            assign_query = assign_query.filter_by(teacher_id=teacher_rec.id)
+    elif role == "student":
+        assign_query = assign_query.filter_by(class_id=student_rec.class_id) if student_rec else assign_query.filter(False)
+    elif role == "parent":
+        assign_query = assign_query.filter(Assignment.class_id.in_(child_class_ids)) if child_class_ids else assign_query.filter(False)
+
+    stu_sub_map: dict[int, Submission] = {}
+    if role == "student" and student_rec:
+        for sub in (
+            Submission.query.filter_by(school_id=school_id, student_id=student_rec.id)
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        ):
+            if sub.assignment_id not in stu_sub_map:
+                stu_sub_map[sub.assignment_id] = sub
+
+    child_subs_by_key: dict[tuple[int, int], Submission] = {}
+    if role == "parent" and parent_children:
+        cids_list = [ch.id for ch in parent_children]
+        for sub in (
+            Submission.query.filter(Submission.school_id == school_id, Submission.student_id.in_(cids_list))
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        ):
+            key = (sub.student_id, sub.assignment_id)
+            if key not in child_subs_by_key:
+                child_subs_by_key[key] = sub
+
+    for a in assign_query.all():
+        dl_dt = _assignment_deadline_dt(a)
+        if not dl_dt or not _overlaps_range(dl_dt, dl_dt, range_start, range_end):
+            continue
+        subj_name = subj_map.get(a.subject_id, "General")
+        cls_name = class_map.get(a.class_id, "—")
+        t_name = teacher_map.get(a.teacher_id, "School Staff")
+
+        if role == "parent":
+            matching_children = [ch for ch in parent_children if ch.class_id == a.class_id]
+            for ch in matching_children:
+                csub = child_subs_by_key.get((ch.id, a.id))
+                items.append({
+                    "id": f"assignment-{a.id}-child-{ch.id}",
+                    "raw_id": a.id,
+                    "source": "assignment",
+                    "title": f"Due: {a.title} ({ch.first_name})",
+                    "description": a.description or "",
+                    "category": "assignment",
+                    "start": dl_dt.isoformat(),
+                    "end": dl_dt.isoformat(),
+                    "all_day": True,
+                    "location": "",
+                    "audience": "class",
+                    "class_id": a.class_id,
+                    "class_name": cls_name,
+                    "reminder_hours_before": 48,
+                    "editable": False,
+                    "meta": {
+                        "subject_name": subj_name,
+                        "teacher_name": t_name,
+                        "child_id": ch.id,
+                        "child_name": ch.full_name,
+                        "submission_status": (csub.status if csub else "not_submitted"),
+                        "is_late": bool(csub.is_late) if csub else False,
+                        "marks": csub.marks if csub else None,
+                    },
+                })
+        else:
+            latest_sub = stu_sub_map.get(a.id) if role == "student" else None
+            items.append({
+                "id": f"assignment-{a.id}",
+                "raw_id": a.id,
+                "source": "assignment",
+                "title": f"Due: {a.title}",
+                "description": a.description or "",
+                "category": "assignment",
+                "start": dl_dt.isoformat(),
+                "end": dl_dt.isoformat(),
+                "all_day": True,
+                "location": "",
+                "audience": "class",
+                "class_id": a.class_id,
+                "class_name": cls_name,
+                "reminder_hours_before": 48,
+                "editable": False,
+                "meta": {
+                    "subject_name": subj_name,
+                    "teacher_name": t_name,
+                    "submission_status": (latest_sub.status if latest_sub else "not_submitted") if role == "student" else None,
+                    "marks": latest_sub.marks if latest_sub else None,
+                },
+            })
+
+    if category_filter and category_filter != "all":
+        items = [it for it in items if (it.get("category") or "").lower() == category_filter]
+
+    items.sort(key=lambda it: it.get("start") or "")
+
+    visible_classes = (
+        [{"id": c.id, "name": c.name} for c in all_classes]
+        if role == "admin"
+        else [{"id": c.id, "name": c.name} for c in all_classes if c.id in assigned_cids]
+    )
+
+    return jsonify({
+        "events": items,
+        "classes": visible_classes,
+        "children": [{"id": ch.id, "name": ch.full_name, "class_name": class_map.get(ch.class_id, "—")} for ch in parent_children],
+        "permissions": {
+            "can_create": role == "admin" or (role == "teacher" and len(assigned_cids) > 0),
+            "can_create_schoolwide": role == "admin",
+            "can_process_reminders": role == "admin",
+        },
+    })
+
+
+@api.route("/calendar/events", methods=["POST"])
+@login_required
+def api_create_calendar_event():
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or request.form
+
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    category = (data.get("category") or "event").strip().lower()
+    location = (data.get("location") or "").strip()[:150]
+    audience = (data.get("audience") or ("class" if current_user.role == "teacher" else "all")).strip().lower()
+    all_day = _parse_bool_flag(data.get("all_day"), False)
+
+    if not title or len(title) > 150:
+        return jsonify({"error": "Event title is required and must be 150 characters or fewer."}), 400
+    if category not in _CALENDAR_CATEGORIES:
+        return jsonify({"error": f"Invalid category. Must be one of: {', '.join(sorted(_CALENDAR_CATEGORIES))}."}), 400
+    if audience not in _CALENDAR_AUDIENCES:
+        return jsonify({"error": f"Invalid audience. Must be one of: {', '.join(sorted(_CALENDAR_AUDIENCES))}."}), 400
+
+    try:
+        start_dt = _parse_calendar_datetime(data.get("start_datetime") or data.get("start"), field_label="Start date", end_of_day=False)
+        raw_end = data.get("end_datetime") or data.get("end") or data.get("start_datetime") or data.get("start")
+        end_dt = _parse_calendar_datetime(raw_end, field_label="End date", end_of_day=all_day)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if end_dt < start_dt:
+        return jsonify({"error": "Event end date/time cannot be earlier than the start date/time."}), 400
+
+    try:
+        reminder_hours = int(data.get("reminder_hours_before") if data.get("reminder_hours_before") not in (None, "") else 24)
+        if reminder_hours < 0 or reminder_hours > 720:
+            return jsonify({"error": "Reminder interval must be between 0 and 720 hours."}), 400
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid reminder interval."}), 400
+
+    raw_class_id = data.get("class_id")
+    class_id = None
+    if raw_class_id not in (None, ""):
+        try:
+            class_id = int(raw_class_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid class selected."}), 400
+        cls_obj = db.session.get(SchoolClass, class_id)
+        if not cls_obj:
+            return jsonify({"error": "Selected class was not found."}), 404
+        if cls_obj.school_id != school_id:
+            return jsonify({"error": "Selected class does not belong to your school."}), 403
+
+    if audience == "class" and class_id is None:
+        return jsonify({"error": "Please select a class when targeting a class audience."}), 400
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found for your account."}), 403
+        assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        if audience != "class" or class_id not in assigned_cids:
+            return jsonify({"error": "Teachers can only create class-scoped events for their assigned classes."}), 403
+
+    ev = CalendarEvent(
+        school_id=school_id,
+        title=title,
+        description=description or None,
+        category=category,
+        start_datetime=start_dt,
+        end_datetime=end_dt,
+        all_day=all_day,
+        location=location or None,
+        audience=audience,
+        class_id=class_id if audience == "class" else None,
+        reminder_hours_before=reminder_hours,
+        created_by_user_id=current_user.id,
+    )
+    db.session.add(ev)
+    record_activity(
+        "calendar",
+        "calendar_event_created",
+        f"Calendar event '{title}' ({category}) created for {start_dt.strftime('%Y-%m-%d')}.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=title,
+        commit=False,
+    )
+    db.session.commit()
+
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    return jsonify({
+        "message": f"Calendar event '{title}' created successfully.",
+        "event": _serialize_calendar_event(ev, class_map=class_map, editable=True),
+    }), 201
+
+
+@api.route("/calendar/events/<int:event_id>", methods=["PUT"])
+@login_required
+def api_update_calendar_event(event_id: int):
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    ev = CalendarEvent.query.filter_by(id=event_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if ev.created_by_user_id != current_user.id or ev.class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to edit this calendar event."}), 403
+
+    data = request.get_json(silent=True) or request.form
+    title = (data.get("title") if "title" in data else ev.title) or ""
+    title = title.strip()
+    if not title or len(title) > 150:
+        return jsonify({"error": "Event title is required and must be 150 characters or fewer."}), 400
+
+    category = (data.get("category") or ev.category or "event").strip().lower()
+    if category not in _CALENDAR_CATEGORIES:
+        return jsonify({"error": "Invalid event category."}), 400
+
+    audience = (data.get("audience") or ev.audience or "all").strip().lower()
+    if audience not in _CALENDAR_AUDIENCES:
+        return jsonify({"error": "Invalid event audience."}), 400
+
+    all_day = _parse_bool_flag(data.get("all_day"), bool(ev.all_day)) if "all_day" in data else bool(ev.all_day)
+
+    try:
+        start_dt = (
+            _parse_calendar_datetime(data.get("start_datetime") or data.get("start"), field_label="Start date", end_of_day=False)
+            if ("start_datetime" in data or "start" in data)
+            else ev.start_datetime
+        )
+        end_dt = (
+            _parse_calendar_datetime(data.get("end_datetime") or data.get("end"), field_label="End date", end_of_day=all_day)
+            if ("end_datetime" in data or "end" in data)
+            else ev.end_datetime
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if end_dt < start_dt:
+        return jsonify({"error": "Event end date/time cannot be earlier than the start date/time."}), 400
+
+    if "reminder_hours_before" in data and data.get("reminder_hours_before") not in (None, ""):
+        try:
+            reminder_hours = int(data.get("reminder_hours_before"))
+            if reminder_hours < 0 or reminder_hours > 720:
+                return jsonify({"error": "Reminder interval must be between 0 and 720 hours."}), 400
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid reminder interval."}), 400
+    else:
+        reminder_hours = int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24)
+
+    class_id = ev.class_id
+    if "class_id" in data:
+        raw_cid = data.get("class_id")
+        if raw_cid in (None, ""):
+            class_id = None
+        else:
+            try:
+                class_id = int(raw_cid)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid class selected."}), 400
+            cls_obj = db.session.get(SchoolClass, class_id)
+            if not cls_obj:
+                return jsonify({"error": "Selected class was not found."}), 404
+            if cls_obj.school_id != school_id:
+                return jsonify({"error": "Selected class does not belong to your school."}), 403
+
+    if audience == "class" and class_id is None:
+        return jsonify({"error": "Please select a class when targeting a class audience."}), 400
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if audience != "class" or class_id not in assigned_cids:
+            return jsonify({"error": "Teachers can only target their own assigned classes."}), 403
+
+    ev.title = title
+    if "description" in data:
+        ev.description = (data.get("description") or "").strip() or None
+    if "location" in data:
+        ev.location = (data.get("location") or "").strip()[:150] or None
+    ev.category = category
+    ev.start_datetime = start_dt
+    ev.end_datetime = end_dt
+    ev.all_day = all_day
+    ev.audience = audience
+    ev.class_id = class_id if audience == "class" else None
+    ev.reminder_hours_before = reminder_hours
+    ev.updated_at = utc_now()
+
+    record_activity(
+        "calendar",
+        "calendar_event_updated",
+        f"Calendar event '{ev.title}' updated.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=str(ev.id),
+        commit=False,
+    )
+    db.session.commit()
+
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    return jsonify({
+        "message": f"Calendar event '{ev.title}' updated successfully.",
+        "event": _serialize_calendar_event(ev, class_map=class_map, editable=True),
+    })
+
+
+@api.route("/calendar/events/<int:event_id>", methods=["DELETE"])
+@login_required
+def api_delete_calendar_event(event_id: int):
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    ev = CalendarEvent.query.filter_by(id=event_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if ev.created_by_user_id != current_user.id or ev.class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to delete this calendar event."}), 403
+
+    title = ev.title
+    db.session.delete(ev)
+    record_activity(
+        "calendar",
+        "calendar_event_deleted",
+        f"Calendar event '{title}' deleted.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=str(event_id),
+        commit=False,
+    )
+    db.session.commit()
+    return jsonify({"message": f"Calendar event '{title}' deleted."})
+
+
+def _resolve_event_recipient_user_ids(ev: CalendarEvent, school_id: int) -> set[int]:
+    aud = (ev.audience or "all").lower()
+    recipients: set[int] = set()
+
+    if aud == "all":
+        for u in User.query.filter(User.school_id == school_id, User.role.in_(["admin", "teacher", "student", "parent"])).all():
+            recipients.add(u.id)
+    elif aud == "teachers":
+        for u in User.query.filter_by(school_id=school_id, role="teacher").all():
+            recipients.add(u.id)
+    elif aud == "students":
+        for u in User.query.filter_by(school_id=school_id, role="student").all():
+            recipients.add(u.id)
+    elif aud == "parents":
+        for u in User.query.filter_by(school_id=school_id, role="parent").all():
+            recipients.add(u.id)
+    elif aud == "class" and ev.class_id:
+        for stu in Student.query.filter_by(school_id=school_id, class_id=ev.class_id, status="active").all():
+            stu_uid, p_uids = _get_student_and_parent_user_ids(stu, school_id)
+            if stu_uid:
+                recipients.add(stu_uid)
+            recipients.update(p_uids)
+        for ta in TeacherAssignment.query.filter_by(school_id=school_id, class_id=ev.class_id).all():
+            if ta.teacher and ta.teacher.user_id:
+                recipients.add(ta.teacher.user_id)
+        for alloc in ClassTeacherAllocation.query.filter_by(school_id=school_id, class_id=ev.class_id, status="active").all():
+            t = db.session.get(Teacher, alloc.teacher_id)
+            if t and t.user_id:
+                recipients.add(t.user_id)
+    return recipients
+
+
+@api.route("/calendar/reminders/process", methods=["POST"])
+def api_process_calendar_reminders():
+    """
+    Idempotent reminder processor for upcoming calendar events, exams, and assignment deadlines.
+    Authorization:
+      - Valid `CRON_SECRET` Bearer token (processes all active schools), OR
+      - Authenticated School Admin (processes their own school only).
+    Students, teachers, parents, and unauthenticated callers are rejected.
+    """
+    has_auth_header = bool((request.headers.get("Authorization") or "").strip())
+    is_cron = False
+    if has_auth_header:
+        cron_err = _verify_cron_request()
+        if cron_err is None:
+            is_cron = True
+        elif not current_user.is_authenticated:
+            return cron_err
+
+    target_schools: list[School] = []
+    if is_cron:
+        target_schools = School.query.filter_by(is_active=True).all()
+    else:
+        if not current_user.is_authenticated:
+            return jsonify({"error": "Authentication required."}), 401
+        if current_user.role != "admin":
+            return jsonify({"error": "Only school administrators or authorized scheduled jobs can process reminders."}), 403
+        sid = get_current_school_id()
+        sch = db.session.get(School, sid) if sid else None
+        if sch:
+            target_schools = [sch]
+
+    data = request.get_json(silent=True) or {}
+    try:
+        exam_reminder_hours = int(data.get("exam_reminder_hours") or 48)
+        exam_reminder_hours = max(1, min(720, exam_reminder_hours))
+    except (ValueError, TypeError):
+        exam_reminder_hours = 48
+
+    now = _now_naive_utc()
+    event_reminders_created = 0
+    exam_reminders_created = 0
+    assignment_students_notified = 0
+
+    for sch in target_schools:
+        sid = sch.id
+
+        # 1. Upcoming CalendarEvent reminders
+        events = CalendarEvent.query.filter_by(school_id=sid).all()
+        for ev in events:
+            rem_h = int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24)
+            if rem_h <= 0 or not ev.start_datetime:
+                continue
+            delta = ev.start_datetime - now
+            if datetime.timedelta(0) < delta <= datetime.timedelta(hours=rem_h):
+                date_label = ev.start_datetime.strftime("%Y-%m-%d" if ev.all_day else "%Y-%m-%d %H:%M UTC")
+                msg = f"Upcoming {ev.category}: '{ev.title}' on {date_label}."
+                for uid in _resolve_event_recipient_user_ids(ev, sid):
+                    if _send_notification_dedup(uid, sid, msg, "calendar_reminder"):
+                        event_reminders_created += 1
+
+        # 2. Upcoming Exam reminders
+        exams = Exam.query.filter_by(school_id=sid).all()
+        for ex in exams:
+            if (ex.status or "scheduled").lower() == "cancelled":
+                continue
+            ex_date = ex.start_date or ex.date
+            if not ex_date:
+                continue
+            ex_dt = datetime.datetime.combine(ex_date, datetime.time(8, 0, 0))
+            delta = ex_dt - now
+            if datetime.timedelta(0) <= delta <= datetime.timedelta(hours=exam_reminder_hours):
+                msg = f"Upcoming Examination: '{ex.name}' starts on {ex_date.isoformat()}."
+                stu_q = Student.query.filter_by(school_id=sid, status="active")
+                if ex.class_id:
+                    stu_q = stu_q.filter_by(class_id=ex.class_id)
+                recipients: set[int] = set()
+                for stu in stu_q.all():
+                    stu_uid, p_uids = _get_student_and_parent_user_ids(stu, sid)
+                    if stu_uid:
+                        recipients.add(stu_uid)
+                    recipients.update(p_uids)
+                for uid in recipients:
+                    if _send_notification_dedup(uid, sid, msg, "exam_reminder"):
+                        exam_reminders_created += 1
+
+        # 3. Assignment deadline & overdue reminders (Phase 0009 integration)
+        active_students = Student.query.filter_by(school_id=sid, status="active").all()
+        for stu in active_students:
+            if not stu.class_id:
+                continue
+            assigns = Assignment.query.filter_by(school_id=sid, class_id=stu.class_id).all()
+            if not assigns:
+                continue
+            subs = (
+                Submission.query.filter_by(school_id=sid, student_id=stu.id)
+                .order_by(Submission.version_number.desc(), Submission.id.desc())
+                .all()
+            )
+            latest_map: dict[int, Submission] = {}
+            for s in subs:
+                if s.assignment_id not in latest_map:
+                    latest_map[s.assignment_id] = s
+            if _emit_deadline_notifications_for_student(stu, assigns, latest_map, sid):
+                assignment_students_notified += 1
+
+    if event_reminders_created > 0 or exam_reminders_created > 0 or assignment_students_notified > 0:
+        db.session.commit()
+
+    return jsonify({
+        "status": "completed",
+        "schools_processed": len(target_schools),
+        "event_reminders_created": event_reminders_created,
+        "exam_reminders_created": exam_reminders_created,
+        "assignment_students_notified": assignment_students_notified,
+    }), 200
 

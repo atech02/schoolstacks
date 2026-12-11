@@ -451,6 +451,33 @@ class Assignment(db.Model):
     teacher      = db.relationship("Teacher")
 
 
+class CalendarEvent(db.Model):
+    """
+    Phase 0010: School-scoped academic calendar events, holidays, meetings,
+    and important dates with configurable reminder intervals and audience targeting.
+    """
+    __tablename__ = "calendar_events"
+
+    id                    = db.Column(db.Integer, primary_key=True)
+    school_id             = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    title                 = db.Column(db.String(150), nullable=False)
+    description           = db.Column(db.Text)
+    category              = db.Column(db.String(40), nullable=False, default="event")  # event | holiday | academic | exam | meeting | sports | other
+    start_datetime        = db.Column(db.DateTime, nullable=False, index=True)
+    end_datetime          = db.Column(db.DateTime, nullable=False)
+    all_day               = db.Column(db.Boolean, default=False)
+    location              = db.Column(db.String(150))
+    audience              = db.Column(db.String(30), nullable=False, default="all")  # all | teachers | students | parents | class
+    class_id              = db.Column(db.Integer, db.ForeignKey("classes.id"), nullable=True, index=True)
+    reminder_hours_before = db.Column(db.Integer, default=24)
+    created_by_user_id    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at            = db.Column(db.DateTime, default=utc_now)
+    updated_at            = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    school_class = db.relationship("SchoolClass")
+    created_by   = db.relationship("User", foreign_keys=[created_by_user_id])
+
+
 class Submission(db.Model):
     __tablename__ = "submissions"
 

@@ -176,18 +176,19 @@ REQUIRED_COLUMNS = {
 def ensure_schema_columns(db):
     """Add missing tables/columns to existing databases safely without destructive operations."""
     try:
-        from models import AttendanceSession, ClassroomNote, SubmissionAttachment
+        from models import AttendanceSession, CalendarEvent, ClassroomNote, SubmissionAttachment
         db.Model.metadata.create_all(
             db.engine,
             tables=[
                 AttendanceSession.__table__,
                 ClassroomNote.__table__,
                 SubmissionAttachment.__table__,
+                CalendarEvent.__table__,
             ],
             checkfirst=True,
         )
     except Exception as exc:
-        logger.warning("Could not ensure new Phase 3/9 tables: %s", exc)
+        logger.warning("Could not ensure new Phase 3/9/10 tables: %s", exc)
 
     try:
         inspector = inspect(db.engine)
