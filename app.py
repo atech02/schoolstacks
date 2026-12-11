@@ -217,9 +217,18 @@ def create_app(config_class=Config):
             pass
 
     # ── DB init, non-destructive column migrations + superadmin ───
+    # Safety guard: NEVER auto-mutate Production PostgreSQL schema on cold start.
+    # Production schema changes must be executed explicitly via Alembic migrations.
+    db_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
+    is_prod_postgres = bool(app.config.get("IS_PRODUCTION")) and db_uri.startswith("postgresql")
+    allow_auto_schema = os.environ.get("AUTO_SCHEMA_SYNC", "0").strip() == "1"
+
     with app.app_context():
-        db.create_all()
-        ensure_schema_columns(db)
+        if not is_prod_postgres or allow_auto_schema:
+            db.create_all()
+            ensure_schema_columns(db)
+        else:
+            logger.info("Production PostgreSQL detected: skipping automatic db.create_all() / ensure_schema_columns() on startup.")
         _create_superadmin(app)
 
     # ── Scheduler (skip during unit tests) ────────────────────────

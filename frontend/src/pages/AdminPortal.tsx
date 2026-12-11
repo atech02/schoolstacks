@@ -23,6 +23,8 @@ import {
   HorizontalBarChart,
   QuickActionGrid,
 } from '../components/dashboard';
+import { ProfilePictureUploader, UserAvatar } from '../components/ProfileAvatar';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 
 const ADMIN_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard & Analytics', icon: 'bi-grid-1x2-fill', section: 'CORE MANAGEMENT' },
@@ -39,6 +41,7 @@ const ADMIN_NAV: NavItem[] = [
   { id: 'fees', label: 'Fees & Online Payments', icon: 'bi-cash-coin', section: 'COMMUNICATION & FINANCE' },
   { id: 'announcements', label: 'Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION & FINANCE' },
   { id: 'settings', label: 'School Settings', icon: 'bi-gear-fill', section: 'SYSTEM' },
+  { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'SYSTEM' },
 ];
 
 /**
@@ -97,16 +100,45 @@ export const AdminPortal: React.FC = () => {
   const [editParentPhoneError, setEditParentPhoneError] = useState<string | null>(null);
 
   // ── Student Forms ──
-  const [stuForm, setStuForm] = useState({
+  const emptyStuForm = {
     first_name: '',
+    middle_name: '',
     last_name: '',
     admission_no: '',
+    dob: '',
     gender: 'Female',
     class_id: '',
     phone: '',
+    email: '',
+    street_address: '',
+    city: '',
+    country: 'Zambia',
+    date_of_entry: new Date().toISOString().slice(0, 10),
+    parent_ids: [] as number[],
+    relationship_type: 'Parent / Guardian',
     parent_username: '',
     parent_phone: '',
-  });
+  };
+  const emptyInlineParent = {
+    first_name: '',
+    middle_name: '',
+    last_name: '',
+    dob: '',
+    gender: '',
+    phone: '',
+    email: '',
+    street_address: '',
+    city: '',
+    country: 'Zambia',
+    date_of_entry: new Date().toISOString().slice(0, 10),
+    relationship_type: 'Parent / Guardian',
+    username: '',
+    password: 'parent123',
+  };
+  const [stuForm, setStuForm] = useState(emptyStuForm);
+  const [stuNewParentEnabled, setStuNewParentEnabled] = useState(false);
+  const [stuNewParentForm, setStuNewParentForm] = useState(emptyInlineParent);
+  const [stuParentSearch, setStuParentSearch] = useState('');
 
   const [studentToEdit, setStudentToEdit] = useState<any | null>(null);
   const [studentToDelete, setStudentToDelete] = useState<any | null>(null);
@@ -114,13 +146,21 @@ export const AdminPortal: React.FC = () => {
   const [studentFilterStatus, setStudentFilterStatus] = useState<string>('');
 
   // ── Teacher Forms ──
-  const [teaForm, setTeaForm] = useState({
+  const emptyTeaForm = {
     first_name: '',
+    middle_name: '',
     last_name: '',
+    dob: '',
+    gender: '',
     phone: '',
     email: '',
+    street_address: '',
+    city: '',
+    country: 'Zambia',
+    date_of_entry: new Date().toISOString().slice(0, 10),
     subject_specialization: '',
-  });
+  };
+  const [teaForm, setTeaForm] = useState(emptyTeaForm);
 
   const [teacherToEdit, setTeacherToEdit] = useState<any | null>(null);
   const [teacherToToggle, setTeacherToToggle] = useState<any | null>(null);
@@ -163,15 +203,25 @@ export const AdminPortal: React.FC = () => {
 
   // ── Parent Management ──
   const [parentModalOpen, setParentModalOpen] = useState(false);
-  const [parentForm, setParentForm] = useState({
+  const emptyParentForm = {
     first_name: '',
+    middle_name: '',
     last_name: '',
+    dob: '',
+    gender: '',
     phone: '',
     email: '',
+    street_address: '',
+    city: '',
+    country: 'Zambia',
+    date_of_entry: new Date().toISOString().slice(0, 10),
+    relationship_type: 'Parent / Guardian',
     username: '',
     password: 'parent123',
-    student_id: '',
-  });
+    student_ids: [] as number[],
+  };
+  const [parentForm, setParentForm] = useState(emptyParentForm);
+  const [parentToEdit, setParentToEdit] = useState<any | null>(null);
   const [linkModalParent, setLinkModalParent] = useState<any | null>(null);
   const [linkStudentId, setLinkStudentId] = useState('');
   const [resetPassParent, setResetPassParent] = useState<any | null>(null);
@@ -1034,17 +1084,22 @@ export const AdminPortal: React.FC = () => {
               {
                 header: 'Full Name',
                 render: (s) => (
-                  <div>
-                    <span className="fw-bold">
-                      {s.first_name} {s.last_name}
-                    </span>
-                    <div className="small text-muted">{s.gender}</div>
+                  <div className="d-flex align-items-center gap-2">
+                    <UserAvatar src={s.avatar_url} name={s.full_name || `${s.first_name} ${s.last_name}`} size={34} />
+                    <div>
+                      <span className="fw-bold">
+                        {s.full_name || `${s.first_name} ${s.last_name}`}
+                      </span>
+                      <div className="small text-muted">
+                        {s.gender}{s.city ? ` • ${s.city}` : ''}
+                      </div>
+                    </div>
                   </div>
                 ),
               },
               { header: 'Class', render: (s) => s.class_name },
               {
-                header: 'Phone Numbers',
+                header: 'Contacts & Guardians',
                 render: (s) => (
                   <div className="small">
                     {s.phone && (
@@ -1053,13 +1108,22 @@ export const AdminPortal: React.FC = () => {
                         {s.phone}
                       </div>
                     )}
-                    {s.parent_phone && (
+                    {Array.isArray(s.guardians) && s.guardians.length > 0 ? (
+                      s.guardians.map((g: any) => (
+                        <div key={g.id} className="text-muted">
+                          <i className="bi bi-person-heart me-1" />
+                          {g.full_name}{g.phone ? ` (${g.phone})` : ''}
+                        </div>
+                      ))
+                    ) : s.parent_phone ? (
                       <div className="text-muted">
                         <i className="bi bi-person-heart me-1" />
                         Parent: {s.parent_phone}
                       </div>
+                    ) : null}
+                    {!s.phone && !s.parent_phone && (!s.guardians || s.guardians.length === 0) && (
+                      <span className="text-muted">—</span>
                     )}
-                    {!s.phone && !s.parent_phone && <span className="text-muted">—</span>}
                   </div>
                 ),
               },
@@ -1102,7 +1166,15 @@ export const AdminPortal: React.FC = () => {
                       onClick={() => {
                         setStudentToEdit({
                           ...s,
+                          middle_name: s.middle_name || '',
+                          dob: s.dob || '',
+                          street_address: s.street_address || '',
+                          city: s.city || '',
+                          country: s.country || '',
+                          date_of_entry: s.date_of_entry || '',
+                          email: s.email || '',
                           parent_phone: s.parent_phone || '',
+                          parent_ids: Array.isArray(s.guardians) ? s.guardians.map((g: any) => g.id) : [],
                         });
                         setEditStudentPhoneError(null);
                         setEditParentPhoneError(null);
@@ -1181,11 +1253,14 @@ export const AdminPortal: React.FC = () => {
               {
                 header: 'Name',
                 render: (t) => (
-                  <div>
-                    <span className="fw-bold">
-                      {t.first_name} {t.last_name}
-                    </span>
-                    {t.email && <div className="small text-muted">{t.email}</div>}
+                  <div className="d-flex align-items-center gap-2">
+                    <UserAvatar src={t.avatar_url} name={t.full_name || `${t.first_name} ${t.last_name}`} size={34} />
+                    <div>
+                      <span className="fw-bold">
+                        {t.full_name || `${t.first_name} ${t.last_name}`}
+                      </span>
+                      {t.email && <div className="small text-muted">{t.email}</div>}
+                    </div>
                   </div>
                 ),
               },
@@ -1208,7 +1283,16 @@ export const AdminPortal: React.FC = () => {
                       variant="outline"
                       title="Edit teacher"
                       onClick={() => {
-                        setTeacherToEdit({ ...t });
+                        setTeacherToEdit({
+                          ...t,
+                          middle_name: t.middle_name || '',
+                          dob: t.dob || '',
+                          gender: t.gender || '',
+                          street_address: t.street_address || '',
+                          city: t.city || '',
+                          country: t.country || '',
+                          date_of_entry: t.date_of_entry || t.hire_date || '',
+                        });
                         setEditTeacherPhoneError(null);
                       }}
                     >
@@ -1252,15 +1336,7 @@ export const AdminPortal: React.FC = () => {
               size="sm"
               icon="bi-person-plus-fill"
               onClick={() => {
-                setParentForm({
-                  first_name: '',
-                  last_name: '',
-                  phone: '',
-                  email: '',
-                  username: '',
-                  password: 'parent123',
-                  student_id: '',
-                });
+                setParentForm(emptyParentForm);
                 setParentModalOpen(true);
               }}
             >
@@ -1296,15 +1372,18 @@ export const AdminPortal: React.FC = () => {
 
           <DataTable
             rows={parents}
-            searchKeys={['first_name', 'last_name', 'phone', 'email', 'username']}
+            searchKeys={['first_name', 'middle_name', 'last_name', 'phone', 'email', 'username']}
             searchPlaceholder="Search parents by name, phone, email, or username..."
             columns={[
               {
                 header: 'Parent Name',
                 render: (p) => (
-                  <div>
-                    <span className="fw-bold">{p.first_name} {p.last_name}</span>
-                    {p.email && <div className="small text-muted">{p.email}</div>}
+                  <div className="d-flex align-items-center gap-2">
+                    <UserAvatar src={p.avatar_url} name={p.full_name || `${p.first_name} ${p.last_name}`} size={34} />
+                    <div>
+                      <span className="fw-bold">{p.full_name || `${p.first_name} ${p.last_name}`}</span>
+                      {p.email && <div className="small text-muted">{p.email}</div>}
+                    </div>
                   </div>
                 ),
               },
@@ -1337,7 +1416,30 @@ export const AdminPortal: React.FC = () => {
               {
                 header: 'Actions',
                 render: (p) => (
-                  <div className="d-flex gap-1">
+                  <div className="d-flex gap-1 flex-wrap">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      title="Edit parent profile & children"
+                      onClick={() => {
+                        setParentToEdit({
+                          ...p,
+                          middle_name: p.middle_name || '',
+                          dob: p.dob || '',
+                          gender: p.gender || '',
+                          street_address: p.street_address || '',
+                          city: p.city || '',
+                          country: p.country || '',
+                          date_of_entry: p.date_of_entry || '',
+                          student_ids: Array.isArray(p.linked_students)
+                            ? p.linked_students.map((st: any) => st.id)
+                            : [],
+                        });
+                        setEditParentPhoneError(null);
+                      }}
+                    >
+                      <i className="bi bi-pencil-square" /> Edit
+                    </Button>
                     <Button
                       size="sm"
                       variant="outline"
@@ -3854,6 +3956,10 @@ export const AdminPortal: React.FC = () => {
         </>
       )}
 
+      {activeTab === 'profile' && (
+        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+      )}
+
       {/* ══════════════════════════════════════════════════════════════════
           REGISTER STUDENT MODAL
          ══════════════════════════════════════════════════════════════════ */}
@@ -3866,7 +3972,6 @@ export const AdminPortal: React.FC = () => {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            // Validate student phone if provided
             if (stuForm.phone) {
               const res = validateZambianPhone(stuForm.phone, false);
               if (!res.valid) {
@@ -3874,33 +3979,33 @@ export const AdminPortal: React.FC = () => {
                 return;
               }
             }
-            // Validate parent phone if provided
-            if (stuForm.parent_phone) {
-              const res = validateZambianPhone(stuForm.parent_phone, false);
+            if (stuNewParentEnabled && stuNewParentForm.phone) {
+              const res = validateZambianPhone(stuNewParentForm.phone, false);
               if (!res.valid) {
                 setParentPhoneError(res.error || null);
                 return;
               }
             }
-            handleAction('/api/admin/students', stuForm, () => {
+            const payload: Record<string, any> = {
+              ...stuForm,
+              parent_ids: stuForm.parent_ids,
+            };
+            if (stuNewParentEnabled && stuNewParentForm.first_name.trim() && stuNewParentForm.last_name.trim()) {
+              payload.new_parent = { ...stuNewParentForm };
+            }
+            handleAction('/api/admin/students', payload, () => {
               setStudentModalOpen(false);
-              setStuForm({
-                first_name: '',
-                last_name: '',
-                admission_no: '',
-                gender: 'Female',
-                class_id: '',
-                phone: '',
-                parent_username: '',
-                parent_phone: '',
-              });
+              setStuForm(emptyStuForm);
+              setStuNewParentEnabled(false);
+              setStuNewParentForm(emptyInlineParent);
+              setStuParentSearch('');
               setStudentPhoneError(null);
               setParentPhoneError(null);
             });
           }}
         >
           <div className="row g-2">
-            <div className="col-sm-6">
+            <div className="col-sm-4">
               <FormField label="First Name" required>
                 <input
                   className="edu-input"
@@ -3910,7 +4015,17 @@ export const AdminPortal: React.FC = () => {
                 />
               </FormField>
             </div>
-            <div className="col-sm-6">
+            <div className="col-sm-4">
+              <FormField label="Middle Name">
+                <input
+                  className="edu-input"
+                  placeholder="Optional"
+                  value={stuForm.middle_name}
+                  onChange={(e) => setStuForm({ ...stuForm, middle_name: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
               <FormField label="Last Name" required>
                 <input
                   className="edu-input"
@@ -3923,7 +4038,7 @@ export const AdminPortal: React.FC = () => {
           </div>
 
           <div className="row g-2">
-            <div className="col-sm-6">
+            <div className="col-sm-4">
               <FormField label="Admission Number" required>
                 <input
                   className="edu-input"
@@ -3934,7 +4049,17 @@ export const AdminPortal: React.FC = () => {
                 />
               </FormField>
             </div>
-            <div className="col-sm-6">
+            <div className="col-sm-4">
+              <FormField label="Date of Birth">
+                <input
+                  type="date"
+                  className="edu-input"
+                  value={stuForm.dob}
+                  onChange={(e) => setStuForm({ ...stuForm, dob: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
               <FormField label="Gender" required>
                 <select
                   className="edu-select"
@@ -3943,13 +4068,14 @@ export const AdminPortal: React.FC = () => {
                 >
                   <option value="Female">Female</option>
                   <option value="Male">Male</option>
+                  <option value="Other">Other</option>
                 </select>
               </FormField>
             </div>
           </div>
 
           <div className="row g-2">
-            <div className="col-sm-6">
+            <div className="col-sm-4">
               <FormField label="Class Placement" required>
                 <select
                   className="edu-select"
@@ -3966,11 +4092,18 @@ export const AdminPortal: React.FC = () => {
                 </select>
               </FormField>
             </div>
-            <div className="col-sm-6">
-              <FormField
-                label="Student Phone Number (Optional)"
-                hint="e.g. 0977123456 or +260977123456 (spaces handled automatically)"
-              >
+            <div className="col-sm-4">
+              <FormField label="Date of Entry">
+                <input
+                  type="date"
+                  className="edu-input"
+                  value={stuForm.date_of_entry}
+                  onChange={(e) => setStuForm({ ...stuForm, date_of_entry: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
+              <FormField label="Student Phone (Optional)">
                 <input
                   className={`edu-input ${studentPhoneError ? 'is-invalid border-danger' : ''}`}
                   placeholder="0977123456"
@@ -3994,41 +4127,215 @@ export const AdminPortal: React.FC = () => {
           </div>
 
           <div className="row g-2">
-            <div className="col-sm-6">
-              <FormField label="Parent Username (Optional)">
+            <div className="col-sm-4">
+              <FormField label="Street Address">
                 <input
                   className="edu-input"
-                  placeholder="parent_username"
-                  value={stuForm.parent_username}
-                  onChange={(e) => setStuForm({ ...stuForm, parent_username: e.target.value })}
+                  placeholder="Plot / Street"
+                  value={stuForm.street_address}
+                  onChange={(e) => setStuForm({ ...stuForm, street_address: e.target.value })}
                 />
               </FormField>
             </div>
-            <div className="col-sm-6">
-              <FormField
-                label="Parent Phone Number (Optional)"
-                hint="e.g. 0977123456 or +260977123456"
-              >
+            <div className="col-sm-4">
+              <FormField label="City">
                 <input
-                  className={`edu-input ${parentPhoneError ? 'is-invalid border-danger' : ''}`}
-                  placeholder="0977123456"
-                  value={stuForm.parent_phone}
-                  onChange={(e) => {
-                    setStuForm({ ...stuForm, parent_phone: e.target.value });
-                    if (parentPhoneError) setParentPhoneError(null);
-                  }}
-                  onBlur={() => {
-                    if (stuForm.parent_phone) {
-                      const res = validateZambianPhone(stuForm.parent_phone, false);
-                      if (!res.valid) setParentPhoneError(res.error || null);
-                    }
-                  }}
+                  className="edu-input"
+                  placeholder="e.g. Lusaka"
+                  value={stuForm.city}
+                  onChange={(e) => setStuForm({ ...stuForm, city: e.target.value })}
                 />
-                {parentPhoneError && (
-                  <div className="text-danger small mt-1">{parentPhoneError}</div>
-                )}
               </FormField>
             </div>
+            <div className="col-sm-4">
+              <FormField label="Country">
+                <input
+                  className="edu-input"
+                  placeholder="e.g. Zambia"
+                  value={stuForm.country}
+                  onChange={(e) => setStuForm({ ...stuForm, country: e.target.value })}
+                />
+              </FormField>
+            </div>
+          </div>
+
+          {/* ── Parent / Guardian Selection & Inline Registration ── */}
+          <div className="p-3 rounded-3 mt-2 mb-2" style={{ background: '#F8FAFC', border: '1px solid var(--color-border)' }}>
+            <div className="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+              <div className="fw-bold small" style={{ color: 'var(--color-strong-blue)' }}>
+                <i className="bi bi-people-fill me-1" />
+                Parent / Guardian Association (Supports Multiple Guardians)
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant={stuNewParentEnabled ? 'primary' : 'outline'}
+                icon={stuNewParentEnabled ? 'bi-dash-circle' : 'bi-plus-circle'}
+                onClick={() => setStuNewParentEnabled((v) => !v)}
+              >
+                {stuNewParentEnabled ? 'Hide New Parent Form' : 'Register New Parent / Guardian'}
+              </Button>
+            </div>
+
+            {parents.length > 0 && (
+              <div className="mb-2">
+                <input
+                  type="text"
+                  className="edu-input mb-2"
+                  placeholder="Search existing school parents by name or phone..."
+                  value={stuParentSearch}
+                  onChange={(e) => setStuParentSearch(e.target.value)}
+                />
+                <div className="d-flex flex-column gap-1" style={{ maxHeight: 130, overflowY: 'auto' }}>
+                  {parents
+                    .filter((p: any) => {
+                      const q = stuParentSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        `${p.first_name} ${p.middle_name || ''} ${p.last_name}`.toLowerCase().includes(q) ||
+                        (p.phone || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((p: any) => {
+                      const checked = stuForm.parent_ids.includes(p.id);
+                      return (
+                        <label
+                          key={p.id}
+                          className="d-flex align-items-center gap-2 px-2 py-1 rounded-2 bg-white border small"
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setStuForm((prev) => ({
+                                ...prev,
+                                parent_ids: checked
+                                  ? prev.parent_ids.filter((id) => id !== p.id)
+                                  : [...prev.parent_ids, p.id],
+                              }));
+                            }}
+                          />
+                          <span className="fw-semibold">{p.full_name || `${p.first_name} ${p.last_name}`}</span>
+                          <span className="text-muted ms-auto">{p.phone || p.username}</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+            {stuNewParentEnabled && (
+              <div className="mt-3 pt-3 border-top">
+                <div className="small fw-bold mb-2 text-dark">New Parent / Guardian Details</div>
+                <div className="row g-2">
+                  <div className="col-sm-4">
+                    <FormField label="Parent First Name" required>
+                      <input
+                        className="edu-input"
+                        value={stuNewParentForm.first_name}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, first_name: e.target.value })}
+                        required={stuNewParentEnabled}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Parent Middle Name">
+                      <input
+                        className="edu-input"
+                        value={stuNewParentForm.middle_name}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, middle_name: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Parent Last Name" required>
+                      <input
+                        className="edu-input"
+                        value={stuNewParentForm.last_name}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, last_name: e.target.value })}
+                        required={stuNewParentEnabled}
+                      />
+                    </FormField>
+                  </div>
+                </div>
+                <div className="row g-2">
+                  <div className="col-sm-4">
+                    <FormField label="Parent Phone">
+                      <input
+                        className={`edu-input ${parentPhoneError ? 'is-invalid border-danger' : ''}`}
+                        placeholder="0977123456"
+                        value={stuNewParentForm.phone}
+                        onChange={(e) => {
+                          setStuNewParentForm({ ...stuNewParentForm, phone: e.target.value });
+                          if (parentPhoneError) setParentPhoneError(null);
+                        }}
+                      />
+                      {parentPhoneError && <div className="text-danger small mt-1">{parentPhoneError}</div>}
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Parent Email">
+                      <input
+                        type="email"
+                        className="edu-input"
+                        value={stuNewParentForm.email}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, email: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Relationship">
+                      <select
+                        className="edu-select"
+                        value={stuNewParentForm.relationship_type}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, relationship_type: e.target.value })}
+                      >
+                        <option value="Parent / Guardian">Parent / Guardian</option>
+                        <option value="Mother">Mother</option>
+                        <option value="Father">Father</option>
+                        <option value="Legal Guardian">Legal Guardian</option>
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+                <div className="row g-2">
+                  <div className="col-sm-4">
+                    <FormField label="Parent Date of Birth">
+                      <input
+                        type="date"
+                        className="edu-input"
+                        value={stuNewParentForm.dob}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, dob: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Parent Gender">
+                      <select
+                        className="edu-select"
+                        value={stuNewParentForm.gender}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, gender: e.target.value })}
+                      >
+                        <option value="">Select...</option>
+                        <option value="Female">Female</option>
+                        <option value="Male">Male</option>
+                        <option value="Other">Other</option>
+                      </select>
+                    </FormField>
+                  </div>
+                  <div className="col-sm-4">
+                    <FormField label="Parent City">
+                      <input
+                        className="edu-input"
+                        value={stuNewParentForm.city}
+                        onChange={(e) => setStuNewParentForm({ ...stuNewParentForm, city: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="d-flex justify-content-end gap-2 mt-3">
@@ -4048,10 +4355,22 @@ export const AdminPortal: React.FC = () => {
       {studentToEdit && (
         <Modal
           open={Boolean(studentToEdit)}
-          title={`Edit Student: ${studentToEdit.first_name} ${studentToEdit.last_name}`}
+          title={`Edit Student: ${studentToEdit.full_name || `${studentToEdit.first_name} ${studentToEdit.last_name}`}`}
           onClose={() => setStudentToEdit(null)}
           size="lg"
         >
+          <div className="mb-3 pb-3 border-bottom">
+            <ProfilePictureUploader
+              avatarUrl={studentToEdit.avatar_url}
+              name={studentToEdit.full_name || `${studentToEdit.first_name} ${studentToEdit.last_name}`}
+              uploadEndpoint={`/api/admin/avatars/student/${studentToEdit.id}`}
+              onUpdated={(url) => {
+                setStudentToEdit((prev: any) => (prev ? { ...prev, avatar_url: url } : prev));
+                loadOverview();
+              }}
+              compact
+            />
+          </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -4078,7 +4397,7 @@ export const AdminPortal: React.FC = () => {
             }}
           >
             <div className="row g-2">
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="First Name" required>
                   <input
                     className="edu-input"
@@ -4090,7 +4409,18 @@ export const AdminPortal: React.FC = () => {
                   />
                 </FormField>
               </div>
-              <div className="col-sm-6">
+              <div className="col-sm-4">
+                <FormField label="Middle Name">
+                  <input
+                    className="edu-input"
+                    value={studentToEdit.middle_name || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, middle_name: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
                 <FormField label="Last Name" required>
                   <input
                     className="edu-input"
@@ -4118,6 +4448,36 @@ export const AdminPortal: React.FC = () => {
                 </FormField>
               </div>
               <div className="col-sm-4">
+                <FormField label="Date of Birth">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={studentToEdit.dob || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, dob: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Gender">
+                  <select
+                    className="edu-select"
+                    value={studentToEdit.gender || 'Female'}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, gender: e.target.value })
+                    }
+                  >
+                    <option value="Female">Female</option>
+                    <option value="Male">Male</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </FormField>
+              </div>
+            </div>
+
+            <div className="row g-2">
+              <div className="col-sm-4">
                 <FormField label="Class (Transfer Workflow)" required>
                   <select
                     className="edu-select"
@@ -4133,6 +4493,18 @@ export const AdminPortal: React.FC = () => {
                       </option>
                     ))}
                   </select>
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Date of Entry">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={studentToEdit.date_of_entry || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, date_of_entry: e.target.value })
+                    }
+                  />
                 </FormField>
               </div>
               <div className="col-sm-4">
@@ -4154,23 +4526,50 @@ export const AdminPortal: React.FC = () => {
             </div>
 
             <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Street Address">
+                  <input
+                    className="edu-input"
+                    value={studentToEdit.street_address || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, street_address: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="City">
+                  <input
+                    className="edu-input"
+                    value={studentToEdit.city || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, city: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Country">
+                  <input
+                    className="edu-input"
+                    value={studentToEdit.country || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, country: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+            </div>
+
+            <div className="row g-2">
               <div className="col-sm-6">
-                <FormField
-                  label="Student Phone Number"
-                  hint="e.g. 0977123456 or +260977123456"
-                >
+                <FormField label="Student Phone Number">
                   <input
                     className={`edu-input ${editStudentPhoneError ? 'is-invalid border-danger' : ''}`}
                     value={studentToEdit.phone || ''}
                     onChange={(e) => {
                       setStudentToEdit({ ...studentToEdit, phone: e.target.value });
                       if (editStudentPhoneError) setEditStudentPhoneError(null);
-                    }}
-                    onBlur={() => {
-                      if (studentToEdit.phone) {
-                        const res = validateZambianPhone(studentToEdit.phone, false);
-                        if (!res.valid) setEditStudentPhoneError(res.error || null);
-                      }
                     }}
                   />
                   {editStudentPhoneError && (
@@ -4179,30 +4578,53 @@ export const AdminPortal: React.FC = () => {
                 </FormField>
               </div>
               <div className="col-sm-6">
-                <FormField
-                  label="Parent Phone Number"
-                  hint="e.g. 0977123456 or +260977123456"
-                >
+                <FormField label="Student Email">
                   <input
-                    className={`edu-input ${editParentPhoneError ? 'is-invalid border-danger' : ''}`}
-                    value={studentToEdit.parent_phone || ''}
-                    onChange={(e) => {
-                      setStudentToEdit({ ...studentToEdit, parent_phone: e.target.value });
-                      if (editParentPhoneError) setEditParentPhoneError(null);
-                    }}
-                    onBlur={() => {
-                      if (studentToEdit.parent_phone) {
-                        const res = validateZambianPhone(studentToEdit.parent_phone, false);
-                        if (!res.valid) setEditParentPhoneError(res.error || null);
-                      }
-                    }}
+                    type="email"
+                    className="edu-input"
+                    value={studentToEdit.email || ''}
+                    onChange={(e) =>
+                      setStudentToEdit({ ...studentToEdit, email: e.target.value })
+                    }
                   />
-                  {editParentPhoneError && (
-                    <div className="text-danger small mt-1">{editParentPhoneError}</div>
-                  )}
                 </FormField>
               </div>
             </div>
+
+            {parents.length > 0 && (
+              <div className="p-2 rounded-3 bg-light border mt-2">
+                <div className="small fw-semibold mb-2">Linked Parents / Guardians</div>
+                <div className="d-flex flex-wrap gap-2" style={{ maxHeight: 110, overflowY: 'auto' }}>
+                  {parents.map((p: any) => {
+                    const selectedIds: number[] = Array.isArray(studentToEdit.parent_ids)
+                      ? studentToEdit.parent_ids
+                      : [];
+                    const checked = selectedIds.includes(p.id);
+                    return (
+                      <label
+                        key={p.id}
+                        className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill bg-white border small"
+                        style={{ cursor: 'pointer' }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setStudentToEdit({
+                              ...studentToEdit,
+                              parent_ids: checked
+                                ? selectedIds.filter((id) => id !== p.id)
+                                : [...selectedIds, p.id],
+                            });
+                          }}
+                        />
+                        <span>{p.full_name || `${p.first_name} ${p.last_name}`}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="d-flex justify-content-end gap-2 mt-3">
               <Button type="button" variant="outline" onClick={() => setStudentToEdit(null)}>
@@ -4242,6 +4664,7 @@ export const AdminPortal: React.FC = () => {
         open={teacherModalOpen}
         title="Register New Teacher"
         onClose={() => setTeacherModalOpen(false)}
+        size="lg"
       >
         <form
           onSubmit={(e) => {
@@ -4256,20 +4679,14 @@ export const AdminPortal: React.FC = () => {
               { ...teaForm, phone: phoneRes.normalized },
               () => {
                 setTeacherModalOpen(false);
-                setTeaForm({
-                  first_name: '',
-                  last_name: '',
-                  phone: '',
-                  email: '',
-                  subject_specialization: '',
-                });
+                setTeaForm(emptyTeaForm);
                 setTeacherPhoneError(null);
               }
             );
           }}
         >
           <div className="row g-2">
-            <div className="col-sm-6">
+            <div className="col-sm-4">
               <FormField label="First Name" required>
                 <input
                   className="edu-input"
@@ -4279,7 +4696,17 @@ export const AdminPortal: React.FC = () => {
                 />
               </FormField>
             </div>
-            <div className="col-sm-6">
+            <div className="col-sm-4">
+              <FormField label="Middle Name">
+                <input
+                  className="edu-input"
+                  placeholder="Optional"
+                  value={teaForm.middle_name}
+                  onChange={(e) => setTeaForm({ ...teaForm, middle_name: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
               <FormField label="Last Name" required>
                 <input
                   className="edu-input"
@@ -4291,41 +4718,116 @@ export const AdminPortal: React.FC = () => {
             </div>
           </div>
 
-          <FormField
-            label="Phone Number"
-            required
-            hint="e.g. 0977123456 or +260977123456 (spaces and hyphens are accepted automatically)"
-          >
-            <input
-              className={`edu-input ${teacherPhoneError ? 'is-invalid border-danger' : ''}`}
-              placeholder="e.g. 0977123456"
-              value={teaForm.phone}
-              onChange={(e) => {
-                setTeaForm({ ...teaForm, phone: e.target.value });
-                if (teacherPhoneError) setTeacherPhoneError(null);
-              }}
-              onBlur={() => {
-                if (teaForm.phone) {
-                  const res = validateZambianPhone(teaForm.phone, true);
-                  if (!res.valid) setTeacherPhoneError(res.error || null);
-                }
-              }}
-              required
-            />
-            {teacherPhoneError && (
-              <div className="text-danger small mt-1">{teacherPhoneError}</div>
-            )}
-          </FormField>
+          <div className="row g-2">
+            <div className="col-sm-4">
+              <FormField label="Date of Birth">
+                <input
+                  type="date"
+                  className="edu-input"
+                  value={teaForm.dob}
+                  onChange={(e) => setTeaForm({ ...teaForm, dob: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
+              <FormField label="Gender">
+                <select
+                  className="edu-select"
+                  value={teaForm.gender}
+                  onChange={(e) => setTeaForm({ ...teaForm, gender: e.target.value })}
+                >
+                  <option value="">Select gender...</option>
+                  <option value="Female">Female</option>
+                  <option value="Male">Male</option>
+                  <option value="Other">Other</option>
+                </select>
+              </FormField>
+            </div>
+            <div className="col-sm-4">
+              <FormField label="Date of Entry">
+                <input
+                  type="date"
+                  className="edu-input"
+                  value={teaForm.date_of_entry}
+                  onChange={(e) => setTeaForm({ ...teaForm, date_of_entry: e.target.value })}
+                />
+              </FormField>
+            </div>
+          </div>
 
-          <FormField label="Email Address (Optional)">
-            <input
-              type="email"
-              className="edu-input"
-              placeholder="teacher@school.zm"
-              value={teaForm.email}
-              onChange={(e) => setTeaForm({ ...teaForm, email: e.target.value })}
-            />
-          </FormField>
+          <div className="row g-2">
+            <div className="col-sm-6">
+              <FormField
+                label="Phone Number"
+                required
+                hint="e.g. 0977123456 or +260977123456"
+              >
+                <input
+                  className={`edu-input ${teacherPhoneError ? 'is-invalid border-danger' : ''}`}
+                  placeholder="e.g. 0977123456"
+                  value={teaForm.phone}
+                  onChange={(e) => {
+                    setTeaForm({ ...teaForm, phone: e.target.value });
+                    if (teacherPhoneError) setTeacherPhoneError(null);
+                  }}
+                  onBlur={() => {
+                    if (teaForm.phone) {
+                      const res = validateZambianPhone(teaForm.phone, true);
+                      if (!res.valid) setTeacherPhoneError(res.error || null);
+                    }
+                  }}
+                  required
+                />
+                {teacherPhoneError && (
+                  <div className="text-danger small mt-1">{teacherPhoneError}</div>
+                )}
+              </FormField>
+            </div>
+            <div className="col-sm-6">
+              <FormField label="Email Address (Optional)">
+                <input
+                  type="email"
+                  className="edu-input"
+                  placeholder="teacher@school.zm"
+                  value={teaForm.email}
+                  onChange={(e) => setTeaForm({ ...teaForm, email: e.target.value })}
+                />
+              </FormField>
+            </div>
+          </div>
+
+          <div className="row g-2">
+            <div className="col-sm-4">
+              <FormField label="Street Address">
+                <input
+                  className="edu-input"
+                  placeholder="Plot / Street"
+                  value={teaForm.street_address}
+                  onChange={(e) => setTeaForm({ ...teaForm, street_address: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
+              <FormField label="City">
+                <input
+                  className="edu-input"
+                  placeholder="e.g. Lusaka"
+                  value={teaForm.city}
+                  onChange={(e) => setTeaForm({ ...teaForm, city: e.target.value })}
+                />
+              </FormField>
+            </div>
+            <div className="col-sm-4">
+              <FormField label="Country">
+                <input
+                  className="edu-input"
+                  placeholder="e.g. Zambia"
+                  value={teaForm.country}
+                  onChange={(e) => setTeaForm({ ...teaForm, country: e.target.value })}
+                />
+              </FormField>
+            </div>
+          </div>
 
           <FormField label="Subject Specialization">
             <input
@@ -4355,9 +4857,22 @@ export const AdminPortal: React.FC = () => {
       {teacherToEdit && (
         <Modal
           open={Boolean(teacherToEdit)}
-          title={`Edit Teacher: ${teacherToEdit.first_name} ${teacherToEdit.last_name}`}
+          title={`Edit Teacher: ${teacherToEdit.full_name || `${teacherToEdit.first_name} ${teacherToEdit.last_name}`}`}
           onClose={() => setTeacherToEdit(null)}
+          size="lg"
         >
+          <div className="mb-3 pb-3 border-bottom">
+            <ProfilePictureUploader
+              avatarUrl={teacherToEdit.avatar_url}
+              name={teacherToEdit.full_name || `${teacherToEdit.first_name} ${teacherToEdit.last_name}`}
+              uploadEndpoint={`/api/admin/avatars/teacher/${teacherToEdit.id}`}
+              onUpdated={(url) => {
+                setTeacherToEdit((prev: any) => (prev ? { ...prev, avatar_url: url } : prev));
+                loadOverview();
+              }}
+              compact
+            />
+          </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -4375,7 +4890,7 @@ export const AdminPortal: React.FC = () => {
             }}
           >
             <div className="row g-2">
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="First Name" required>
                   <input
                     className="edu-input"
@@ -4387,7 +4902,18 @@ export const AdminPortal: React.FC = () => {
                   />
                 </FormField>
               </div>
-              <div className="col-sm-6">
+              <div className="col-sm-4">
+                <FormField label="Middle Name">
+                  <input
+                    className="edu-input"
+                    value={teacherToEdit.middle_name || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, middle_name: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
                 <FormField label="Last Name" required>
                   <input
                     className="edu-input"
@@ -4401,41 +4927,125 @@ export const AdminPortal: React.FC = () => {
               </div>
             </div>
 
-            <FormField
-              label="Phone Number"
-              required
-              hint="e.g. 0977123456 or +260977123456 (spaces handled automatically)"
-            >
-              <input
-                className={`edu-input ${editTeacherPhoneError ? 'is-invalid border-danger' : ''}`}
-                value={teacherToEdit.phone || ''}
-                onChange={(e) => {
-                  setTeacherToEdit({ ...teacherToEdit, phone: e.target.value });
-                  if (editTeacherPhoneError) setEditTeacherPhoneError(null);
-                }}
-                onBlur={() => {
-                  if (teacherToEdit.phone) {
-                    const res = validateZambianPhone(teacherToEdit.phone, true);
-                    if (!res.valid) setEditTeacherPhoneError(res.error || null);
-                  }
-                }}
-                required
-              />
-              {editTeacherPhoneError && (
-                <div className="text-danger small mt-1">{editTeacherPhoneError}</div>
-              )}
-            </FormField>
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Date of Birth">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={teacherToEdit.dob || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, dob: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Gender">
+                  <select
+                    className="edu-select"
+                    value={teacherToEdit.gender || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, gender: e.target.value })
+                    }
+                  >
+                    <option value="">Select gender...</option>
+                    <option value="Female">Female</option>
+                    <option value="Male">Male</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Date of Entry">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={teacherToEdit.date_of_entry || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, date_of_entry: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+            </div>
 
-            <FormField label="Email Address">
-              <input
-                type="email"
-                className="edu-input"
-                value={teacherToEdit.email || ''}
-                onChange={(e) =>
-                  setTeacherToEdit({ ...teacherToEdit, email: e.target.value })
-                }
-              />
-            </FormField>
+            <div className="row g-2">
+              <div className="col-sm-6">
+                <FormField
+                  label="Phone Number"
+                  required
+                  hint="e.g. 0977123456 or +260977123456"
+                >
+                  <input
+                    className={`edu-input ${editTeacherPhoneError ? 'is-invalid border-danger' : ''}`}
+                    value={teacherToEdit.phone || ''}
+                    onChange={(e) => {
+                      setTeacherToEdit({ ...teacherToEdit, phone: e.target.value });
+                      if (editTeacherPhoneError) setEditTeacherPhoneError(null);
+                    }}
+                    onBlur={() => {
+                      if (teacherToEdit.phone) {
+                        const res = validateZambianPhone(teacherToEdit.phone, true);
+                        if (!res.valid) setEditTeacherPhoneError(res.error || null);
+                      }
+                    }}
+                    required
+                  />
+                  {editTeacherPhoneError && (
+                    <div className="text-danger small mt-1">{editTeacherPhoneError}</div>
+                  )}
+                </FormField>
+              </div>
+              <div className="col-sm-6">
+                <FormField label="Email Address">
+                  <input
+                    type="email"
+                    className="edu-input"
+                    value={teacherToEdit.email || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, email: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+            </div>
+
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Street Address">
+                  <input
+                    className="edu-input"
+                    value={teacherToEdit.street_address || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, street_address: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="City">
+                  <input
+                    className="edu-input"
+                    value={teacherToEdit.city || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, city: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Country">
+                  <input
+                    className="edu-input"
+                    value={teacherToEdit.country || ''}
+                    onChange={(e) =>
+                      setTeacherToEdit({ ...teacherToEdit, country: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+            </div>
 
             <FormField label="Subject Specialization">
               <input
@@ -4968,22 +5578,23 @@ export const AdminPortal: React.FC = () => {
           open={parentModalOpen}
           title="Provision New Parent Account"
           onClose={() => setParentModalOpen(false)}
+          size="lg"
         >
           <form
             onSubmit={(e) => {
               e.preventDefault();
               handleAction(
                 '/api/admin/parents',
-                {
-                  ...parentForm,
-                  student_ids: parentForm.student_id ? [parentForm.student_id] : [],
-                },
-                () => setParentModalOpen(false)
+                { ...parentForm },
+                () => {
+                  setParentModalOpen(false);
+                  setParentForm(emptyParentForm);
+                }
               );
             }}
           >
             <div className="row g-2">
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="First Name" required>
                   <input
                     className="edu-input"
@@ -4993,7 +5604,17 @@ export const AdminPortal: React.FC = () => {
                   />
                 </FormField>
               </div>
-              <div className="col-sm-6">
+              <div className="col-sm-4">
+                <FormField label="Middle Name">
+                  <input
+                    className="edu-input"
+                    placeholder="Optional"
+                    value={parentForm.middle_name}
+                    onChange={(e) => setParentForm({ ...parentForm, middle_name: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
                 <FormField label="Last Name" required>
                   <input
                     className="edu-input"
@@ -5005,7 +5626,43 @@ export const AdminPortal: React.FC = () => {
               </div>
             </div>
             <div className="row g-2">
-              <div className="col-sm-6">
+              <div className="col-sm-4">
+                <FormField label="Date of Birth">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={parentForm.dob}
+                    onChange={(e) => setParentForm({ ...parentForm, dob: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Gender">
+                  <select
+                    className="edu-select"
+                    value={parentForm.gender}
+                    onChange={(e) => setParentForm({ ...parentForm, gender: e.target.value })}
+                  >
+                    <option value="">Select gender...</option>
+                    <option value="Female">Female</option>
+                    <option value="Male">Male</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Date of Entry">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={parentForm.date_of_entry}
+                    onChange={(e) => setParentForm({ ...parentForm, date_of_entry: e.target.value })}
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="row g-2">
+              <div className="col-sm-4">
                 <FormField label="Phone Number (e.g. 0977112233)" required>
                   <input
                     className="edu-input"
@@ -5015,13 +5672,59 @@ export const AdminPortal: React.FC = () => {
                   />
                 </FormField>
               </div>
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="Email Address">
                   <input
                     type="email"
                     className="edu-input"
                     value={parentForm.email}
                     onChange={(e) => setParentForm({ ...parentForm, email: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Relationship">
+                  <select
+                    className="edu-select"
+                    value={parentForm.relationship_type}
+                    onChange={(e) => setParentForm({ ...parentForm, relationship_type: e.target.value })}
+                  >
+                    <option value="Parent / Guardian">Parent / Guardian</option>
+                    <option value="Mother">Mother</option>
+                    <option value="Father">Father</option>
+                    <option value="Legal Guardian">Legal Guardian</option>
+                  </select>
+                </FormField>
+              </div>
+            </div>
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Street Address">
+                  <input
+                    className="edu-input"
+                    placeholder="Plot / Street"
+                    value={parentForm.street_address}
+                    onChange={(e) => setParentForm({ ...parentForm, street_address: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="City">
+                  <input
+                    className="edu-input"
+                    placeholder="e.g. Lusaka"
+                    value={parentForm.city}
+                    onChange={(e) => setParentForm({ ...parentForm, city: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Country">
+                  <input
+                    className="edu-input"
+                    placeholder="e.g. Zambia"
+                    value={parentForm.country}
+                    onChange={(e) => setParentForm({ ...parentForm, country: e.target.value })}
                   />
                 </FormField>
               </div>
@@ -5047,26 +5750,240 @@ export const AdminPortal: React.FC = () => {
                 </FormField>
               </div>
             </div>
-            <FormField label="Link Student / Child (Optional)">
-              <select
-                className="edu-select"
-                value={parentForm.student_id}
-                onChange={(e) => setParentForm({ ...parentForm, student_id: e.target.value })}
-              >
-                <option value="">-- Select Child to Link --</option>
-                {students.map((s: any) => (
-                  <option key={s.id} value={s.id}>
-                    {s.first_name} {s.last_name} ({s.admission_no} - {s.class_name})
-                  </option>
-                ))}
-              </select>
-            </FormField>
+            <div className="p-2 rounded-3 bg-light border mt-2">
+              <div className="small fw-semibold mb-2">
+                Link Student(s) / Children (Optional — select one or multiple)
+              </div>
+              <div className="d-flex flex-column gap-1" style={{ maxHeight: 130, overflowY: 'auto' }}>
+                {students.map((s: any) => {
+                  const checked = parentForm.student_ids.includes(s.id);
+                  return (
+                    <label
+                      key={s.id}
+                      className="d-flex align-items-center gap-2 px-2 py-1 rounded-2 bg-white border small"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => {
+                          setParentForm((prev) => ({
+                            ...prev,
+                            student_ids: checked
+                              ? prev.student_ids.filter((id) => id !== s.id)
+                              : [...prev.student_ids, s.id],
+                          }));
+                        }}
+                      />
+                      <span className="fw-semibold">{s.full_name || `${s.first_name} ${s.last_name}`}</span>
+                      <span className="text-muted ms-auto">
+                        {s.admission_no} • {s.class_name}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
             <div className="d-flex justify-content-end gap-2 mt-3">
               <Button type="button" variant="outline" onClick={() => setParentModalOpen(false)}>
                 Cancel
               </Button>
               <Button type="submit" variant="primary" icon="bi-person-check-fill">
                 Provision Account
+              </Button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* ── Edit Parent Modal ── */}
+      {parentToEdit && (
+        <Modal
+          open={Boolean(parentToEdit)}
+          title={`Edit Parent: ${parentToEdit.full_name || `${parentToEdit.first_name} ${parentToEdit.last_name}`}`}
+          onClose={() => setParentToEdit(null)}
+          size="lg"
+        >
+          <div className="mb-3 pb-3 border-bottom">
+            <ProfilePictureUploader
+              avatarUrl={parentToEdit.avatar_url}
+              name={parentToEdit.full_name || `${parentToEdit.first_name} ${parentToEdit.last_name}`}
+              uploadEndpoint={`/api/admin/avatars/parent/${parentToEdit.id}`}
+              onUpdated={(url) => {
+                setParentToEdit((prev: any) => (prev ? { ...prev, avatar_url: url } : prev));
+                loadOverview();
+              }}
+              compact
+            />
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleAction(
+                `/api/admin/parents/${parentToEdit.id}`,
+                parentToEdit,
+                () => setParentToEdit(null),
+                'PUT'
+              );
+            }}
+          >
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="First Name" required>
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.first_name}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, first_name: e.target.value })}
+                    required
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Middle Name">
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.middle_name || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, middle_name: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Last Name" required>
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.last_name}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, last_name: e.target.value })}
+                    required
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Date of Birth">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={parentToEdit.dob || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, dob: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Gender">
+                  <select
+                    className="edu-select"
+                    value={parentToEdit.gender || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, gender: e.target.value })}
+                  >
+                    <option value="">Select gender...</option>
+                    <option value="Female">Female</option>
+                    <option value="Male">Male</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Date of Entry">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={parentToEdit.date_of_entry || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, date_of_entry: e.target.value })}
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="row g-2">
+              <div className="col-sm-6">
+                <FormField label="Phone Number">
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.phone || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, phone: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-6">
+                <FormField label="Email Address">
+                  <input
+                    type="email"
+                    className="edu-input"
+                    value={parentToEdit.email || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, email: e.target.value })}
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="row g-2">
+              <div className="col-sm-4">
+                <FormField label="Street Address">
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.street_address || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, street_address: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="City">
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.city || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, city: e.target.value })}
+                  />
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Country">
+                  <input
+                    className="edu-input"
+                    value={parentToEdit.country || ''}
+                    onChange={(e) => setParentToEdit({ ...parentToEdit, country: e.target.value })}
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="p-2 rounded-3 bg-light border mt-2">
+              <div className="small fw-semibold mb-2">Linked Children</div>
+              <div className="d-flex flex-wrap gap-2" style={{ maxHeight: 120, overflowY: 'auto' }}>
+                {students.map((s: any) => {
+                  const selectedIds: number[] = Array.isArray(parentToEdit.student_ids)
+                    ? parentToEdit.student_ids
+                    : [];
+                  const checked = selectedIds.includes(s.id);
+                  return (
+                    <label
+                      key={s.id}
+                      className="d-inline-flex align-items-center gap-1 px-2 py-1 rounded-pill bg-white border small"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => {
+                          setParentToEdit({
+                            ...parentToEdit,
+                            student_ids: checked
+                              ? selectedIds.filter((id) => id !== s.id)
+                              : [...selectedIds, s.id],
+                          });
+                        }}
+                      />
+                      <span>
+                        {s.full_name || `${s.first_name} ${s.last_name}`} ({s.admission_no})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="d-flex justify-content-end gap-2 mt-3">
+              <Button type="button" variant="outline" onClick={() => setParentToEdit(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary">
+                Save Parent Changes
               </Button>
             </div>
           </form>

@@ -73,8 +73,16 @@ class Config:
     ASSIGNMENT_UPLOAD = os.environ.get("ASSIGNMENT_UPLOAD", os.path.join(_upload_base, "assignments"))
     ANNOUNCEMENT_UPLOAD = os.environ.get("ANNOUNCEMENT_UPLOAD", os.path.join(_upload_base, "announcements"))
     CLASSROOM_NOTES_UPLOAD = os.environ.get("CLASSROOM_NOTES_UPLOAD", os.path.join(_upload_base, "classroom_notes"))
+    SUBMISSION_UPLOAD = os.environ.get("SUBMISSION_UPLOAD", os.path.join(_upload_base, "submissions"))
+    AVATAR_UPLOAD = os.environ.get("AVATAR_UPLOAD", os.path.join(_upload_base, "avatars"))
     MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16 MB
-    ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "ppt", "pptx", "txt", "png", "jpg", "jpeg"}
+    ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "txt", "png", "jpg", "jpeg", "webp"}
+    SUBMISSION_ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png"}
+    SUBMISSION_ALLOW_ZIP = os.environ.get("SUBMISSION_ALLOW_ZIP", "0") == "1"
+    SUBMISSION_MAX_BYTES = int(os.environ.get("SUBMISSION_MAX_BYTES", str(15 * 1024 * 1024)))
+    SUBMISSION_MAX_TOTAL_BYTES = int(os.environ.get("SUBMISSION_MAX_TOTAL_BYTES", str(25 * 1024 * 1024)))
+    AVATAR_ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
+    AVATAR_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 
     # ── Mail ───────────────────────────────────────────────────────
     MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com")

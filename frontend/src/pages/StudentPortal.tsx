@@ -21,6 +21,8 @@ import {
   QuickActionGrid,
 } from '../components/dashboard';
 import { getDeadlineStatus } from '../utils/deadlines';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import { StudentAssignmentsPanel } from '../components/StudentAssignmentsPanel';
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'My Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -32,6 +34,7 @@ const STUDENT_NAV: NavItem[] = [
   { id: 'materials', label: 'Study Materials', icon: 'bi-book-half', section: 'LEARNING' },
   { id: 'fees', label: 'School Fees & Payments', icon: 'bi-wallet2', section: 'FINANCE' },
   { id: 'announcements', label: 'Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
+  { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'ACCOUNT' },
 ];
 
 export const StudentPortal: React.FC = () => {
@@ -728,61 +731,11 @@ export const StudentPortal: React.FC = () => {
       )}
 
       {activeTab === 'assignments' && (
-        <Card title="Class Assignments" subtitle={`Assignments published for ${student.class_name || 'your class'}`}>
-          <DataTable
-            rows={assignments}
-            columns={[
-              {
-                header: 'Title & Description',
-                render: (a) => (
-                  <div>
-                    <div className="fw-bold text-dark">{a.title}</div>
-                    {a.description && <div className="small text-muted">{a.description}</div>}
-                  </div>
-                ),
-              },
-              { header: 'Teacher', render: (a) => <span className="fw-medium">{a.teacher_name || 'School Staff'}</span> },
-              { header: 'Subject', render: (a) => <Badge variant="blue">{a.subject_name}</Badge> },
-              { header: 'Class', render: (a) => a.class_name || student.class_name || '—' },
-              {
-                header: 'Deadline',
-                render: (a) => {
-                  const dl = getDeadlineStatus(a.deadline);
-                  return <Badge variant={dl.variant}>{dl.label}</Badge>;
-                },
-              },
-              {
-                header: 'Status',
-                render: (a) => (
-                  <Badge variant={a.submitted ? 'success' : 'mustard'}>
-                    {a.submitted ? 'Submitted' : 'Pending'}
-                  </Badge>
-                ),
-              },
-              {
-                header: 'Marks / Attachment',
-                render: (a) => (
-                  <div className="d-flex align-items-center gap-2 flex-wrap">
-                    {a.marks !== null && a.marks !== undefined && (
-                      <span className="small fw-semibold">
-                        {a.marks} {a.feedback ? `— ${a.feedback}` : ''}
-                      </span>
-                    )}
-                    {a.has_attachment && (
-                      <a
-                        href={`/api/assignments/${a.id}/attachment`}
-                        className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
-                      >
-                        <i className="bi bi-paperclip me-1" /> File
-                      </a>
-                    )}
-                    {!a.has_attachment && (a.marks === null || a.marks === undefined) && '—'}
-                  </div>
-                ),
-              },
-            ]}
-          />
-        </Card>
+        <StudentAssignmentsPanel
+          assignments={assignments}
+          classNameLabel={student.class_name}
+          onRefresh={loadOverview}
+        />
       )}
 
       {activeTab === 'materials' && (
@@ -839,6 +792,10 @@ export const StudentPortal: React.FC = () => {
             ]}
           />
         </Card>
+      )}
+
+      {!loading && activeTab === 'profile' && (
+        <UnifiedProfilePanel onProfileSaved={loadOverview} />
       )}
 
       {/* Fee Checkout Modal */}

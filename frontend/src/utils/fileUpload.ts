@@ -26,9 +26,10 @@ export interface ClientUploadPrepResult {
 export async function preparePrivateFileUpload(
   file: File,
   options: {
-    category: 'classroom_notes' | 'materials' | 'assignments';
+    category: 'classroom_notes' | 'materials' | 'assignments' | 'submissions';
     classId?: string | number;
     subjectId?: string | number;
+    assignmentId?: string | number;
     maxBytes: number;
     onProgress?: (pct: number) => void;
   }
@@ -63,6 +64,7 @@ export async function preparePrivateFileUpload(
       category: options.category,
       class_id: options.classId,
       subject_id: options.subjectId,
+      assignment_id: options.assignmentId,
       filename: file.name,
       file_size: file.size,
       content_type: file.type || 'application/octet-stream',

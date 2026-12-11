@@ -112,15 +112,54 @@ def _safe_filename(original_name: str, max_len: int = 72) -> str:
     return f"{base[: max(1, max_len - len(ext))]}{ext}"
 
 
-def build_object_pathname(school_id: int, category: str, original_name: str) -> str:
+def build_object_pathname(
+    school_id: int,
+    category: str,
+    original_name: str,
+    *,
+    subpath: str | None = None,
+) -> str:
     """
     Build a deterministic, tenant-isolated object pathname:
-      schools/<school_id>/<category>/<timestamp>_<safe_filename>
+      schools/<school_id>/<category>[/<subpath>]/<timestamp>_<safe_filename>
     """
     safe_cat = secure_filename(category) or "files"
     safe_name = _safe_filename(original_name)
     ts = int(time.time())
+    if subpath:
+        clean_parts = [secure_filename(p) for p in subpath.strip("/").split("/") if p.strip()]
+        clean_parts = [p for p in clean_parts if p and p not in (".", "..")]
+        if clean_parts:
+            return f"schools/{int(school_id)}/{safe_cat}/{'/'.join(clean_parts)}/{ts}_{safe_name}"
     return f"schools/{int(school_id)}/{safe_cat}/{ts}_{safe_name}"
+
+
+def validate_submission_content(raw_bytes: bytes, ext: str) -> None:
+    """
+    Verify file magic bytes match the declared extension for student assignment submissions
+    to block disguised executables, scripts, HTML, or SVG payloads.
+    """
+    ext_l = (ext or "").lower()
+    if not raw_bytes:
+        raise ValueError("Uploaded file is empty.")
+
+    if ext_l == "pdf":
+        if not raw_bytes.startswith(b"%PDF-"):
+            raise ValueError("Uploaded PDF file is invalid or corrupted (missing PDF header).")
+    elif ext_l == "png":
+        if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Uploaded PNG file is invalid or corrupted.")
+    elif ext_l in ("jpg", "jpeg"):
+        if not raw_bytes.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Uploaded JPEG file is invalid or corrupted.")
+    elif ext_l in ("docx", "pptx", "xlsx", "zip"):
+        if not (raw_bytes.startswith(b"PK\x03\x04") or raw_bytes.startswith(b"PK\x05\x06")):
+            raise ValueError(f"Uploaded .{ext_l} file does not have a valid document/archive signature.")
+    elif ext_l in ("doc", "ppt", "xls"):
+        is_ole = raw_bytes.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        is_zip = raw_bytes.startswith(b"PK\x03\x04")
+        if not (is_ole or is_zip):
+            raise ValueError(f"Uploaded .{ext_l} file does not have a valid Microsoft Office signature.")
 
 
 def _extract_blob_error_detail(resp) -> tuple[str, str]:
@@ -180,12 +219,13 @@ def validate_upload_metadata(
     file_size: int | None,
     *,
     max_bytes: int = 15 * 1024 * 1024,
+    allowed_extensions: set[str] | None = None,
 ) -> tuple[str, str]:
     """Validate filename extension and file size; return (ext, content_type)."""
     if not filename:
         raise ValueError("A file attachment is required.")
     ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
-    allowed = current_app.config.get("ALLOWED_EXTENSIONS", set())
+    allowed = allowed_extensions if allowed_extensions is not None else current_app.config.get("ALLOWED_EXTENSIONS", set())
     if not ext or ext not in allowed:
         raise ValueError(
             "Attachment type not allowed. Supported formats: "
@@ -209,6 +249,9 @@ def upload_file(
     category: str,
     max_bytes: int = 15 * 1024 * 1024,
     local_dir: str | None = None,
+    allowed_extensions: set[str] | None = None,
+    subpath: str | None = None,
+    validate_content: bool = False,
 ) -> dict:
     """
     Validate and upload a Werkzeug FileStorage object to persistent Private Vercel Blob
@@ -225,9 +268,16 @@ def upload_file(
     except Exception:
         pass
 
-    ext, guessed_ctype = validate_upload_metadata(original_name, file_size, max_bytes=max_bytes)
+    ext, guessed_ctype = validate_upload_metadata(
+        original_name,
+        file_size,
+        max_bytes=max_bytes,
+        allowed_extensions=allowed_extensions,
+    )
+    if validate_content:
+        validate_submission_content(raw_bytes, ext)
     content_type = getattr(file_storage, "mimetype", None) or guessed_ctype or "application/octet-stream"
-    pathname = build_object_pathname(school_id, category, original_name)
+    pathname = build_object_pathname(school_id, category, original_name, subpath=subpath)
 
     token = _get_blob_token()
     if token:
@@ -346,6 +396,8 @@ def generate_client_upload_token(
     content_type: str | None = None,
     max_bytes: int = 15 * 1024 * 1024,
     ttl_seconds: int = 120,
+    allowed_extensions: set[str] | None = None,
+    subpath: str | None = None,
 ) -> dict:
     """
     Generate a short-lived, narrowly scoped Vercel Blob client upload token
@@ -354,9 +406,14 @@ def generate_client_upload_token(
 
     NEVER returns BLOB_READ_WRITE_TOKEN.
     """
-    ext, guessed_ctype = validate_upload_metadata(filename, file_size, max_bytes=max_bytes)
+    ext, guessed_ctype = validate_upload_metadata(
+        filename,
+        file_size,
+        max_bytes=max_bytes,
+        allowed_extensions=allowed_extensions,
+    )
     resolved_ctype = (content_type or guessed_ctype or "application/octet-stream").strip()
-    pathname = build_object_pathname(school_id, category, filename)
+    pathname = build_object_pathname(school_id, category, filename, subpath=subpath)
 
     token = _get_blob_token()
     if not token:
@@ -417,12 +474,14 @@ def verify_private_blob(
     school_id: int,
     category: str,
     max_bytes: int = 15 * 1024 * 1024,
+    expected_subpath: str | None = None,
 ) -> dict:
     """
     Server-side verification of a client-uploaded private Vercel Blob before persisting
     metadata to PostgreSQL. Enforces:
-      - Private store hostname (*.private.blob.vercel-storage.com)
-      - Tenant-isolated pathname prefix (`schools/<school_id>/<category>/`)
+      - Private store hostname (*.private.blob.vercel-storage.com + configured store ID match)
+      - Path traversal rejection
+      - Tenant-isolated (and optional assignment/student-scoped) pathname prefix
       - Object actually exists in the configured private Blob store via server-side metadata check
       - Size <= max_bytes
     """
@@ -434,15 +493,26 @@ def verify_private_blob(
     if not host.endswith(".private.blob.vercel-storage.com"):
         raise ValueError("Uploaded file must reside in private Vercel Blob storage.")
 
+    raw_path = parsed.path or ""
+    if ".." in raw_path or "%2e" in raw_path.lower() or "//" in raw_path:
+        raise ValueError("Uploaded file path is invalid.")
+
     expected_prefix = f"/schools/{int(school_id)}/{secure_filename(category)}/"
-    if not parsed.path.startswith(expected_prefix):
-        raise ValueError("Uploaded file path does not match your school workspace.")
+    if expected_subpath:
+        clean_parts = [secure_filename(p) for p in expected_subpath.strip("/").split("/") if p.strip()]
+        clean_parts = [p for p in clean_parts if p and p not in (".", "..")]
+        if clean_parts:
+            expected_prefix = f"{expected_prefix}{'/'.join(clean_parts)}/"
+    if not raw_path.startswith(expected_prefix):
+        raise ValueError("Uploaded file path does not match your authorized workspace and resource scope.")
 
     token = _get_blob_token()
     if not token:
         raise StorageConfigurationError("BLOB_READ_WRITE_TOKEN is required to verify uploaded files.")
 
     store_id = _parse_store_id(token)
+    if store_id and not host.startswith(f"{store_id.lower()}."):
+        raise ValueError("Uploaded file does not belong to the configured private Blob store.")
     api_base = _get_blob_api_url()
     head_url = f"{api_base}?{urlencode({'url': blob_url})}"
     headers = _build_api_headers(token, store_id)
@@ -528,6 +598,8 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
             current_app.config.get("CLASSROOM_NOTES_UPLOAD"),
             current_app.config.get("UPLOAD_FOLDER"),
             current_app.config.get("ASSIGNMENT_UPLOAD"),
+            current_app.config.get("SUBMISSION_UPLOAD"),
+            current_app.config.get("AVATAR_UPLOAD"),
         ]
         candidate_dirs = [d for d in candidate_dirs if d]
 
@@ -587,6 +659,8 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
             current_app.config.get("CLASSROOM_NOTES_UPLOAD"),
             current_app.config.get("UPLOAD_FOLDER"),
             current_app.config.get("ASSIGNMENT_UPLOAD"),
+            current_app.config.get("SUBMISSION_UPLOAD"),
+            current_app.config.get("AVATAR_UPLOAD"),
         ]
         candidate_dirs = [d for d in candidate_dirs if d]
 
@@ -604,3 +678,63 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
                 logger.warning("storage_op=delete_local error=%s", exc)
                 return False
     return True
+
+
+def validate_avatar_image(file_storage, *, max_bytes: int = 2 * 1024 * 1024) -> tuple[bytes, str, str]:
+    """
+    Validate an uploaded profile picture image (extension, file size <= 2 MB, and magic-byte signature).
+    Returns (raw_bytes, ext, content_type).
+    """
+    if not file_storage or not getattr(file_storage, "filename", None):
+        raise ValueError("Please select an image file to upload.")
+
+    filename = file_storage.filename
+    ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
+    allowed = current_app.config.get("AVATAR_ALLOWED_EXTENSIONS", {"png", "jpg", "jpeg", "webp"})
+    if not ext or ext not in allowed:
+        raise ValueError("Invalid image format. Supported formats: PNG, JPG, JPEG, WEBP.")
+
+    raw_bytes = file_storage.read()
+    try:
+        file_storage.seek(0)
+    except Exception:
+        pass
+
+    size = len(raw_bytes)
+    if size <= 0:
+        raise ValueError("Uploaded image file is empty.")
+    if size > max_bytes:
+        limit_mb = round(max_bytes / (1024 * 1024), 1)
+        raise ValueError(f"Profile picture exceeds the {limit_mb:g} MB limit.")
+
+    # Verify actual image magic bytes to block disguised executables/HTML/scripts
+    is_png = raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
+    is_webp = len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
+    if not (is_png or is_jpeg or is_webp):
+        raise ValueError("Uploaded file is not a valid PNG, JPEG, or WEBP image.")
+
+    if is_png:
+        ctype = "image/png"
+    elif is_jpeg:
+        ctype = "image/jpeg"
+    else:
+        ctype = "image/webp"
+
+    return raw_bytes, ext, ctype
+
+
+def upload_avatar_image(file_storage, *, school_id: int | None) -> dict:
+    """Validate and store a profile picture in Private Vercel Blob (or local AVATAR_UPLOAD in dev/test)."""
+    max_bytes = int(current_app.config.get("AVATAR_MAX_BYTES", 2 * 1024 * 1024))
+    validate_avatar_image(file_storage, max_bytes=max_bytes)
+    local_dir = current_app.config.get("AVATAR_UPLOAD") or os.path.join(
+        current_app.config.get("UPLOAD_FOLDER", "/tmp/uploads"), "avatars"
+    )
+    return upload_file(
+        file_storage,
+        school_id=int(school_id or 0),
+        category="avatars",
+        max_bytes=max_bytes,
+        local_dir=local_dir,
+    )

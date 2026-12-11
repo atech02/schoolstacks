@@ -4,6 +4,8 @@ import { useAuth } from '../hooks/useAuth';
 import { apiFetch } from '../services/api';
 import { Badge, Button, Modal } from '../components/ui';
 import { BrandLogo } from '../components/BrandLogo';
+import { UserAvatar } from '../components/ProfileAvatar';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 
 export interface NavItem {
   id: string;
@@ -76,13 +78,6 @@ export const AppLayout: React.FC<{
   }, [user?.role]);
 
   const displayName = user?.full_name || user?.username || 'User';
-  const avatarInitials = React.useMemo(() => {
-    const parts = displayName.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-    }
-    return displayName.slice(0, 2).toUpperCase() || 'U';
-  }, [displayName]);
   const showSubscriptionBadge = user?.role === 'admin' || user?.role === 'superadmin';
 
   const toggleSidebarCollapse = () => {
@@ -332,19 +327,7 @@ export const AppLayout: React.FC<{
                   transition: 'all 0.15s ease',
                 }}
               >
-                <span
-                  className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
-                  style={{
-                    width: 34,
-                    height: 34,
-                    background: 'var(--color-strong-blue)',
-                    color: 'var(--color-mustard)',
-                    fontSize: 'var(--font-size-xs)',
-                    border: '2px solid rgba(255, 184, 0, 0.55)',
-                  }}
-                >
-                  {avatarInitials}
-                </span>
+                <UserAvatar src={user?.avatar_url} name={displayName} size={34} variant="navy" />
                 <div className="d-none d-md-block text-start pe-1">
                   <div
                     className="fw-semibold lh-1 text-truncate"
@@ -377,19 +360,7 @@ export const AppLayout: React.FC<{
                     }}
                   >
                     <div className="d-flex align-items-center gap-2.5">
-                      <span
-                        className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
-                        style={{
-                          width: 42,
-                          height: 42,
-                          background: 'rgba(255, 184, 0, 0.2)',
-                          color: '#FFB800',
-                          border: '1.5px solid #FFB800',
-                          fontSize: '0.9rem',
-                        }}
-                      >
-                        {avatarInitials}
-                      </span>
+                      <UserAvatar src={user?.avatar_url} name={displayName} size={42} variant="light" />
                       <div className="min-w-0">
                         <div className="fw-bold text-truncate" style={{ fontSize: '0.95rem' }}>
                           {displayName}
@@ -582,73 +553,9 @@ export const AppLayout: React.FC<{
         title="My Account Profile"
         onClose={() => setProfileModalOpen(false)}
       >
-        <div className="d-flex align-items-center gap-3 p-3 rounded-3 mb-3" style={{ background: '#F5F7FB', border: '1px solid var(--color-border)' }}>
-          <span
-            className="rounded-circle d-inline-flex align-items-center justify-content-center fw-bold flex-shrink-0"
-            style={{
-              width: 56,
-              height: 56,
-              background: 'var(--color-strong-blue)',
-              color: 'var(--color-mustard)',
-              fontSize: '1.15rem',
-              border: '2px solid var(--color-mustard)',
-            }}
-          >
-            {avatarInitials}
-          </span>
-          <div className="min-w-0">
-            <h5 className="fw-bold mb-0 text-truncate" style={{ color: 'var(--color-strong-blue)' }}>
-              {displayName}
-            </h5>
-            <div className="small text-muted">{roleDisplayName}</div>
-            <div className="mt-1">
-              <Badge variant={user?.account_status === 'inactive' ? 'danger' : 'success'}>
-                {user?.account_status || 'Active'}
-              </Badge>
-            </div>
-          </div>
-        </div>
+        <UnifiedProfilePanel compact />
 
-        <div className="d-flex flex-column gap-2 small mb-4">
-          <div className="d-flex justify-content-between py-2 border-bottom">
-            <span className="text-muted">Full Name</span>
-            <span className="fw-semibold text-dark">{displayName}</span>
-          </div>
-          <div className="d-flex justify-content-between py-2 border-bottom">
-            <span className="text-muted">Role</span>
-            <span className="fw-semibold text-dark">{roleDisplayName}</span>
-          </div>
-          <div className="d-flex justify-content-between py-2 border-bottom">
-            <span className="text-muted">
-              {user?.role === 'student' ? 'Admission Number' : user?.role === 'teacher' ? 'Staff Number' : 'Username'}
-            </span>
-            <span className="fw-semibold text-dark">{user?.identifier || user?.username}</span>
-          </div>
-          {user?.email && (
-            <div className="d-flex justify-content-between py-2 border-bottom">
-              <span className="text-muted">Email Address</span>
-              <span className="fw-semibold text-dark">{user.email}</span>
-            </div>
-          )}
-          {user?.phone && (
-            <div className="d-flex justify-content-between py-2 border-bottom">
-              <span className="text-muted">Phone Number</span>
-              <span className="fw-semibold text-dark">{user.phone}</span>
-            </div>
-          )}
-          <div className="d-flex justify-content-between py-2 border-bottom">
-            <span className="text-muted">School / Workspace</span>
-            <span className="fw-semibold text-dark">{school?.name || user?.school_name || 'SchoolStacks Platform'}</span>
-          </div>
-          {showSubscriptionBadge && school?.plan && (
-            <div className="d-flex justify-content-between py-2 border-bottom">
-              <span className="text-muted">Subscription Plan</span>
-              <Badge variant="mustard">{school.plan.toUpperCase()}</Badge>
-            </div>
-          )}
-        </div>
-
-        <div className="d-flex justify-content-end gap-2">
+        <div className="d-flex justify-content-end gap-2 mt-4 pt-3 border-top">
           <Button
             variant="outline"
             icon="bi-shield-lock"

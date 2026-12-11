@@ -21,6 +21,17 @@ REQUIRED_COLUMNS = {
     "users": [
         ("last_login_at", "TIMESTAMP"),
         ("must_change_password", "BOOLEAN DEFAULT FALSE"),
+        ("first_name", "VARCHAR(50)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("last_name", "VARCHAR(50)"),
+        ("phone", "VARCHAR(30)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
     ],
     "subscriptions": [
         ("lipila_reference_id", "VARCHAR(100)"),
@@ -46,10 +57,37 @@ REQUIRED_COLUMNS = {
     "teachers": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
         ("email", "VARCHAR(150)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
     ],
     "students": [
         ("status", "VARCHAR(30) DEFAULT 'active'"),
         ("phone", "VARCHAR(30)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
+    ],
+    "parents": [
+        ("middle_name", "VARCHAR(50)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
+    ],
+    "parent_students": [
+        ("relationship_type", "VARCHAR(50)"),
     ],
     "classes": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
@@ -99,6 +137,27 @@ REQUIRED_COLUMNS = {
         ("attachment_path", "VARCHAR(300)"),
         ("attachment_name", "VARCHAR(255)"),
         ("attachment_type", "VARCHAR(100)"),
+        ("allow_resubmission", "BOOLEAN DEFAULT TRUE"),
+        ("allow_late_submission", "BOOLEAN DEFAULT TRUE"),
+        ("allow_zip", "BOOLEAN DEFAULT FALSE"),
+        ("max_marks", "FLOAT DEFAULT 100.0"),
+        ("max_file_size_mb", "INTEGER DEFAULT 15"),
+        ("max_attachments", "INTEGER DEFAULT 5"),
+    ],
+    "submissions": [
+        ("file_name", "VARCHAR(255)"),
+        ("file_type", "VARCHAR(50)"),
+        ("file_size", "INTEGER"),
+        ("comment", "TEXT"),
+        ("status", "VARCHAR(30) DEFAULT 'submitted'"),
+        ("is_late", "BOOLEAN DEFAULT FALSE"),
+        ("version_number", "INTEGER DEFAULT 1"),
+        ("is_latest", "BOOLEAN DEFAULT TRUE"),
+        ("allow_resubmit", "BOOLEAN DEFAULT FALSE"),
+        ("graded_at", "TIMESTAMP"),
+        ("graded_by_user_id", "INTEGER"),
+        ("returned_at", "TIMESTAMP"),
+        ("receipt_code", "VARCHAR(64)"),
     ],
     "materials": [
         ("term_id", "INTEGER"),
@@ -117,14 +176,18 @@ REQUIRED_COLUMNS = {
 def ensure_schema_columns(db):
     """Add missing tables/columns to existing databases safely without destructive operations."""
     try:
-        from models import AttendanceSession, ClassroomNote
+        from models import AttendanceSession, ClassroomNote, SubmissionAttachment
         db.Model.metadata.create_all(
             db.engine,
-            tables=[AttendanceSession.__table__, ClassroomNote.__table__],
+            tables=[
+                AttendanceSession.__table__,
+                ClassroomNote.__table__,
+                SubmissionAttachment.__table__,
+            ],
             checkfirst=True,
         )
     except Exception as exc:
-        logger.warning("Could not ensure new Phase 3 tables: %s", exc)
+        logger.warning("Could not ensure new Phase 3/9 tables: %s", exc)
 
     try:
         inspector = inspect(db.engine)

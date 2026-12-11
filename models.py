@@ -118,6 +118,19 @@ class User(db.Model, UserMixin):
     last_login_at = db.Column(db.DateTime, index=True)
     must_change_password = db.Column(db.Boolean, default=False)
 
+    # Unified personal profile & avatar fields (optional / nullable for backward compatibility)
+    first_name     = db.Column(db.String(50), nullable=True)
+    middle_name    = db.Column(db.String(50), nullable=True)
+    last_name      = db.Column(db.String(50), nullable=True)
+    phone          = db.Column(db.String(30), nullable=True)
+    dob            = db.Column(db.Date, nullable=True)
+    gender         = db.Column(db.String(20), nullable=True)
+    street_address = db.Column(db.String(255), nullable=True)
+    city           = db.Column(db.String(100), nullable=True)
+    country        = db.Column(db.String(100), nullable=True)
+    date_of_entry  = db.Column(db.Date, nullable=True)
+    avatar_path    = db.Column(db.String(300), nullable=True)
+
     __table_args__ = (
         db.UniqueConstraint("school_id", "username", name="uq_school_username"),
     )
@@ -159,20 +172,26 @@ class SchoolClass(db.Model):
 class Student(db.Model):
     __tablename__ = "students"
 
-    id           = db.Column(db.Integer, primary_key=True)
-    school_id    = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    user_id      = db.Column(db.Integer, db.ForeignKey("users.id"))
-    admission_no = db.Column(db.String(50), nullable=False)
-    first_name   = db.Column(db.String(50), nullable=False)
-    last_name    = db.Column(db.String(50), nullable=False)
-    dob          = db.Column(db.Date)
-    gender       = db.Column(db.String(10))
-    phone        = db.Column(db.String(30))
-    address      = db.Column(db.Text)
-    status       = db.Column(db.String(30), default="active")  # active, transferred, graduated, archived
-    parent_id    = db.Column(db.Integer, db.ForeignKey("parents.id"))
-    class_id     = db.Column(db.Integer, db.ForeignKey("classes.id"))
-    created_at   = db.Column(db.DateTime, default=utc_now)
+    id             = db.Column(db.Integer, primary_key=True)
+    school_id      = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    user_id        = db.Column(db.Integer, db.ForeignKey("users.id"))
+    admission_no   = db.Column(db.String(50), nullable=False)
+    first_name     = db.Column(db.String(50), nullable=False)
+    middle_name    = db.Column(db.String(50), nullable=True)
+    last_name      = db.Column(db.String(50), nullable=False)
+    dob            = db.Column(db.Date)
+    gender         = db.Column(db.String(10))
+    phone          = db.Column(db.String(30))
+    address        = db.Column(db.Text)
+    street_address = db.Column(db.String(255), nullable=True)
+    city           = db.Column(db.String(100), nullable=True)
+    country        = db.Column(db.String(100), nullable=True)
+    date_of_entry  = db.Column(db.Date, nullable=True)
+    avatar_path    = db.Column(db.String(300), nullable=True)
+    status         = db.Column(db.String(30), default="active")  # active, transferred, graduated, archived
+    parent_id      = db.Column(db.Integer, db.ForeignKey("parents.id"))
+    class_id       = db.Column(db.Integer, db.ForeignKey("classes.id"))
+    created_at     = db.Column(db.DateTime, default=utc_now)
 
     __table_args__ = (
         db.UniqueConstraint("school_id", "admission_no", name="uq_school_admission"),
@@ -184,7 +203,8 @@ class Student(db.Model):
 
     @property
     def full_name(self):
-        return f"{self.first_name} {self.last_name}".strip()
+        parts = [self.first_name, self.middle_name, self.last_name]
+        return " ".join(p.strip() for p in parts if p and p.strip())
 
 
 class Teacher(db.Model):
@@ -195,14 +215,27 @@ class Teacher(db.Model):
     user_id                = db.Column(db.Integer, db.ForeignKey("users.id"))
     staff_no               = db.Column(db.String(20), nullable=False)
     first_name             = db.Column(db.String(50), nullable=False)
+    middle_name            = db.Column(db.String(50), nullable=True)
     last_name              = db.Column(db.String(50), nullable=False)
+    dob                    = db.Column(db.Date, nullable=True)
+    gender                 = db.Column(db.String(20), nullable=True)
     email                  = db.Column(db.String(150))
     subject_specialization = db.Column(db.String(100))
     phone                  = db.Column(db.String(20))
+    street_address         = db.Column(db.String(255), nullable=True)
+    city                   = db.Column(db.String(100), nullable=True)
+    country                = db.Column(db.String(100), nullable=True)
     hire_date              = db.Column(db.Date)
+    date_of_entry          = db.Column(db.Date, nullable=True)
+    avatar_path            = db.Column(db.String(300), nullable=True)
     is_active              = db.Column(db.Boolean, default=True)
 
     school = db.relationship("School", backref="teachers")
+
+    @property
+    def full_name(self):
+        parts = [self.first_name, self.middle_name, self.last_name]
+        return " ".join(p.strip() for p in parts if p and p.strip())
 
 
 class TeacherAssignment(db.Model):
@@ -222,30 +255,40 @@ class TeacherAssignment(db.Model):
 class Parent(db.Model):
     __tablename__ = "parents"
 
-    id         = db.Column(db.Integer, primary_key=True)
-    school_id  = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    user_id    = db.Column(db.Integer, db.ForeignKey("users.id"))
-    first_name = db.Column(db.String(50), nullable=False)
-    last_name  = db.Column(db.String(50), nullable=False)
-    phone      = db.Column(db.String(20))
-    email      = db.Column(db.String(100))
-    address    = db.Column(db.Text)
+    id             = db.Column(db.Integer, primary_key=True)
+    school_id      = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    user_id        = db.Column(db.Integer, db.ForeignKey("users.id"))
+    first_name     = db.Column(db.String(50), nullable=False)
+    middle_name    = db.Column(db.String(50), nullable=True)
+    last_name      = db.Column(db.String(50), nullable=False)
+    dob            = db.Column(db.Date, nullable=True)
+    gender         = db.Column(db.String(20), nullable=True)
+    phone          = db.Column(db.String(20))
+    email          = db.Column(db.String(100))
+    address        = db.Column(db.Text)
+    street_address = db.Column(db.String(255), nullable=True)
+    city           = db.Column(db.String(100), nullable=True)
+    country        = db.Column(db.String(100), nullable=True)
+    date_of_entry  = db.Column(db.Date, nullable=True)
+    avatar_path    = db.Column(db.String(300), nullable=True)
 
     school = db.relationship("School", backref="parents")
     user   = db.relationship("User")
 
     @property
     def full_name(self):
-        return f"{self.first_name} {self.last_name}".strip()
+        parts = [self.first_name, self.middle_name, self.last_name]
+        return " ".join(p.strip() for p in parts if p and p.strip())
 
 
 class ParentStudent(db.Model):
     __tablename__ = "parent_students"
 
-    id         = db.Column(db.Integer, primary_key=True)
-    school_id  = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    parent_id  = db.Column(db.Integer, db.ForeignKey("parents.id"))
-    student_id = db.Column(db.Integer, db.ForeignKey("students.id"))
+    id                = db.Column(db.Integer, primary_key=True)
+    school_id         = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    parent_id         = db.Column(db.Integer, db.ForeignKey("parents.id"))
+    student_id        = db.Column(db.Integer, db.ForeignKey("students.id"))
+    relationship_type = db.Column(db.String(50), nullable=True)
 
     parent  = db.relationship("Parent")
     student = db.relationship("Student")
@@ -383,19 +426,25 @@ class Announcement(db.Model):
 class Assignment(db.Model):
     __tablename__ = "assignments"
 
-    id              = db.Column(db.Integer, primary_key=True)
-    school_id       = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    title           = db.Column(db.String(100), nullable=False)
-    description     = db.Column(db.Text)
-    teacher_id      = db.Column(db.Integer, db.ForeignKey("teachers.id"))
-    subject_id      = db.Column(db.Integer, db.ForeignKey("subjects.id"))
-    class_id        = db.Column(db.Integer, db.ForeignKey("classes.id"))
-    assignment_date = db.Column(db.Date)
-    deadline        = db.Column(db.DateTime)
-    attachment_path = db.Column(db.String(300))
-    attachment_name = db.Column(db.String(255))
-    attachment_type = db.Column(db.String(100))
-    created_at      = db.Column(db.DateTime, default=utc_now)
+    id                    = db.Column(db.Integer, primary_key=True)
+    school_id             = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    title                 = db.Column(db.String(100), nullable=False)
+    description           = db.Column(db.Text)
+    teacher_id            = db.Column(db.Integer, db.ForeignKey("teachers.id"))
+    subject_id            = db.Column(db.Integer, db.ForeignKey("subjects.id"))
+    class_id              = db.Column(db.Integer, db.ForeignKey("classes.id"))
+    assignment_date       = db.Column(db.Date)
+    deadline              = db.Column(db.DateTime)
+    attachment_path       = db.Column(db.String(300))
+    attachment_name       = db.Column(db.String(255))
+    attachment_type       = db.Column(db.String(100))
+    allow_resubmission    = db.Column(db.Boolean, default=True)
+    allow_late_submission = db.Column(db.Boolean, default=True)
+    allow_zip             = db.Column(db.Boolean, default=False)
+    max_marks             = db.Column(db.Float, default=100.0)
+    max_file_size_mb      = db.Column(db.Integer, default=15)
+    max_attachments       = db.Column(db.Integer, default=5)
+    created_at            = db.Column(db.DateTime, default=utc_now)
 
     subject      = db.relationship("Subject")
     school_class = db.relationship("SchoolClass")
@@ -405,17 +454,51 @@ class Assignment(db.Model):
 class Submission(db.Model):
     __tablename__ = "submissions"
 
+    id                = db.Column(db.Integer, primary_key=True)
+    school_id         = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    assignment_id     = db.Column(db.Integer, db.ForeignKey("assignments.id"), index=True)
+    student_id        = db.Column(db.Integer, db.ForeignKey("students.id"), index=True)
+    file_path         = db.Column(db.String(300))
+    file_name         = db.Column(db.String(255))
+    file_type         = db.Column(db.String(50))
+    file_size         = db.Column(db.Integer)
+    comment           = db.Column(db.Text)
+    status            = db.Column(db.String(30), default="submitted")  # submitted | graded | returned
+    is_late           = db.Column(db.Boolean, default=False)
+    version_number    = db.Column(db.Integer, default=1)
+    is_latest         = db.Column(db.Boolean, default=True)
+    allow_resubmit    = db.Column(db.Boolean, default=False)
+    submitted_at      = db.Column(db.DateTime, default=utc_now)
+    marks             = db.Column(db.Float)
+    feedback          = db.Column(db.Text)
+    graded_at         = db.Column(db.DateTime)
+    graded_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"))
+    returned_at       = db.Column(db.DateTime)
+    receipt_code      = db.Column(db.String(64))
+
+    assignment  = db.relationship("Assignment")
+    student     = db.relationship("Student")
+    attachments = db.relationship(
+        "SubmissionAttachment",
+        backref="submission",
+        lazy="select",
+        cascade="all, delete-orphan",
+        order_by="SubmissionAttachment.id.asc()",
+    )
+
+
+class SubmissionAttachment(db.Model):
+    __tablename__ = "submission_attachments"
+
     id            = db.Column(db.Integer, primary_key=True)
     school_id     = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    assignment_id = db.Column(db.Integer, db.ForeignKey("assignments.id"))
-    student_id    = db.Column(db.Integer, db.ForeignKey("students.id"))
-    file_path     = db.Column(db.String(300))
-    submitted_at  = db.Column(db.DateTime, default=utc_now)
-    marks         = db.Column(db.Float)
-    feedback      = db.Column(db.Text)
-
-    assignment = db.relationship("Assignment")
-    student    = db.relationship("Student")
+    submission_id = db.Column(db.Integer, db.ForeignKey("submissions.id"), nullable=False, index=True)
+    file_path     = db.Column(db.String(300), nullable=False)
+    file_name     = db.Column(db.String(255), nullable=False)
+    file_type     = db.Column(db.String(50))
+    content_type  = db.Column(db.String(120))
+    file_size     = db.Column(db.Integer)
+    uploaded_at   = db.Column(db.DateTime, default=utc_now)
 
 
 class AcademicYear(db.Model):

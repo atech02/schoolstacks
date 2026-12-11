@@ -21,6 +21,8 @@ import {
 } from '../components/dashboard';
 import { getDeadlineStatus } from '../utils/deadlines';
 import { preparePrivateFileUpload, formatFileSize } from '../utils/fileUpload';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import { TeacherSubmissionsModal } from '../components/TeacherSubmissionsModal';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
@@ -31,6 +33,7 @@ const TEACHER_NAV: NavItem[] = [
   { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill', section: 'ACADEMICS' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'ACADEMICS' },
   { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
+  { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'ACCOUNT' },
 ];
 
 export const TeacherPortal: React.FC = () => {
@@ -96,6 +99,11 @@ export const TeacherPortal: React.FC = () => {
     subject_id: '',
     assignment_date: new Date().toISOString().slice(0, 10),
     due_date: '',
+    max_marks: '100',
+    max_file_size_mb: '15',
+    allow_resubmission: true,
+    allow_late_submission: true,
+    allow_zip: false,
   });
   const [assignFile, setAssignFile] = useState<File | null>(null);
   const [subsModal, setSubsModal] = useState<any>(null);
@@ -270,6 +278,11 @@ export const TeacherPortal: React.FC = () => {
       fd.append('subject_id', assignForm.subject_id);
       fd.append('assignment_date', assignForm.assignment_date);
       fd.append('due_date', assignForm.due_date);
+      fd.append('max_marks', assignForm.max_marks || '100');
+      fd.append('max_file_size_mb', assignForm.max_file_size_mb || '15');
+      fd.append('allow_resubmission', String(assignForm.allow_resubmission));
+      fd.append('allow_late_submission', String(assignForm.allow_late_submission));
+      fd.append('allow_zip', String(assignForm.allow_zip));
       if (assignFile) {
         const prep = await preparePrivateFileUpload(assignFile, {
           category: 'assignments',
@@ -298,6 +311,11 @@ export const TeacherPortal: React.FC = () => {
         subject_id: '',
         assignment_date: new Date().toISOString().slice(0, 10),
         due_date: '',
+        max_marks: '100',
+        max_file_size_mb: '15',
+        allow_resubmission: true,
+        allow_late_submission: true,
+        allow_zip: false,
       });
       setAssignFile(null);
       await loadOverview();
@@ -1394,6 +1412,58 @@ export const TeacherPortal: React.FC = () => {
                     required
                   />
                 </FormField>
+                <div className="row g-2 mb-2">
+                  <div className="col-6">
+                    <FormField label="Max Marks">
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        className="edu-input"
+                        value={assignForm.max_marks}
+                        onChange={(e) => setAssignForm({ ...assignForm, max_marks: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Max File Size (MB)">
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        className="edu-input"
+                        value={assignForm.max_file_size_mb}
+                        onChange={(e) => setAssignForm({ ...assignForm, max_file_size_mb: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                </div>
+                <div className="d-flex flex-wrap gap-3 mb-3 small">
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_resubmission}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_resubmission: e.target.checked })}
+                    />
+                    <span>Allow Resubmission</span>
+                  </label>
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_late_submission}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_late_submission: e.target.checked })}
+                    />
+                    <span>Allow Late</span>
+                  </label>
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_zip}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_zip: e.target.checked })}
+                    />
+                    <span>Allow ZIP</span>
+                  </label>
+                </div>
                 <FormField label="Attachment (PDF, DOCX, DOC, PNG, JPG — max 10MB)">
                   <input
                     type="file"
@@ -1486,16 +1556,29 @@ export const TeacherPortal: React.FC = () => {
                   {
                     header: 'Submissions',
                     render: (a) => (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={async () => {
-                          const res = await apiFetch(`/api/teacher/submissions/${a.id}`);
-                          setSubsModal(res);
-                        }}
-                      >
-                        View ({a.submissions_count})
-                      </Button>
+                      <div className="d-flex flex-column gap-1">
+                        <div className="d-flex flex-wrap gap-1" style={{ fontSize: '0.72rem' }}>
+                          <Badge variant="blue">
+                            {a.submissions_count ?? 0}/{a.total_students ?? 0} Sent
+                          </Badge>
+                          {(a.pending_count ?? 0) > 0 && (
+                            <Badge variant="mustard">{a.pending_count} Pending</Badge>
+                          )}
+                          {(a.graded_count ?? 0) > 0 && (
+                            <Badge variant="success">{a.graded_count} Graded</Badge>
+                          )}
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            const res = await apiFetch(`/api/teacher/submissions/${a.id}`);
+                            setSubsModal(res);
+                          }}
+                        >
+                          Manage &amp; Grade
+                        </Button>
+                      </div>
                     ),
                   },
                 ]}
@@ -2054,40 +2137,18 @@ export const TeacherPortal: React.FC = () => {
         </Card>
       )}
 
-      {/* ── Submissions Review Modal ── */}
-      <Modal
-        open={Boolean(subsModal)}
-        title={`Submissions — ${subsModal?.assignment?.title || ''}`}
+      {/* ── My Profile Tab ── */}
+      {!loading && activeTab === 'profile' && (
+        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+      )}
+
+      {/* ── Submissions & Grading Modal ── */}
+      <TeacherSubmissionsModal
+        subsModal={subsModal}
         onClose={() => setSubsModal(null)}
-      >
-        {!subsModal?.submissions?.length ? (
-          <div className="text-muted small">No student submissions recorded yet.</div>
-        ) : (
-          <div className="d-flex flex-column gap-3">
-            {subsModal.submissions.map((sub: any) => (
-              <div
-                key={sub.id}
-                className="p-3 rounded-3"
-                style={{ background: 'var(--color-cool-gray)' }}
-              >
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <span className="fw-bold">{sub.student_name}</span>
-                  <a
-                    href={`/admin/download/${sub.file_path}`}
-                    className="edu-btn edu-btn-outline edu-btn-sm"
-                  >
-                    Download File
-                  </a>
-                </div>
-                <div className="small text-muted">
-                  Marks: <strong>{sub.marks ?? 'Not graded'}</strong> &bull; Feedback:{' '}
-                  {sub.feedback || '—'}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Modal>
+        onUpdated={(fresh) => setSubsModal(fresh)}
+        onRefreshOverview={loadOverview}
+      />
     </AppLayout>
   );
 };

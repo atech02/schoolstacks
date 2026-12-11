@@ -1,10 +1,21 @@
 export interface UserInfo {
   id: number;
   username: string;
+  first_name?: string;
+  middle_name?: string;
+  last_name?: string;
   full_name?: string;
   identifier?: string;
   email: string | null;
   phone?: string | null;
+  dob?: string | null;
+  gender?: string;
+  street_address?: string;
+  city?: string;
+  country?: string;
+  date_of_entry?: string | null;
+  has_avatar?: boolean;
+  avatar_url?: string | null;
   role: 'superadmin' | 'admin' | 'teacher' | 'student' | 'parent';
   school_id: number | null;
   school_name?: string | null;

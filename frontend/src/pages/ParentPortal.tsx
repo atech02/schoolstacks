@@ -19,6 +19,7 @@ import {
   DonutChart,
 } from '../components/dashboard';
 import { getDeadlineStatus } from '../utils/deadlines';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 
 const PARENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -752,27 +753,29 @@ export const ParentPortal: React.FC = () => {
             </Card>
           )}
 
-          {/* ══ 7. HOMEWORK & ASSIGNMENTS ══ */}
+          {/* ══ 7. HOMEWORK & ASSIGNMENTS (Read-Only Parent Visibility) ══ */}
           {activeTab === 'assignments' && child && (
             <Card
               title={`Homework & Assignments — ${child.first_name} ${child.last_name}`}
-              subtitle={`Assigned to ${child.class_name}`}
+              subtitle={`Read-only assignment tracking, submission status, grades, and teacher feedback for ${child.class_name}`}
             >
               <DataTable
                 rows={childAssignments}
                 columns={[
                   {
-                    header: 'Title & Description',
+                    header: 'Assignment',
                     render: (a) => (
                       <div>
                         <div className="fw-bold text-dark">{a.title}</div>
                         {a.description && <div className="small text-muted">{a.description}</div>}
+                        <div className="small text-secondary mt-1">
+                          <i className="bi bi-person me-1" />
+                          {a.teacher_name || 'School Staff'}
+                        </div>
                       </div>
                     ),
                   },
-                  { header: 'Teacher', render: (a) => a.teacher_name || 'School Staff' },
                   { header: 'Subject', render: (a) => <Badge variant="blue">{a.subject_name}</Badge> },
-                  { header: 'Class', render: (a) => a.class_name || child.class_name },
                   {
                     header: 'Deadline',
                     render: (a) => {
@@ -781,18 +784,90 @@ export const ParentPortal: React.FC = () => {
                     },
                   },
                   {
-                    header: 'Attachment',
-                    render: (a) =>
-                      a.has_attachment ? (
-                        <a
-                          href={`/api/assignments/${a.id}/attachment`}
-                          className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
-                        >
-                          <i className="bi bi-paperclip me-1" /> Download
-                        </a>
-                      ) : (
-                        <span className="text-muted small">—</span>
-                      ),
+                    header: 'Submission Status',
+                    render: (a) => {
+                      const st = (a.submission_status || 'not_submitted').toLowerCase();
+                      return (
+                        <div className="d-flex flex-column gap-1">
+                          <div className="d-flex align-items-center gap-1 flex-wrap">
+                            <Badge
+                              variant={
+                                st === 'graded'
+                                  ? 'success'
+                                  : st === 'returned'
+                                  ? 'danger'
+                                  : st === 'submitted'
+                                  ? 'blue'
+                                  : a.category === 'overdue'
+                                  ? 'danger'
+                                  : 'mustard'
+                              }
+                            >
+                              {st === 'not_submitted'
+                                ? a.category === 'overdue'
+                                  ? 'Missing / Overdue'
+                                  : 'Pending'
+                                : st === 'returned'
+                                ? 'Returned'
+                                : st}
+                            </Badge>
+                            {a.is_late && <Badge variant="danger">Late</Badge>}
+                          </div>
+                          {a.submitted_at && (
+                            <span className="text-muted" style={{ fontSize: '0.72rem' }}>
+                              {new Date(a.submitted_at).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    },
+                  },
+                  {
+                    header: 'Grade & Feedback',
+                    render: (a) => (
+                      <div className="small">
+                        {a.marks !== null && a.marks !== undefined ? (
+                          <div className="fw-bold text-success">
+                            {a.marks}/{a.max_marks || 100}
+                            {a.grade ? ` (${a.grade})` : ''}
+                          </div>
+                        ) : (
+                          <span className="text-muted">Not graded yet</span>
+                        )}
+                        {a.feedback && (
+                          <div className="text-dark mt-1">
+                            <i className="bi bi-chat-square-text me-1 text-primary" />
+                            {a.feedback}
+                          </div>
+                        )}
+                      </div>
+                    ),
+                  },
+                  {
+                    header: 'Files',
+                    render: (a) => (
+                      <div className="d-flex flex-column gap-1">
+                        {a.has_attachment && (
+                          <a
+                            href={`/api/assignments/${a.id}/attachment`}
+                            className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                          >
+                            <i className="bi bi-paperclip me-1" /> Brief
+                          </a>
+                        )}
+                        {a.latest_submission?.attachments?.length > 0 && (
+                          <a
+                            href={a.latest_submission.attachments[0].download_url}
+                            className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                          >
+                            <i className="bi bi-file-earmark-check me-1" /> Submission
+                          </a>
+                        )}
+                        {!a.has_attachment && !(a.latest_submission?.attachments?.length > 0) && (
+                          <span className="text-muted small">—</span>
+                        )}
+                      </div>
+                    ),
                   },
                 ]}
               />
@@ -1051,41 +1126,14 @@ export const ParentPortal: React.FC = () => {
 
           {/* ══ 13. PROFILE & SETTINGS ══ */}
           {activeTab === 'profile' && (
-            <Card title="Parent Profile & Account Settings">
-              <div className="row g-3 small mb-4">
-                <div className="col-md-6">
-                  <div className="p-3 rounded-3 bg-light border">
-                    <div className="text-muted">Full Name</div>
-                    <div className="fw-bold text-dark fs-6">
-                      {data?.parent?.first_name
-                        ? `${data.parent.first_name} ${data.parent.last_name}`
-                        : user?.full_name || user?.username}
-                    </div>
-                  </div>
-                </div>
-                <div className="col-md-6">
-                  <div className="p-3 rounded-3 bg-light border">
-                    <div className="text-muted">Username</div>
-                    <div className="fw-bold text-dark fs-6">{data?.parent?.username || user?.username}</div>
-                  </div>
-                </div>
-                <div className="col-md-6">
-                  <div className="p-3 rounded-3 bg-light border">
-                    <div className="text-muted">Phone Number</div>
-                    <div className="fw-bold text-dark fs-6">{data?.parent?.phone || user?.phone || 'Not set'}</div>
-                  </div>
-                </div>
-                <div className="col-md-6">
-                  <div className="p-3 rounded-3 bg-light border">
-                    <div className="text-muted">Linked Children</div>
-                    <div className="fw-bold text-dark fs-6">{children.length}</div>
-                  </div>
-                </div>
+            <div className="d-flex flex-column gap-3">
+              <UnifiedProfilePanel onProfileSaved={loadOverview} />
+              <div className="d-flex justify-content-end">
+                <Button variant="outline" icon="bi-shield-lock" onClick={() => navigate('/change-password')}>
+                  Change Account Password
+                </Button>
               </div>
-              <Button variant="primary" icon="bi-shield-lock" onClick={() => navigate('/change-password')}>
-                Change Account Password
-              </Button>
-            </Card>
+            </div>
           )}
         </>
       )}
