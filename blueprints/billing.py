@@ -8,6 +8,7 @@ development-only Sandbox Simulator.
 """
 import logging
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from flask import (
     Blueprint,
     render_template,
@@ -25,9 +26,11 @@ from extensions import db, csrf
 from models import School, Subscription, Student, Term, Payment, Parent, ParentStudent, User, utc_now
 from utils import (
     admin_required,
+    amounts_match_zmw,
     get_current_school_id,
     calculate_balance,
     generate_unique_reference,
+    parse_zmw_amount,
     send_notification,
 )
 from services.lipila import LipilaClient, LipilaError, normalize_zambia_phone
@@ -47,9 +50,19 @@ def _get_current_school_or_403():
 
 def _authorize_student_fee_access(student_id: int) -> tuple[Student, School]:
     """
-    Verify that current_user is authorized to view/pay fees for student_id
-    within their own school. Never trusts client school_id.
+    Verify that current_user is authorized to view/pay fees for student_id.
+    Superadmin is authorized across active schools without requiring a session school_id;
+    all tenant roles are strictly isolated to their own school and ownership rules.
     """
+    if current_user.is_superadmin:
+        student = db.session.get(Student, student_id)
+        if not student:
+            abort(404)
+        school = School.query.filter_by(id=student.school_id, is_active=True).first()
+        if not school:
+            abort(403)
+        return student, school
+
     school_id = get_current_school_id(required=True)
     school = School.query.filter_by(id=school_id, is_active=True).first()
     if not school:
@@ -63,7 +76,11 @@ def _authorize_student_fee_access(student_id: int) -> tuple[Student, School]:
         own = Student.query.filter_by(
             school_id=school.id, admission_no=current_user.username
         ).first()
-        if (not own or own.id != student.id) and current_user.student_id != student.id:
+        if (
+            (not own or own.id != student.id)
+            and current_user.student_id != student.id
+            and student.user_id != current_user.id
+        ):
             abort(403)
     elif current_user.role == "parent":
         parent = Parent.query.filter_by(
@@ -74,7 +91,7 @@ def _authorize_student_fee_access(student_id: int) -> tuple[Student, School]:
         link = ParentStudent.query.filter_by(
             school_id=school.id, parent_id=parent.id, student_id=student.id
         ).first()
-        if not link:
+        if not link and student.parent_id != parent.id:
             abort(403)
     elif current_user.role == "admin":
         if current_user.school_id != school.id:
@@ -87,136 +104,319 @@ def _authorize_student_fee_access(student_id: int) -> tuple[Student, School]:
 
 def _settle_subscription(sub: Subscription, new_status: str, transaction_id: str = None, is_simulated: bool = False):
     """
-    Idempotently transition a Subscription record to completed/active or failed.
-    Only activates the school's plan on verified completion.
+    Atomically and idempotently transition a pending Subscription record to active or failed.
+    Locks and re-reads the row (`SELECT ... FOR UPDATE`) and applies an atomic conditional
+    `WHERE status = 'pending'` update so concurrent callbacks/reconciliations never double-settle.
     """
-    if sub.status in ("active", "completed"):
+    from utils import record_activity
+
+    sub_id = sub.id if isinstance(sub, Subscription) else int(sub)
+    locked = (
+        db.session.query(Subscription)
+        .filter_by(id=sub_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if not locked:
         return sub
 
+    if locked.status in ("active", "completed"):
+        if new_status == "failed":
+            logger.warning(
+                "Blocked attempt to downgrade active subscription ref=%s to failed.",
+                locked.lipila_reference_id,
+            )
+        return locked
+
+    if locked.status == "failed":
+        if new_status == "completed":
+            logger.warning(
+                "Guarded unexpected failed->completed transition for subscription ref=%s tx_id=%s",
+                locked.lipila_reference_id,
+                transaction_id,
+            )
+            record_activity(
+                "subscription",
+                "subscription_transition_blocked",
+                f"Blocked unexpected failed->completed transition for subscription ({locked.lipila_reference_id}).",
+                school_id=locked.school_id,
+                status="warning",
+                target_type="subscription",
+                target_id=locked.lipila_reference_id,
+                commit=True,
+            )
+        return locked
+
+    if locked.status != "pending":
+        return locked
+
     now = utc_now()
-    sub.reconciled_at = now
-    if transaction_id:
-        sub.lipila_transaction_id = transaction_id
-    if is_simulated:
-        sub.is_sandbox_simulated = True
+    eff_tx_id = transaction_id or locked.lipila_transaction_id
+    eff_sim = bool(is_simulated or locked.is_sandbox_simulated)
 
     if new_status == "completed":
-        days = 365 if sub.billing_cycle == "yearly" else 30
-        sub.status = "active"
-        sub.period_start = now
-        sub.period_end = now + timedelta(days=days)
+        days = 365 if locked.billing_cycle == "yearly" else 30
+        period_end = now + timedelta(days=days)
+        updated_rows = (
+            db.session.query(Subscription)
+            .filter(Subscription.id == sub_id, Subscription.status == "pending")
+            .update(
+                {
+                    Subscription.status: "active",
+                    Subscription.reconciled_at: now,
+                    Subscription.period_start: now,
+                    Subscription.period_end: period_end,
+                    Subscription.lipila_transaction_id: eff_tx_id,
+                    Subscription.is_sandbox_simulated: eff_sim,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.session.expire_all()
+            return db.session.get(Subscription, sub_id)
 
-        school = db.session.get(School, sub.school_id)
+        locked = db.session.query(Subscription).filter_by(id=sub_id).populate_existing().first()
+        school = (
+            db.session.query(School)
+            .filter_by(id=locked.school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
         if school:
-            school.plan = sub.plan
-            school.billing_cycle = sub.billing_cycle
-            school.lipila_subscription_ref = sub.lipila_reference_id
-            school.subscription_ends_at = sub.period_end
-        from utils import record_activity
+            school.plan = locked.plan
+            school.billing_cycle = locked.billing_cycle
+            school.lipila_subscription_ref = locked.lipila_reference_id
+            school.subscription_ends_at = period_end
         record_activity(
             "subscription",
             "subscription_confirmed",
-            f"Subscription payment confirmed for {sub.plan.title()} ({sub.billing_cycle}) — K{float(sub.amount or 0):.2f} ({sub.lipila_reference_id}).",
-            school_id=sub.school_id,
+            f"Subscription payment confirmed for {locked.plan.title()} ({locked.billing_cycle}) — K{float(locked.amount or 0):.2f} ({locked.lipila_reference_id}).",
+            school_id=locked.school_id,
             status="success",
             target_type="subscription",
-            target_id=sub.lipila_reference_id,
+            target_id=locked.lipila_reference_id,
             commit=False,
         )
         db.session.commit()
-        logger.info("Subscription activated ref=%s school_id=%s plan=%s", sub.lipila_reference_id, sub.school_id, sub.plan)
+        logger.info("Subscription activated ref=%s school_id=%s plan=%s", locked.lipila_reference_id, locked.school_id, locked.plan)
     elif new_status == "failed":
-        sub.status = "failed"
-        from utils import record_activity
+        updated_rows = (
+            db.session.query(Subscription)
+            .filter(Subscription.id == sub_id, Subscription.status == "pending")
+            .update(
+                {
+                    Subscription.status: "failed",
+                    Subscription.reconciled_at: now,
+                    Subscription.lipila_transaction_id: eff_tx_id,
+                    Subscription.is_sandbox_simulated: eff_sim,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.session.expire_all()
+            return db.session.get(Subscription, sub_id)
+
+        locked = db.session.query(Subscription).filter_by(id=sub_id).populate_existing().first()
         record_activity(
             "subscription",
             "subscription_failed",
-            f"Subscription payment failed for {sub.plan.title()} ({sub.billing_cycle}) — K{float(sub.amount or 0):.2f} ({sub.lipila_reference_id}).",
-            school_id=sub.school_id,
+            f"Subscription payment failed for {locked.plan.title()} ({locked.billing_cycle}) — K{float(locked.amount or 0):.2f} ({locked.lipila_reference_id}).",
+            school_id=locked.school_id,
             status="failed",
             target_type="subscription",
-            target_id=sub.lipila_reference_id,
+            target_id=locked.lipila_reference_id,
             commit=False,
         )
         db.session.commit()
-        logger.info("Subscription payment failed ref=%s school_id=%s", sub.lipila_reference_id, sub.school_id)
+        logger.info("Subscription payment failed ref=%s school_id=%s", locked.lipila_reference_id, locked.school_id)
 
-    return sub
+    return locked
 
 
 def _settle_fee_payment(payment: Payment, new_status: str, transaction_id: str = None, is_simulated: bool = False):
     """
-    Idempotently transition a student Fee Payment record to completed or failed.
-    Generates unique receipt reference (RCT-xxxxx) ONLY upon verified completion.
+    Atomically and idempotently transition a pending student Fee Payment record to completed or failed.
+    Locks and re-reads the row (`SELECT ... FOR UPDATE`) and executes an atomic conditional
+    `WHERE status = 'pending'` update so only one transaction can ever generate the receipt reference,
+    emit student/parent notifications, and log confirmation.
     """
-    if payment.status == "completed":
+    from models import Notification
+    from utils import record_activity
+
+    payment_id = payment.id if isinstance(payment, Payment) else int(payment)
+    locked = (
+        db.session.query(Payment)
+        .filter_by(id=payment_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if not locked:
         return payment
 
+    if locked.status == "completed":
+        if new_status == "failed":
+            logger.warning(
+                "Blocked attempt to downgrade completed fee payment ref=%s to failed.",
+                locked.lipila_reference_id,
+            )
+        return locked
+
+    if locked.status == "failed":
+        if new_status == "completed":
+            logger.warning(
+                "Guarded unexpected failed->completed transition for fee payment ref=%s tx_id=%s",
+                locked.lipila_reference_id,
+                transaction_id,
+            )
+            record_activity(
+                "payment",
+                "fee_payment_transition_blocked",
+                f"Blocked unexpected failed->completed transition for fee payment ({locked.lipila_reference_id}).",
+                school_id=locked.school_id,
+                status="warning",
+                target_type="payment",
+                target_id=locked.lipila_reference_id,
+                commit=True,
+            )
+        return locked
+
+    if locked.status != "pending":
+        return locked
+
     now = utc_now()
-    payment.reconciled_at = now
-    if transaction_id:
-        payment.lipila_transaction_id = transaction_id
-    if is_simulated:
-        payment.is_sandbox_simulated = True
+    eff_tx_id = transaction_id or locked.lipila_transaction_id
+    eff_sim = bool(is_simulated or locked.is_sandbox_simulated)
 
     if new_status == "completed":
-        payment.status = "completed"
-        payment.payment_date = now
-        if not payment.reference:
-            payment.reference = generate_unique_reference(payment.school_id)
-        if not payment.bank_reference:
-            payment.bank_reference = transaction_id or payment.lipila_reference_id
+        receipt_ref = locked.reference or generate_unique_reference(locked.school_id)
+        bank_ref = locked.bank_reference or transaction_id or locked.lipila_reference_id
+        updated_rows = (
+            db.session.query(Payment)
+            .filter(Payment.id == payment_id, Payment.status == "pending")
+            .update(
+                {
+                    Payment.status: "completed",
+                    Payment.reconciled_at: now,
+                    Payment.payment_date: now,
+                    Payment.reference: receipt_ref,
+                    Payment.bank_reference: bank_ref,
+                    Payment.lipila_transaction_id: eff_tx_id,
+                    Payment.is_sandbox_simulated: eff_sim,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.session.expire_all()
+            return db.session.get(Payment, payment_id)
 
-        # Notify student user if account exists
-        student = Student.query.filter_by(id=payment.student_id, school_id=payment.school_id).first()
-        if student:
-            stu_user = User.query.filter_by(
-                school_id=payment.school_id, username=student.admission_no
+        locked = db.session.query(Payment).filter_by(id=payment_id).populate_existing().first()
+
+        def _notify_fee_once(uid: int | None, msg: str):
+            if not uid or not msg:
+                return
+            existing = Notification.query.filter_by(
+                school_id=locked.school_id,
+                user_id=uid,
+                type="fee",
+                message=msg,
             ).first()
-            if stu_user:
-                send_notification(
-                    stu_user.id,
-                    payment.school_id,
-                    f"Fee payment of K{payment.amount_paid:.2f} received (Receipt: {payment.reference}).",
-                    "fee",
+            if not existing:
+                send_notification(uid, locked.school_id, msg, "fee")
+
+        student = Student.query.filter_by(id=locked.student_id, school_id=locked.school_id).first()
+        if student:
+            stu_uid = student.user_id
+            if not stu_uid:
+                stu_user = User.query.filter_by(
+                    school_id=locked.school_id, username=student.admission_no
+                ).first()
+                if stu_user:
+                    stu_uid = stu_user.id
+            if stu_uid:
+                _notify_fee_once(
+                    stu_uid,
+                    f"Fee payment of K{float(locked.amount_paid):.2f} received (Receipt: {locked.reference}).",
                 )
-        from utils import record_activity
-        adm_label = student.admission_no if student else f"ID:{payment.student_id}"
+
+            parent_user_ids: set[int] = set()
+            for lk in ParentStudent.query.filter_by(
+                school_id=locked.school_id, student_id=student.id
+            ).all():
+                if lk.parent and lk.parent.user_id:
+                    parent_user_ids.add(lk.parent.user_id)
+            if student.parent_id:
+                legacy_parent = Parent.query.filter_by(
+                    id=student.parent_id, school_id=locked.school_id
+                ).first()
+                if legacy_parent and legacy_parent.user_id:
+                    parent_user_ids.add(legacy_parent.user_id)
+
+            student_name = f"{student.first_name} {student.last_name}".strip()
+            parent_msg = (
+                f"Fee payment of K{float(locked.amount_paid):.2f} confirmed for "
+                f"{student_name} (Receipt: {locked.reference})."
+            )
+            for p_uid in parent_user_ids:
+                _notify_fee_once(p_uid, parent_msg)
+
+        adm_label = student.admission_no if student else f"ID:{locked.student_id}"
         record_activity(
             "payment",
             "fee_payment_confirmed",
-            f"School fee payment confirmed ({adm_label}) — K{float(payment.amount_paid or 0):.2f} (Receipt: {payment.reference}).",
-            school_id=payment.school_id,
+            f"School fee payment confirmed ({adm_label}) — K{float(locked.amount_paid or 0):.2f} (Receipt: {locked.reference}).",
+            school_id=locked.school_id,
             status="success",
             target_type="payment",
-            target_id=payment.reference or payment.lipila_reference_id,
+            target_id=locked.reference or locked.lipila_reference_id,
             commit=False,
         )
         db.session.commit()
         logger.info(
             "Fee payment completed ref=%s receipt=%s student_id=%s amount=%.2f",
-            payment.lipila_reference_id,
-            payment.reference,
-            payment.student_id,
-            payment.amount_paid,
+            locked.lipila_reference_id,
+            locked.reference,
+            locked.student_id,
+            locked.amount_paid,
         )
     elif new_status == "failed":
-        payment.status = "failed"
-        from utils import record_activity
+        updated_rows = (
+            db.session.query(Payment)
+            .filter(Payment.id == payment_id, Payment.status == "pending")
+            .update(
+                {
+                    Payment.status: "failed",
+                    Payment.reconciled_at: now,
+                    Payment.lipila_transaction_id: eff_tx_id,
+                    Payment.is_sandbox_simulated: eff_sim,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.session.expire_all()
+            return db.session.get(Payment, payment_id)
+
+        locked = db.session.query(Payment).filter_by(id=payment_id).populate_existing().first()
         record_activity(
             "payment",
             "fee_payment_failed",
-            f"School fee payment failed — K{float(payment.amount_paid or 0):.2f} ({payment.lipila_reference_id}).",
-            school_id=payment.school_id,
+            f"School fee payment failed — K{float(locked.amount_paid or 0):.2f} ({locked.lipila_reference_id}).",
+            school_id=locked.school_id,
             status="failed",
             target_type="payment",
-            target_id=payment.lipila_reference_id,
+            target_id=locked.lipila_reference_id,
             commit=False,
         )
         db.session.commit()
-        logger.info("Fee payment failed ref=%s student_id=%s", payment.lipila_reference_id, payment.student_id)
+        logger.info("Fee payment failed ref=%s student_id=%s", locked.lipila_reference_id, locked.student_id)
 
-    return payment
+    return locked
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -367,13 +567,15 @@ def fee_checkout(student_id, term_id):
         phone_number = request.form.get("phone_number", "").strip()
 
         try:
-            amount = round(float(amount_raw), 2)
-        except (TypeError, ValueError):
-            flash("Please enter a valid payment amount.", "danger")
+            amount_dec = parse_zmw_amount(amount_raw, allow_zero=False)
+            amount = float(amount_dec)
+        except ValueError as exc:
+            flash(str(exc), "danger")
             return redirect(url_for("billing.fee_checkout", student_id=student.id, term_id=term.id))
 
-        if amount <= 0 or amount > balance:
-            flash(f"Amount must be between K1.00 and K{balance:.2f}.", "danger")
+        balance_dec = Decimal(str(balance)).quantize(Decimal("0.01"))
+        if amount_dec <= Decimal("0.00") or amount_dec > balance_dec:
+            flash(f"Amount must be between K0.01 and K{balance:.2f}.", "danger")
             return redirect(url_for("billing.fee_checkout", student_id=student.id, term_id=term.id))
 
         if payment_method not in ("mobile_money", "card"):
@@ -474,14 +676,29 @@ def _lookup_transaction(reference_id: str):
 
 
 def _verify_record_access(kind: str, record):
-    """Ensure the current user belongs to the same school as the transaction record."""
+    """Ensure the current user is strictly authorized to access this transaction record."""
     if current_user.is_superadmin:
         return
     school_id = get_current_school_id(required=True)
     if record.school_id != school_id:
         abort(403)
-    if kind == "fee" and current_user.role in ("student", "parent"):
-        _authorize_student_fee_access(record.student_id)
+    if kind == "subscription":
+        if current_user.role != "admin":
+            abort(403)
+        return
+    if kind == "fee":
+        if current_user.role == "admin":
+            return
+        if current_user.role in ("student", "parent"):
+            _authorize_student_fee_access(record.student_id)
+            return
+        abort(403)
+    abort(403)
+
+
+def _amounts_match_decimal(remote_amount, expected_amount) -> bool:
+    """Return True only when remote_amount is a valid <=2-decimal ZMW amount matching expected_amount to 0.01."""
+    return amounts_match_zmw(remote_amount, expected_amount)
 
 
 @billing.route("/status/<reference_id>")
@@ -489,7 +706,8 @@ def _verify_record_access(kind: str, record):
 def payment_status(reference_id):
     """
     Display transaction status. Never trusts query parameters to mark a payment as paid.
-    If pending and live Lipila credentials are configured, polls Lipila's status endpoint.
+    Performs remote Lipila status polling OUTSIDE any database transaction or row lock,
+    then re-locks and re-verifies state before atomic settlement.
     """
     kind, record = _lookup_transaction(reference_id)
     if not record:
@@ -497,26 +715,58 @@ def payment_status(reference_id):
     _verify_record_access(kind, record)
 
     client = LipilaClient()
-    if record.status == "pending" and not client.simulator_enabled and client.api_key:
+    should_poll = record.status == "pending" and not client.simulator_enabled and bool(client.api_key)
+    expected_amount = record.amount if kind == "subscription" else record.amount_paid
+    expected_currency = (record.currency or "ZMW").upper()
+
+    if should_poll:
+        # Release read transaction before outbound HTTP request
+        db.session.rollback()
+        status_info = None
         try:
             status_info = client.check_transaction_status(reference_id)
+        except LipilaError:
+            status_info = None
+
+        if status_info is not None:
             remote_status = status_info.get("status", "pending")
             remote_amount = status_info.get("amount")
-            expected_amount = record.amount if kind == "subscription" else record.amount_paid
+            remote_currency = (status_info.get("currency") or "").strip().upper()
 
-            if remote_status == "completed":
-                if remote_amount is None or abs(float(remote_amount) - float(expected_amount)) < 0.01:
-                    if kind == "subscription":
-                        _settle_subscription(record, "completed", status_info.get("transaction_id"))
-                    else:
-                        _settle_fee_payment(record, "completed", status_info.get("transaction_id"))
-            elif remote_status == "failed":
-                if kind == "subscription":
-                    _settle_subscription(record, "failed", status_info.get("transaction_id"))
-                else:
-                    _settle_fee_payment(record, "failed", status_info.get("transaction_id"))
-        except LipilaError:
-            pass
+            if remote_status in ("completed", "failed"):
+                if db.engine.dialect.name == "sqlite":
+                    db.session.execute(db.text("BEGIN IMMEDIATE"))
+                try:
+                    kind, record = _lookup_transaction(reference_id)
+                    if not record:
+                        db.session.rollback()
+                        abort(404)
+                    _verify_record_access(kind, record)
+                    expected_amount = record.amount if kind == "subscription" else record.amount_paid
+                    expected_currency = (record.currency or "ZMW").upper()
+
+                    if remote_status == "completed":
+                        currency_ok = (not remote_currency) or (remote_currency == expected_currency)
+                        if currency_ok and _amounts_match_decimal(remote_amount, expected_amount):
+                            if kind == "subscription":
+                                record = _settle_subscription(record, "completed", status_info.get("transaction_id"))
+                            else:
+                                record = _settle_fee_payment(record, "completed", status_info.get("transaction_id"))
+                        else:
+                            db.session.rollback()
+                    elif remote_status == "failed":
+                        if kind == "subscription":
+                            record = _settle_subscription(record, "failed", status_info.get("transaction_id"))
+                        else:
+                            record = _settle_fee_payment(record, "failed", status_info.get("transaction_id"))
+                except Exception:
+                    db.session.rollback()
+                    raise
+
+        kind, record = _lookup_transaction(reference_id)
+        if not record:
+            abort(404)
+        _verify_record_access(kind, record)
 
     return render_template(
         "billing/status.html",
@@ -530,7 +780,7 @@ def payment_status(reference_id):
 @billing.route("/reconcile/<reference_id>", methods=["POST"])
 @login_required
 def reconcile_status(reference_id):
-    """Explicit server-to-server status reconciliation with Lipila."""
+    """Explicit server-to-server status reconciliation with Lipila (no DB lock held across HTTP)."""
     kind, record = _lookup_transaction(reference_id)
     if not record:
         abort(404)
@@ -545,22 +795,61 @@ def reconcile_status(reference_id):
         flash("In Sandbox Simulator mode, use the Sandbox Simulator screen to complete or fail the test payment.", "info")
         return redirect(url_for("billing.sandbox_checkout", reference_id=reference_id))
 
+    # End read transaction before outbound HTTP request
+    db.session.rollback()
+
     try:
         status_info = client.check_transaction_status(reference_id)
-        remote_status = status_info.get("status", "pending")
-        remote_amount = status_info.get("amount")
+    except LipilaError as exc:
+        flash(str(exc), "warning")
+        return redirect(url_for("billing.payment_status", reference_id=reference_id))
+
+    remote_status = status_info.get("status", "pending")
+    remote_amount = status_info.get("amount")
+    remote_currency = (status_info.get("currency") or "").strip().upper()
+
+    if remote_status not in ("completed", "failed"):
+        flash("Payment is still pending confirmation. Please complete the prompt on your phone.", "warning")
+        return redirect(url_for("billing.payment_status", reference_id=reference_id))
+
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+    try:
+        kind, record = _lookup_transaction(reference_id)
+        if not record:
+            db.session.rollback()
+            abort(404)
+        _verify_record_access(kind, record)
+
+        if record.status in ("completed", "active"):
+            db.session.rollback()
+            flash("Payment is already confirmed.", "success")
+            return redirect(url_for("billing.payment_status", reference_id=reference_id))
+
         expected_amount = record.amount if kind == "subscription" else record.amount_paid
+        expected_currency = (record.currency or "ZMW").upper()
 
         if remote_status == "completed":
-            if remote_amount is not None and abs(float(remote_amount) - float(expected_amount)) >= 0.01:
-                flash("Payment amount mismatch detected during reconciliation.", "danger")
+            if remote_currency and remote_currency != expected_currency:
+                db.session.rollback()
+                flash("Payment currency mismatch detected during reconciliation.", "danger")
+                return redirect(url_for("billing.payment_status", reference_id=reference_id))
+            if not _amounts_match_decimal(remote_amount, expected_amount):
+                db.session.rollback()
+                flash("Payment amount missing or mismatched during reconciliation.", "danger")
                 return redirect(url_for("billing.payment_status", reference_id=reference_id))
 
+            prev_status = record.status
             if kind == "subscription":
-                _settle_subscription(record, "completed", status_info.get("transaction_id"))
+                record = _settle_subscription(record, "completed", status_info.get("transaction_id"))
+            else:
+                record = _settle_fee_payment(record, "completed", status_info.get("transaction_id"))
+
+            if prev_status == "failed" or record.status == "failed":
+                flash("Transaction was previously marked failed and requires manual review.", "danger")
+            elif kind == "subscription":
                 flash("Subscription payment verified and activated!", "success")
             else:
-                _settle_fee_payment(record, "completed", status_info.get("transaction_id"))
                 flash(f"Fee payment verified! Receipt {record.reference} generated.", "success")
         elif remote_status == "failed":
             if kind == "subscription":
@@ -568,10 +857,9 @@ def reconcile_status(reference_id):
             else:
                 _settle_fee_payment(record, "failed", status_info.get("transaction_id"))
             flash("Payment was declined or failed.", "danger")
-        else:
-            flash("Payment is still pending confirmation. Please complete the prompt on your phone.", "warning")
-    except LipilaError as exc:
-        flash(str(exc), "warning")
+    except Exception:
+        db.session.rollback()
+        raise
 
     return redirect(url_for("billing.payment_status", reference_id=reference_id))
 
@@ -581,7 +869,7 @@ def reconcile_status(reference_id):
 def sandbox_checkout(reference_id):
     """
     Development/Testing Sandbox Simulator.
-    Strictly disabled in production environments.
+    Strictly disabled in production environments and restricted to pending transactions.
     """
     client = LipilaClient()
     if current_app.config.get("IS_PRODUCTION") or not client.simulator_enabled:
@@ -593,21 +881,49 @@ def sandbox_checkout(reference_id):
     _verify_record_access(kind, record)
 
     if request.method == "POST":
-        action = request.form.get("action", "")
-        sim_tx_id = record.lipila_transaction_id or f"SIM-{reference_id}"
-        if action == "approve":
-            if kind == "subscription":
-                _settle_subscription(record, "completed", sim_tx_id, is_simulated=True)
-                flash("TEST MODE: Simulated subscription payment approved.", "success")
-            else:
-                _settle_fee_payment(record, "completed", sim_tx_id, is_simulated=True)
-                flash(f"TEST MODE: Simulated fee payment approved (Test Receipt: {record.reference}).", "success")
-        elif action == "decline":
-            if kind == "subscription":
-                _settle_subscription(record, "failed", sim_tx_id, is_simulated=True)
-            else:
-                _settle_fee_payment(record, "failed", sim_tx_id, is_simulated=True)
-            flash("TEST MODE: Simulated payment declined.", "warning")
+        action = (request.form.get("action") or "").strip().lower()
+        if action not in ("approve", "decline"):
+            flash("Invalid sandbox action.", "danger")
+            return redirect(url_for("billing.payment_status", reference_id=reference_id))
+
+        db.session.rollback()
+        if db.engine.dialect.name == "sqlite":
+            db.session.execute(db.text("BEGIN IMMEDIATE"))
+        try:
+            ModelCls = Subscription if kind == "subscription" else Payment
+            locked = (
+                db.session.query(ModelCls)
+                .filter_by(lipila_reference_id=reference_id)
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            if not locked:
+                db.session.rollback()
+                abort(404)
+            _verify_record_access(kind, locked)
+            if locked.status != "pending":
+                db.session.rollback()
+                flash(f"Sandbox action is only allowed for pending transactions (current status: {locked.status}).", "warning")
+                return redirect(url_for("billing.payment_status", reference_id=reference_id))
+
+            sim_tx_id = locked.lipila_transaction_id or f"SIM-{reference_id}"
+            if action == "approve":
+                if kind == "subscription":
+                    _settle_subscription(locked, "completed", sim_tx_id, is_simulated=True)
+                    flash("TEST MODE: Simulated subscription payment approved.", "success")
+                else:
+                    locked = _settle_fee_payment(locked, "completed", sim_tx_id, is_simulated=True)
+                    flash(f"TEST MODE: Simulated fee payment approved (Test Receipt: {locked.reference}).", "success")
+            elif action == "decline":
+                if kind == "subscription":
+                    _settle_subscription(locked, "failed", sim_tx_id, is_simulated=True)
+                else:
+                    _settle_fee_payment(locked, "failed", sim_tx_id, is_simulated=True)
+                flash("TEST MODE: Simulated payment declined.", "warning")
+        except Exception:
+            db.session.rollback()
+            raise
 
         return redirect(url_for("billing.payment_status", reference_id=reference_id))
 
@@ -662,8 +978,9 @@ def cancel():
 def webhook_lipila():
     """
     Asynchronous Lipila payment callback handler.
-    Verifies authenticity, validates amount/currency, and idempotently settles
-    subscriptions or school fee payments.
+    Verifies authenticity, locks the target row inside a DB transaction, validates
+    strict 2-decimal ZMW amount & currency, guards state transitions, and atomically
+    settles pending subscriptions or school fee payments.
     """
     client = LipilaClient()
     if not client.verify_webhook_request(request.data, request.headers):
@@ -681,37 +998,75 @@ def webhook_lipila():
     if not reference_id:
         return jsonify({"error": "Missing referenceId"}), 400
 
-    kind, record = _lookup_transaction(reference_id)
-    if not record:
-        logger.warning("Lipila webhook received for unknown referenceId=%s", reference_id)
-        return jsonify({"error": "Transaction reference not found"}), 404
-
-    # Idempotency check: if already completed/active, return 200 immediately
-    if record.status in ("completed", "active"):
-        return jsonify({"status": "already_processed", "referenceId": reference_id}), 200
-
     raw_status = str(
         payload.get("status")
         or payload.get("transactionStatus")
         or "pending"
     )
     norm_status = client._normalize_status(raw_status)
-    tx_id = payload.get("transactionId") or payload.get("id") or record.lipila_transaction_id
 
-    # Validate amount & currency against server-stored record
-    expected_amount = record.amount if kind == "subscription" else record.amount_paid
-    expected_currency = (record.currency or "ZMW").upper()
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
 
-    webhook_amount = payload.get("amount")
-    webhook_currency = (payload.get("currency") or expected_currency).upper()
+    try:
+        sub = (
+            db.session.query(Subscription)
+            .filter_by(lipila_reference_id=reference_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if sub:
+            kind, record = "subscription", sub
+        else:
+            pay = (
+                db.session.query(Payment)
+                .filter_by(lipila_reference_id=reference_id)
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            kind, record = ("fee", pay) if pay else (None, None)
 
-    if webhook_currency != expected_currency:
-        logger.error("Lipila webhook currency mismatch ref=%s got=%s expected=%s", reference_id, webhook_currency, expected_currency)
-        return jsonify({"error": "Currency mismatch"}), 400
+        if not record:
+            db.session.rollback()
+            logger.warning("Lipila webhook received for unknown referenceId=%s", reference_id)
+            return jsonify({"error": "Transaction reference not found"}), 404
 
-    if webhook_amount is not None:
-        try:
-            if abs(float(webhook_amount) - float(expected_amount)) >= 0.01:
+        # Idempotency check on locked row: completed/active records are immutable
+        if record.status in ("completed", "active"):
+            if norm_status == "failed":
+                logger.warning(
+                    "Ignored late failed webhook for already-completed %s ref=%s",
+                    kind,
+                    reference_id,
+                )
+            db.session.rollback()
+            return jsonify({"status": "already_processed", "referenceId": reference_id}), 200
+
+        tx_id = payload.get("transactionId") or payload.get("id") or record.lipila_transaction_id
+        expected_amount = record.amount if kind == "subscription" else record.amount_paid
+        expected_currency = (record.currency or "ZMW").upper()
+
+        webhook_amount = payload.get("amount")
+        webhook_currency = (payload.get("currency") or expected_currency).upper()
+
+        if webhook_currency != expected_currency:
+            db.session.rollback()
+            logger.error("Lipila webhook currency mismatch ref=%s got=%s expected=%s", reference_id, webhook_currency, expected_currency)
+            return jsonify({"error": "Currency mismatch"}), 400
+
+        if norm_status == "completed":
+            if webhook_amount is None or isinstance(webhook_amount, bool) or str(webhook_amount).strip() == "":
+                db.session.rollback()
+                logger.error(
+                    "Lipila webhook missing amount for completed settlement ref=%s",
+                    reference_id,
+                )
+                return jsonify({"error": "Missing payment amount"}), 400
+            if not _amounts_match_decimal(webhook_amount, expected_amount):
+                db.session.rollback()
                 logger.error(
                     "Lipila webhook amount mismatch ref=%s got=%s expected=%s",
                     reference_id,
@@ -719,18 +1074,47 @@ def webhook_lipila():
                     expected_amount,
                 )
                 return jsonify({"error": "Amount mismatch"}), 400
-        except (TypeError, ValueError):
-            return jsonify({"error": "Invalid amount"}), 400
+        elif webhook_amount is not None and str(webhook_amount).strip() != "":
+            if not _amounts_match_decimal(webhook_amount, expected_amount):
+                db.session.rollback()
+                logger.error(
+                    "Lipila webhook amount mismatch ref=%s got=%s expected=%s",
+                    reference_id,
+                    webhook_amount,
+                    expected_amount,
+                )
+                return jsonify({"error": "Amount mismatch"}), 400
 
-    if norm_status == "completed":
-        if kind == "subscription":
-            _settle_subscription(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
-        else:
-            _settle_fee_payment(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
-    elif norm_status == "failed":
-        if kind == "subscription":
-            _settle_subscription(record, "failed", tx_id, is_simulated=record.is_sandbox_simulated)
-        else:
-            _settle_fee_payment(record, "failed", tx_id, is_simulated=record.is_sandbox_simulated)
+        # Guard unexpected failed -> completed transitions (logged & audited, never overwritten)
+        if record.status == "failed":
+            if norm_status == "completed":
+                if kind == "subscription":
+                    _settle_subscription(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
+                else:
+                    _settle_fee_payment(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
+                return jsonify({
+                    "error": "Transaction was previously marked failed and cannot be settled automatically.",
+                    "status": "transition_blocked",
+                    "referenceId": reference_id,
+                }), 409
+            db.session.rollback()
+            return jsonify({"status": "already_failed", "referenceId": reference_id, "settledStatus": "failed"}), 200
 
-    return jsonify({"status": "ok", "referenceId": reference_id, "settledStatus": record.status}), 200
+        if norm_status == "completed":
+            if kind == "subscription":
+                record = _settle_subscription(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
+            else:
+                record = _settle_fee_payment(record, "completed", tx_id, is_simulated=record.is_sandbox_simulated)
+        elif norm_status == "failed":
+            if kind == "subscription":
+                record = _settle_subscription(record, "failed", tx_id, is_simulated=record.is_sandbox_simulated)
+            else:
+                record = _settle_fee_payment(record, "failed", tx_id, is_simulated=record.is_sandbox_simulated)
+        else:
+            db.session.rollback()
+            return jsonify({"status": "ok", "referenceId": reference_id, "settledStatus": record.status}), 200
+
+        return jsonify({"status": "ok", "referenceId": reference_id, "settledStatus": record.status}), 200
+    except Exception:
+        db.session.rollback()
+        raise

@@ -6,6 +6,7 @@ import random
 import datetime
 from flask import (
     Blueprint,
+    jsonify,
     render_template,
     request,
     redirect,
@@ -439,61 +440,21 @@ def set_fees():
     )
 
 
-# ── Pay Fees (Manual Admin Recording) ─────────────────────────────────────────
+# ── Pay Fees (Legacy Manual Admin Route — POST Retired in Phase 0011 Stage 1.2) ──
 @admin.route("/pay-fees/<int:student_id>", methods=["GET", "POST"])
 @login_required
 @admin_required
 def pay_fees(student_id):
     school_id = get_current_school_id()
     student = Student.query.filter_by(id=student_id, school_id=school_id).first_or_404()
-    terms   = Term.query.filter_by(school_id=school_id).all()
 
     if request.method == "POST":
-        term_id          = request.form.get("term_id")
-        amount           = request.form.get("amount")
-        bank_reference   = request.form.get("bank_reference", "").strip()
-        payment_date_str = request.form.get("payment_date")
+        return jsonify({
+            "error": "Legacy manual payment endpoint has been retired. Use POST /api/admin/manual-payment.",
+            "code": "LEGACY_ENDPOINT_RETIRED",
+        }), 410
 
-        if not all([term_id, amount, bank_reference, payment_date_str]):
-            flash("All fields are required", "danger")
-            return redirect(url_for("admin.pay_fees", student_id=student.id))
-
-        try:
-            term_id      = int(term_id)
-            amount       = float(amount)
-            if amount <= 0:
-                raise ValueError("Invalid amount")
-            payment_date = datetime.datetime.strptime(payment_date_str, "%Y-%m-%d")
-        except (ValueError, TypeError):
-            flash("Invalid input", "danger")
-            return redirect(url_for("admin.pay_fees", student_id=student.id))
-
-        term = Term.query.filter_by(id=term_id, school_id=school_id).first()
-        if not term:
-            abort(403)
-
-        if Payment.query.filter_by(school_id=school_id, bank_reference=bank_reference).first():
-            flash("This bank reference already exists", "danger")
-            return redirect(url_for("admin.pay_fees", student_id=student.id))
-
-        reference = generate_unique_reference(school_id)
-        payment = Payment(
-            school_id=school_id,
-            student_id=student.id,
-            term_id=term_id,
-            amount_paid=amount,
-            currency="ZMW",
-            reference=reference,
-            bank_reference=bank_reference,
-            payment_method="manual",
-            status="completed",
-            payment_date=payment_date,
-        )
-        db.session.add(payment)
-        db.session.commit()
-        flash("Payment recorded successfully!", "success")
-        return redirect(url_for("admin.receipt", payment_id=payment.id))
-
+    terms = Term.query.filter_by(school_id=school_id).all()
     return render_template("admin/pay_fees.html", student=student, terms=terms)
 
 

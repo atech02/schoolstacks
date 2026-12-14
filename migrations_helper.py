@@ -16,9 +16,22 @@ REQUIRED_COLUMNS = {
         ("last_activity_at", "TIMESTAMP"),
         ("suspended_at", "TIMESTAMP"),
         ("suspension_reason", "TEXT"),
+        ("currency", "VARCHAR(10) DEFAULT 'ZMW'"),
     ],
     "users": [
         ("last_login_at", "TIMESTAMP"),
+        ("must_change_password", "BOOLEAN DEFAULT FALSE"),
+        ("first_name", "VARCHAR(50)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("last_name", "VARCHAR(50)"),
+        ("phone", "VARCHAR(30)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
     ],
     "subscriptions": [
         ("lipila_reference_id", "VARCHAR(100)"),
@@ -44,15 +57,43 @@ REQUIRED_COLUMNS = {
     "teachers": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
         ("email", "VARCHAR(150)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
     ],
     "students": [
         ("status", "VARCHAR(30) DEFAULT 'active'"),
         ("phone", "VARCHAR(30)"),
+        ("middle_name", "VARCHAR(50)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
+    ],
+    "parents": [
+        ("middle_name", "VARCHAR(50)"),
+        ("dob", "DATE"),
+        ("gender", "VARCHAR(20)"),
+        ("street_address", "VARCHAR(255)"),
+        ("city", "VARCHAR(100)"),
+        ("country", "VARCHAR(100)"),
+        ("date_of_entry", "DATE"),
+        ("avatar_path", "VARCHAR(300)"),
+    ],
+    "parent_students": [
+        ("relationship_type", "VARCHAR(50)"),
     ],
     "classes": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
         ("grade_level", "VARCHAR(50)"),
         ("academic_year", "VARCHAR(50)"),
+        ("class_teacher_id", "INTEGER"),
     ],
     "subjects": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
@@ -77,31 +118,95 @@ REQUIRED_COLUMNS = {
     "attendance": [
         ("recorded_by_id", "INTEGER"),
         ("updated_at", "TIMESTAMP"),
+        ("remarks", "VARCHAR(255)"),
+    ],
+    "results": [
+        ("status", "VARCHAR(20) DEFAULT 'draft'"),
+        ("remarks", "VARCHAR(255)"),
+        ("created_at", "TIMESTAMP"),
+        ("updated_at", "TIMESTAMP"),
+    ],
+    "fee_structures": [
+        ("name", "VARCHAR(100)"),
+        ("category", "VARCHAR(50) DEFAULT 'Tuition'"),
+        ("description", "TEXT"),
+        ("due_date", "DATE"),
     ],
     "assignments": [
         ("assignment_date", "DATE"),
         ("attachment_path", "VARCHAR(300)"),
         ("attachment_name", "VARCHAR(255)"),
         ("attachment_type", "VARCHAR(100)"),
+        ("allow_resubmission", "BOOLEAN DEFAULT TRUE"),
+        ("allow_late_submission", "BOOLEAN DEFAULT TRUE"),
+        ("allow_zip", "BOOLEAN DEFAULT FALSE"),
+        ("max_marks", "FLOAT DEFAULT 100.0"),
+        ("max_file_size_mb", "INTEGER DEFAULT 15"),
+        ("max_attachments", "INTEGER DEFAULT 5"),
+    ],
+    "submissions": [
+        ("file_name", "VARCHAR(255)"),
+        ("file_type", "VARCHAR(50)"),
+        ("file_size", "INTEGER"),
+        ("comment", "TEXT"),
+        ("status", "VARCHAR(30) DEFAULT 'submitted'"),
+        ("is_late", "BOOLEAN DEFAULT FALSE"),
+        ("version_number", "INTEGER DEFAULT 1"),
+        ("is_latest", "BOOLEAN DEFAULT TRUE"),
+        ("allow_resubmit", "BOOLEAN DEFAULT FALSE"),
+        ("graded_at", "TIMESTAMP"),
+        ("graded_by_user_id", "INTEGER"),
+        ("returned_at", "TIMESTAMP"),
+        ("receipt_code", "VARCHAR(64)"),
     ],
     "materials": [
         ("term_id", "INTEGER"),
         ("is_archived", "BOOLEAN DEFAULT FALSE"),
         ("file_size", "INTEGER"),
     ],
+    "sms_settings": [
+        ("provider", "VARCHAR(50) DEFAULT 'easysendsms'"),
+    ],
+    "sms_messages": [
+        ("provider", "VARCHAR(50) DEFAULT 'easysendsms'"),
+    ],
 }
 
 
 def ensure_schema_columns(db):
-    """Add missing columns to existing tables safely without destructive operations."""
-    inspector = inspect(db.engine)
-    existing_tables = set(inspector.get_table_names())
+    """Add missing tables/columns to existing databases safely without destructive operations."""
+    try:
+        from models import AttendanceSession, CalendarEvent, ClassroomNote, SubmissionAttachment
+        db.Model.metadata.create_all(
+            db.engine,
+            tables=[
+                AttendanceSession.__table__,
+                ClassroomNote.__table__,
+                SubmissionAttachment.__table__,
+                CalendarEvent.__table__,
+            ],
+            checkfirst=True,
+        )
+    except Exception as exc:
+        logger.warning("Could not ensure new Phase 3/9/10 tables: %s", exc)
+
+    try:
+        inspector = inspect(db.engine)
+        existing_tables = set(inspector.get_table_names())
+    except Exception as exc:
+        logger.error("Could not inspect database tables during schema verification: %s", exc)
+        return
 
     for table_name, columns in REQUIRED_COLUMNS.items():
         if table_name not in existing_tables:
             continue
 
-        existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+        try:
+            existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+        except Exception as exc:
+            logger.warning("Could not inspect columns for table %s: %s", table_name, exc)
+            continue
+
         for col_name, col_type in columns:
             if col_name not in existing_cols:
                 stmt = f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
@@ -109,6 +214,7 @@ def ensure_schema_columns(db):
                     db.session.execute(text(stmt))
                     db.session.commit()
                     logger.info("Added missing column %s.%s", table_name, col_name)
+                    existing_cols.add(col_name)
                 except Exception as exc:
                     db.session.rollback()
                     logger.warning("Could not add column %s.%s: %s", table_name, col_name, exc)
@@ -121,3 +227,24 @@ def ensure_schema_columns(db):
         except Exception as exc:
             db.session.rollback()
             logger.debug("Could not backfill exam start/end dates: %s", exc)
+
+    # Safe backfill for school currency
+    if "schools" in existing_tables:
+        try:
+            db.session.execute(text("UPDATE schools SET currency = 'ZMW' WHERE currency IS NULL"))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.debug("Could not backfill school currency: %s", exc)
+
+    # Safe backfill for historical results (preserve legacy results as published)
+    if "results" in existing_tables:
+        try:
+            db.session.execute(text("UPDATE results SET status = 'published' WHERE status IS NULL"))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.debug("Could not backfill result status: %s", exc)
+
+    # NOTE: Do NOT modify or overwrite alembic_version during application startup.
+    # Alembic revision state is managed exclusively by `flask db upgrade`.

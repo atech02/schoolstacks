@@ -10,12 +10,25 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 def _get_database_url():
     db_url = os.environ.get("DATABASE_URL", "").strip()
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
     if not db_url:
-        instance_dir = os.path.join(BASE_DIR, "instance")
-        os.makedirs(instance_dir, exist_ok=True)
-        db_url = f"sqlite:///{os.path.join(instance_dir, 'edumanage.db')}"
+        if os.environ.get("VERCEL"):
+            instance_dir = "/tmp"
+        else:
+            instance_dir = os.path.join(BASE_DIR, "instance")
+            try:
+                os.makedirs(instance_dir, exist_ok=True)
+            except OSError:
+                instance_dir = "/tmp"
+        return f"sqlite:///{os.path.join(instance_dir, 'edumanage.db')}"
+
+    # Normalize PostgreSQL dialect schemes to postgresql+psycopg:// for SQLAlchemy 2.x
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif db_url.startswith("postgresql+psycopg2://"):
+        db_url = db_url.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
+    elif db_url.startswith("postgresql://") and not db_url.startswith("postgresql+"):
+        db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
     return db_url
 
 
@@ -37,19 +50,39 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
+        "pool_recycle": 300,
     }
+    if SQLALCHEMY_DATABASE_URI.startswith("postgresql"):
+        SQLALCHEMY_ENGINE_OPTIONS["connect_args"] = {
+            "connect_timeout": 15,
+        }
 
     # ── Multi-tenant & Domain ──────────────────────────────────────
     BASE_DOMAIN = os.environ.get("BASE_DOMAIN", "localhost")
     APP_PROTOCOL = os.environ.get("APP_PROTOCOL", "https" if IS_PRODUCTION else "http")
     SUPERADMIN_EMAIL = os.environ.get("SUPERADMIN_EMAIL", "superadmin@edumanage.zm")
+    SUPERADMIN_RECOVERY_TOKEN = os.environ.get("SUPERADMIN_RECOVERY_TOKEN", "").strip()
+    CRON_SECRET = os.environ.get("CRON_SECRET", "").strip()
 
-    # ── Uploads ────────────────────────────────────────────────────
-    UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", os.path.join(BASE_DIR, "uploads", "materials"))
-    ASSIGNMENT_UPLOAD = os.environ.get("ASSIGNMENT_UPLOAD", os.path.join(BASE_DIR, "uploads", "assignments"))
-    ANNOUNCEMENT_UPLOAD = os.environ.get("ANNOUNCEMENT_UPLOAD", os.path.join(BASE_DIR, "uploads", "announcements"))
+    # ── Uploads & Persistent Private Object Storage (Vercel Blob) ──
+    BLOB_READ_WRITE_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+    BLOB_STORE_ID = os.environ.get("BLOB_STORE_ID", "").strip()
+    VERCEL_BLOB_API_URL = os.environ.get("VERCEL_BLOB_API_URL", "https://vercel.com/api/blob").strip()
+    _upload_base = "/tmp/uploads" if os.environ.get("VERCEL") else os.path.join(BASE_DIR, "uploads")
+    UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", os.path.join(_upload_base, "materials"))
+    ASSIGNMENT_UPLOAD = os.environ.get("ASSIGNMENT_UPLOAD", os.path.join(_upload_base, "assignments"))
+    ANNOUNCEMENT_UPLOAD = os.environ.get("ANNOUNCEMENT_UPLOAD", os.path.join(_upload_base, "announcements"))
+    CLASSROOM_NOTES_UPLOAD = os.environ.get("CLASSROOM_NOTES_UPLOAD", os.path.join(_upload_base, "classroom_notes"))
+    SUBMISSION_UPLOAD = os.environ.get("SUBMISSION_UPLOAD", os.path.join(_upload_base, "submissions"))
+    AVATAR_UPLOAD = os.environ.get("AVATAR_UPLOAD", os.path.join(_upload_base, "avatars"))
     MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16 MB
-    ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "txt", "png", "jpg", "jpeg"}
+    ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "txt", "png", "jpg", "jpeg", "webp"}
+    SUBMISSION_ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png"}
+    SUBMISSION_ALLOW_ZIP = os.environ.get("SUBMISSION_ALLOW_ZIP", "0") == "1"
+    SUBMISSION_MAX_BYTES = int(os.environ.get("SUBMISSION_MAX_BYTES", str(15 * 1024 * 1024)))
+    SUBMISSION_MAX_TOTAL_BYTES = int(os.environ.get("SUBMISSION_MAX_TOTAL_BYTES", str(25 * 1024 * 1024)))
+    AVATAR_ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
+    AVATAR_MAX_BYTES = 2 * 1024 * 1024  # 2 MB
 
     # ── Mail ───────────────────────────────────────────────────────
     MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com")

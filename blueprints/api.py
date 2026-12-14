@@ -3,13 +3,18 @@ blueprints/api.py — Comprehensive JSON API layer for the React + TypeScript fr
 Preserves all Flask business logic, SQLAlchemy models, multi-tenant school isolation,
 role/ownership authorization, and Lipila payment workflows.
 """
+import hashlib
+import hmac
+import json
 import os
 import random
+import secrets
 import datetime
-from flask import Blueprint, jsonify, request, current_app, session, g, abort, send_file
+from flask import Blueprint, jsonify, request, current_app, session, g, abort, send_file, Response
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import generate_csrf
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
@@ -25,32 +30,61 @@ from models import (
     SchoolClass,
     Subject,
     TeacherAssignment,
+    AcademicYear,
     Term,
     Exam,
     Result,
     FeeStructure,
     Payment,
     Attendance,
+    AttendanceSession,
+    SubjectAttendance,
+    ClassroomNote,
     Timetable,
     Announcement,
     Notification,
     Material,
     Assignment,
+    CalendarEvent,
     Submission,
+    SubmissionAttachment,
     ActivityLog,
+    ClassTeacherAllocation,
+    SubstituteAllocation,
+    SMSSettings,
+    SMSMessage,
+    SMSDeliveryEvent,
+    ParentCommunicationLog,
+    AbsenteeismIntervention,
     utc_now,
 )
 from utils import (
     get_current_school_id,
     calculate_balance,
     calculate_grade,
+    parse_zmw_amount,
+    amounts_match_zmw,
     send_notification,
     generate_unique_reference,
     allowed_file,
     check_plan_limit,
     record_activity,
+    find_user_for_login,
+    handle_superadmin_recovery,
 )
 from services.lipila import LipilaClient, LipilaError, normalize_zambia_phone
+from services import storage_service
+from services.sms_service import (
+    send_school_sms,
+    send_sms,
+    send_test_sms,
+    normalise_phone_number,
+    normalize_phone_number,
+    EasySendSMSClient,
+    get_sms_balance,
+    process_delivery_report,
+    SMSToClient,
+)
 from blueprints.billing import (
     _authorize_student_fee_access,
     _settle_subscription,
@@ -112,6 +146,7 @@ def _serialize_school(school: School | None):
         "address": school.address,
         "plan": school.plan,
         "billing_cycle": school.billing_cycle,
+        "currency": getattr(school, "currency", "ZMW") or "ZMW",
         "is_active": school.is_active,
         "on_trial": school.is_on_trial(),
         "subscription_active": school.subscription_active(),
@@ -120,18 +155,289 @@ def _serialize_school(school: School | None):
     }
 
 
+def _get_record_user(rec) -> User | None:
+    if not rec:
+        return None
+    uid = getattr(rec, "user_id", None)
+    if uid:
+        return db.session.get(User, uid)
+    return getattr(rec, "user", None)
+
+
+def _record_avatar_path(rec) -> str | None:
+    if not rec:
+        return None
+    if getattr(rec, "avatar_path", None):
+        return rec.avatar_path
+    u = _get_record_user(rec)
+    return getattr(u, "avatar_path", None) if u else None
+
+
+def _record_user_email(rec) -> str:
+    if not rec:
+        return ""
+    if getattr(rec, "email", None):
+        return rec.email
+    u = _get_record_user(rec)
+    return (u.email or "") if u else ""
+
+
+def _avatar_url_for(target_type: str, target_id: int | None, avatar_path: str | None) -> str | None:
+    if not target_id or not avatar_path:
+        return None
+    ver = hashlib.sha1(str(avatar_path).encode("utf-8")).hexdigest()[:10]
+    return f"/api/avatars/{target_type}/{int(target_id)}?v={ver}"
+
+
+def _parse_optional_date(val, field_label: str = "Date", *, disallow_future: bool = False) -> datetime.date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime.date) and not isinstance(val, datetime.datetime):
+        parsed = val
+    else:
+        s = str(val).strip()
+        if not s:
+            return None
+        try:
+            parsed = datetime.datetime.strptime(s[:10], "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_label} format (expected YYYY-MM-DD).") from exc
+    if disallow_future and parsed > datetime.date.today():
+        raise ValueError(f"{field_label} cannot be in the future.")
+    return parsed
+
+
+def _compose_legacy_address(street_address: str | None, city: str | None, country: str | None, fallback: str | None = None) -> str | None:
+    parts = [p.strip() for p in (street_address, city, country) if p and p.strip()]
+    if parts:
+        return ", ".join(parts)
+    return (fallback or "").strip() or None
+
+
+def _extract_personal_fields(data, *, existing=None, max_gender_len: int = 20) -> dict:
+    """
+    Parse and validate optional unified personal fields from a JSON/form payload.
+    If a key is omitted (`None`), preserves `existing`'s value; if explicitly empty `""`, clears optional fields.
+    """
+    def _str_field(key: str, max_len: int) -> str | None:
+        if key not in data:
+            return getattr(existing, key, None) if existing is not None else None
+        raw = (data.get(key) or "").strip()
+        if not raw:
+            return None
+        if len(raw) > max_len:
+            raise ValueError(f"{key.replace('_', ' ').title()} must be {max_len} characters or fewer.")
+        return raw
+
+    if "dob" in data:
+        dob = _parse_optional_date(data.get("dob"), "Date of birth", disallow_future=True)
+    else:
+        dob = getattr(existing, "dob", None) if existing is not None else None
+
+    if "date_of_entry" in data:
+        date_of_entry = _parse_optional_date(data.get("date_of_entry"), "Date of entry", disallow_future=False)
+    else:
+        date_of_entry = getattr(existing, "date_of_entry", None) if existing is not None else None
+
+    gender_val = _str_field("gender", max_gender_len)
+    allowed_genders = {"Female", "Male", "Other"}
+    if gender_val:
+        normalized_g = gender_val.strip().capitalize()
+        if normalized_g not in allowed_genders:
+            raise ValueError("Gender must be Female, Male, or Other.")
+        gender_val = normalized_g
+
+    return {
+        "middle_name": _str_field("middle_name", 50),
+        "dob": dob,
+        "gender": gender_val,
+        "street_address": _str_field("street_address", 255),
+        "city": _str_field("city", 100),
+        "country": _str_field("country", 100),
+        "date_of_entry": date_of_entry,
+    }
+
+
+def _serialize_student_guardians(student: Student, school_id: int) -> list[dict]:
+    links = ParentStudent.query.filter_by(school_id=school_id, student_id=student.id).all()
+    seen_pids = set()
+    guardians = []
+    for lk in links:
+        p = lk.parent
+        if not p or p.school_id != school_id or p.id in seen_pids:
+            continue
+        seen_pids.add(p.id)
+        av_path = p.avatar_path or (p.user.avatar_path if p.user else None)
+        guardians.append({
+            "id": p.id,
+            "first_name": p.first_name,
+            "middle_name": p.middle_name or "",
+            "last_name": p.last_name,
+            "full_name": p.full_name,
+            "phone": p.phone or "",
+            "email": p.email or "",
+            "username": p.user.username if p.user else "",
+            "relationship_type": lk.relationship_type or "Parent / Guardian",
+            "avatar_url": _avatar_url_for("parent", p.id, av_path),
+        })
+
+    # Legacy fallback if student.parent_id was set without a ParentStudent link
+    if student.parent_id and student.parent_id not in seen_pids:
+        p = Parent.query.filter_by(id=student.parent_id, school_id=school_id).first()
+        if p:
+            av_path = p.avatar_path or (p.user.avatar_path if p.user else None)
+            guardians.append({
+                "id": p.id,
+                "first_name": p.first_name,
+                "middle_name": p.middle_name or "",
+                "last_name": p.last_name,
+                "full_name": p.full_name,
+                "phone": p.phone or "",
+                "email": p.email or "",
+                "username": p.user.username if p.user else "",
+                "relationship_type": "Parent / Guardian",
+                "avatar_url": _avatar_url_for("parent", p.id, av_path),
+            })
+    return guardians
+
+
 def _serialize_user(user: User | None):
     if not user or not user.is_authenticated:
         return None
+    first_name = getattr(user, "first_name", None) or ""
+    middle_name = getattr(user, "middle_name", None) or ""
+    last_name = getattr(user, "last_name", None) or ""
+    full_name = " ".join(p for p in (first_name, middle_name, last_name) if p).strip() or user.username
+    identifier = user.username
+    phone = getattr(user, "phone", None)
+    dob = user.dob.isoformat() if getattr(user, "dob", None) else None
+    gender = getattr(user, "gender", None) or ""
+    street_address = getattr(user, "street_address", None) or ""
+    city = getattr(user, "city", None) or ""
+    country = getattr(user, "country", None) or ""
+    date_of_entry = user.date_of_entry.isoformat() if getattr(user, "date_of_entry", None) else None
+    avatar_path = getattr(user, "avatar_path", None)
+    avatar_url = _avatar_url_for("user", user.id, avatar_path)
+    account_status = "active"
+    school_name = None
+
+    if user.school_id:
+        sch = db.session.get(School, user.school_id)
+        if sch:
+            school_name = sch.name
+
+    if user.role == "teacher" and user.school_id:
+        t = Teacher.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+        if t:
+            first_name = t.first_name or first_name
+            middle_name = t.middle_name or middle_name
+            last_name = t.last_name or last_name
+            full_name = t.full_name or user.username
+            identifier = t.staff_no or user.username
+            phone = t.phone or phone
+            dob = t.dob.isoformat() if t.dob else dob
+            gender = t.gender or gender
+            street_address = t.street_address or street_address
+            city = t.city or city
+            country = t.country or country
+            date_of_entry = (t.date_of_entry or t.hire_date).isoformat() if (t.date_of_entry or t.hire_date) else date_of_entry
+            av = t.avatar_path or avatar_path
+            avatar_url = _avatar_url_for("teacher", t.id, av)
+            avatar_path = av
+            account_status = "active" if t.is_active else "inactive"
+    elif user.role == "student" and user.school_id:
+        s = _resolve_current_student(user.school_id, user_obj=user)
+        if s:
+            first_name = s.first_name or first_name
+            middle_name = s.middle_name or middle_name
+            last_name = s.last_name or last_name
+            full_name = s.full_name or user.username
+            identifier = s.admission_no or user.username
+            phone = s.phone or phone
+            dob = s.dob.isoformat() if s.dob else dob
+            gender = s.gender or gender
+            street_address = s.street_address or street_address
+            city = s.city or city
+            country = s.country or country
+            date_of_entry = s.date_of_entry.isoformat() if s.date_of_entry else date_of_entry
+            av = s.avatar_path or avatar_path
+            avatar_url = _avatar_url_for("student", s.id, av)
+            avatar_path = av
+            account_status = s.status or "active"
+    elif user.role == "parent" and user.school_id:
+        p = Parent.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+        if p:
+            first_name = p.first_name or first_name
+            middle_name = p.middle_name or middle_name
+            last_name = p.last_name or last_name
+            full_name = p.full_name or user.username
+            phone = p.phone or phone
+            dob = p.dob.isoformat() if p.dob else dob
+            gender = p.gender or gender
+            street_address = p.street_address or street_address
+            city = p.city or city
+            country = p.country or country
+            date_of_entry = p.date_of_entry.isoformat() if p.date_of_entry else date_of_entry
+            av = p.avatar_path or avatar_path
+            avatar_url = _avatar_url_for("parent", p.id, av)
+            avatar_path = av
+    elif user.role == "superadmin":
+        full_name = " ".join(p for p in (first_name, middle_name, last_name) if p).strip() or "Platform Superadmin"
+        school_name = "SchoolStacks Platform"
+    elif user.role == "admin":
+        full_name = " ".join(p for p in (first_name, middle_name, last_name) if p).strip() or user.username
+
     return {
         "id": user.id,
         "username": user.username,
+        "first_name": first_name,
+        "middle_name": middle_name,
+        "last_name": last_name,
+        "full_name": full_name,
+        "identifier": identifier,
         "email": user.email,
+        "phone": phone,
+        "dob": dob,
+        "gender": gender,
+        "street_address": street_address,
+        "city": city,
+        "country": country,
+        "date_of_entry": date_of_entry,
+        "has_avatar": bool(avatar_path),
+        "avatar_url": avatar_url,
         "role": user.role,
         "school_id": user.school_id,
+        "school_name": school_name,
         "student_id": user.student_id,
+        "account_status": account_status,
         "is_verified": user.is_verified,
+        "must_change_password": bool(getattr(user, "must_change_password", False)),
     }
+
+
+def _resolve_current_student(school_id: int, user_obj=None) -> Student | None:
+    """
+    Resolve the Student record linked to the authenticated student user.
+    Checks:
+      1. user.student_id (direct FK on User)
+      2. Student.user_id == user.id (direct FK on Student)
+      3. Case-insensitive Student.admission_no == user.username
+    Always scoped strictly to school_id for tenant isolation.
+    """
+    u = user_obj or current_user
+    if not u or not getattr(u, "is_authenticated", False):
+        return None
+    stu = None
+    if getattr(u, "student_id", None):
+        stu = Student.query.filter_by(id=u.student_id, school_id=school_id).first()
+    if not stu:
+        stu = Student.query.filter_by(school_id=school_id, user_id=u.id).first()
+    if not stu and getattr(u, "username", None):
+        stu = Student.query.filter(
+            Student.school_id == school_id,
+            func.lower(Student.admission_no) == u.username.strip().lower(),
+        ).first()
+    return stu
 
 
 def _require_role(*roles):
@@ -235,27 +541,17 @@ def api_login():
     if not username or not password:
         return jsonify({"error": "Username and password are required."}), 400
 
-    schools = School.query.filter_by(is_active=True).order_by(School.name.asc()).all()
     target_school = getattr(g, "school", None)
     if school_subdomain:
         target_school = School.query.filter_by(
             subdomain=school_subdomain
         ).first()
 
-    user = None
-    if target_school:
-        user = User.query.filter_by(
-            school_id=target_school.id, username=username
-        ).first()
-
-    if not user and username == "superadmin":
-        user = User.query.filter_by(username="superadmin", role="superadmin").first()
-
-    if not user and not target_school and len(schools) == 1:
-        target_school = schools[0]
-        user = User.query.filter_by(
-            school_id=target_school.id, username=username
-        ).first()
+    user = find_user_for_login(
+        identifier=username,
+        school_subdomain=school_subdomain,
+        target_school=target_school,
+    )
 
     if not user or not check_password_hash(user.password_hash, password):
         return jsonify({"error": "Invalid username, school selection, or password."}), 401
@@ -325,8 +621,17 @@ def api_change_password():
         return jsonify({"error": "New password must be at least 8 characters."}), 400
 
     current_user.set_password(new_pw)
+    current_user.must_change_password = False
     db.session.commit()
     return jsonify({"message": "Password changed successfully."})
+
+
+@api.route("/auth/superadmin/recover", methods=["POST"])
+def api_superadmin_recover():
+    data = request.get_json(silent=True) or (request.form.to_dict() if request.form else {})
+    header_token = request.headers.get("X-Recovery-Token")
+    result, code = handle_superadmin_recovery(data=data, header_token=header_token)
+    return jsonify(result), code
 
 
 @api.route("/onboarding/register", methods=["POST"])
@@ -460,10 +765,19 @@ def api_admin_overview():
     all_results = Result.query.filter_by(school_id=school_id).all()
     pass_count = sum(1 for r in all_results if r.marks >= 50)
     fail_count = sum(1 for r in all_results if r.marks < 50)
+    pending_results_count = sum(1 for r in all_results if getattr(r, "status", None) == "submitted")
 
     attendance_all = Attendance.query.filter_by(school_id=school_id).all()
-    present_count = sum(1 for a in attendance_all if a.status == "Present")
-    absent_count = sum(1 for a in attendance_all if a.status == "Absent")
+    present_count = sum(1 for a in attendance_all if a.status in ("Present", "Late"))
+    absent_count = sum(1 for a in attendance_all if a.status in ("Absent", "Sick", "Excused"))
+
+    # Today's attendance analytics & absent students list
+    today_date = datetime.date.today()
+    today_attendance = Attendance.query.filter_by(school_id=school_id, date=today_date).all()
+    today_present = sum(1 for a in today_attendance if a.status in ("Present", "Late"))
+    today_absent = sum(1 for a in today_attendance if a.status in ("Absent", "Sick", "Excused"))
+    today_marked = len(today_attendance)
+    today_rate = round((today_present / today_marked) * 100, 1) if today_marked > 0 else 0.0
 
     active_term = terms[0] if terms else None
     class_map = {c.id: c.name for c in classes}
@@ -472,6 +786,44 @@ def api_admin_overview():
     teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
     student_map = {s.id: f"{s.first_name} {s.last_name} ({s.admission_no})" for s in students}
     parent_map = {p.id: p.phone for p in Parent.query.filter_by(school_id=school_id).all()}
+    student_lookup = {s.id: s for s in students}
+
+    absent_today_students = []
+    for a in today_attendance:
+        if a.status in ("Absent", "Sick", "Excused"):
+            s_obj = student_lookup.get(a.student_id)
+            if s_obj:
+                absent_today_students.append({
+                    "id": s_obj.id,
+                    "admission_no": s_obj.admission_no,
+                    "name": f"{s_obj.first_name} {s_obj.last_name}",
+                    "class_name": class_map.get(s_obj.class_id, "—"),
+                    "status": a.status,
+                    "remarks": getattr(a, "remarks", "") or "",
+                    "guardian_phone": parent_map.get(s_obj.parent_id, "No contact on file"),
+                })
+
+    # Outstanding fee balances for current active term
+    total_outstanding_zmw = 0.0
+    if active_term:
+        for s in students:
+            bal = calculate_balance(s.id, active_term.id, school_id)
+            if bal > 0:
+                total_outstanding_zmw += bal
+    total_outstanding_zmw = round(total_outstanding_zmw, 2)
+
+    current_school_rec = db.session.get(School, school_id)
+    school_profile = {
+        "id": current_school_rec.id,
+        "name": current_school_rec.name,
+        "subdomain": current_school_rec.subdomain,
+        "email": current_school_rec.email,
+        "phone": current_school_rec.phone or "",
+        "address": current_school_rec.address or "",
+        "logo_url": current_school_rec.logo_url or "",
+        "currency": getattr(current_school_rec, "currency", "ZMW") or "ZMW",
+        "plan": current_school_rec.plan,
+    }
 
     return jsonify({
         "metrics": {
@@ -481,11 +833,19 @@ def api_admin_overview():
             "total_classes": len(classes),
             "total_subjects": len(subjects),
             "total_collected_zmw": round(float(total_collected), 2),
+            "total_outstanding_zmw": total_outstanding_zmw,
             "pass_count": pass_count,
             "fail_count": fail_count,
             "present_count": present_count,
             "absent_count": absent_count,
+            "today_present": today_present,
+            "today_absent": today_absent,
+            "today_marked": today_marked,
+            "today_rate": today_rate,
+            "pending_results_count": pending_results_count,
         },
+        "absent_today": absent_today_students,
+        "school": school_profile,
         "classes": [
             {
                 "id": c.id,
@@ -537,13 +897,26 @@ def api_admin_overview():
                 "id": s.id,
                 "admission_no": s.admission_no,
                 "first_name": s.first_name,
+                "middle_name": s.middle_name or "",
                 "last_name": s.last_name,
-                "gender": s.gender,
+                "full_name": s.full_name,
+                "dob": s.dob.isoformat() if s.dob else "",
+                "gender": s.gender or "",
                 "phone": s.phone or "",
+                "email": _record_user_email(s),
+                "street_address": s.street_address or "",
+                "city": s.city or "",
+                "country": s.country or "",
+                "address": s.address or "",
+                "date_of_entry": s.date_of_entry.isoformat() if s.date_of_entry else "",
                 "status": s.status or "active",
                 "class_id": s.class_id,
                 "class_name": class_map.get(s.class_id, "Unassigned"),
+                "parent_id": s.parent_id,
                 "parent_phone": parent_map.get(s.parent_id, "") or "",
+                "guardians": _serialize_student_guardians(s, school_id),
+                "avatar_url": _avatar_url_for("student", s.id, _record_avatar_path(s)),
+                "has_avatar": bool(_record_avatar_path(s)),
                 "balance": calculate_balance(s.id, active_term.id, school_id) if active_term else 0.0,
             }
             for s in students
@@ -553,10 +926,21 @@ def api_admin_overview():
                 "id": t.id,
                 "staff_no": t.staff_no,
                 "first_name": t.first_name,
+                "middle_name": t.middle_name or "",
                 "last_name": t.last_name,
+                "full_name": t.full_name,
+                "dob": t.dob.isoformat() if t.dob else "",
+                "gender": t.gender or "",
                 "email": t.email or "",
                 "phone": t.phone or "",
+                "street_address": t.street_address or "",
+                "city": t.city or "",
+                "country": t.country or "",
+                "date_of_entry": (t.date_of_entry or t.hire_date).isoformat() if (t.date_of_entry or t.hire_date) else "",
+                "hire_date": t.hire_date.isoformat() if t.hire_date else "",
                 "subject_specialization": t.subject_specialization or "General",
+                "avatar_url": _avatar_url_for("teacher", t.id, _record_avatar_path(t)),
+                "has_avatar": bool(_record_avatar_path(t)),
                 "is_active": t.is_active if t.is_active is not None else True,
             }
             for t in teachers
@@ -569,6 +953,10 @@ def api_admin_overview():
                 "term_id": f.term_id,
                 "term_name": term_map.get(f.term_id, "—"),
                 "amount": f.amount,
+                "name": getattr(f, "name", None) or "Tuition Fee",
+                "category": getattr(f, "category", None) or "Tuition",
+                "description": getattr(f, "description", None) or "",
+                "due_date": f.due_date.isoformat() if getattr(f, "due_date", None) else None,
             }
             for f in fees
         ],
@@ -623,18 +1011,31 @@ def api_admin_overview():
             {
                 "id": p.id,
                 "first_name": p.first_name,
+                "middle_name": p.middle_name or "",
                 "last_name": p.last_name,
+                "full_name": p.full_name,
+                "dob": p.dob.isoformat() if p.dob else "",
+                "gender": p.gender or "",
                 "phone": p.phone or "",
                 "email": p.email or "",
+                "street_address": p.street_address or "",
+                "city": p.city or "",
+                "country": p.country or "",
                 "address": p.address or "",
+                "date_of_entry": p.date_of_entry.isoformat() if p.date_of_entry else "",
+                "avatar_url": _avatar_url_for("parent", p.id, p.avatar_path or (p.user.avatar_path if p.user else None)),
+                "has_avatar": bool(p.avatar_path or (p.user.avatar_path if p.user else None)),
                 "user_id": p.user_id,
                 "username": p.user.username if p.user else "",
                 "linked_students": [
                     {
                         "id": ps.student.id,
-                        "name": f"{ps.student.first_name} {ps.student.last_name}",
+                        "name": ps.student.full_name,
+                        "first_name": ps.student.first_name,
+                        "last_name": ps.student.last_name,
                         "admission_no": ps.student.admission_no,
                         "class_name": class_map.get(ps.student.class_id, "—"),
+                        "relationship_type": ps.relationship_type or "Parent / Guardian",
                     }
                     for ps in ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
                     if ps.student
@@ -643,6 +1044,150 @@ def api_admin_overview():
             for p in Parent.query.filter_by(school_id=school_id).all()
         ],
     })
+
+
+def _validate_and_prepare_inline_parent(new_parent_data: dict, school_id: int) -> dict:
+    """Validate an inline `new_parent` payload and guard against duplicate parent accounts in `school_id`."""
+    if not isinstance(new_parent_data, dict):
+        raise ValueError("Invalid new_parent payload.")
+
+    np_first = (new_parent_data.get("first_name") or "").strip()
+    np_last = (new_parent_data.get("last_name") or "").strip()
+    if not np_first or not np_last:
+        raise ValueError("Parent/guardian first name and last name are required when registering a new parent.")
+
+    np_personal = _extract_personal_fields(new_parent_data)
+
+    np_raw_phone = (new_parent_data.get("phone") or "").strip()
+    np_phone = None
+    if np_raw_phone:
+        np_phone = validate_and_normalize_phone(np_raw_phone, required=False) or None
+
+    np_email_raw = (new_parent_data.get("email") or "").strip()
+    np_email = np_email_raw.lower() if np_email_raw else None
+    if np_email and "@" not in np_email:
+        raise ValueError("Please enter a valid email address for the parent/guardian.")
+
+    if np_phone and Parent.query.filter_by(school_id=school_id, phone=np_phone).first():
+        raise ValueError(
+            "A parent/guardian with this phone number already exists in your school. Please select the existing parent."
+        )
+    if np_email and Parent.query.filter(Parent.school_id == school_id, func.lower(Parent.email) == np_email).first():
+        raise ValueError(
+            "A parent/guardian with this email address already exists in your school. Please select the existing parent."
+        )
+
+    np_username = (new_parent_data.get("username") or "").strip()
+    if np_username:
+        if User.query.filter_by(school_id=school_id, username=np_username).first():
+            raise ValueError(f"Parent username '{np_username}' is already taken in this school.")
+    else:
+        base_username = re.sub(r"[^a-z0-9_.\-]", "", (np_phone or f"{np_first.lower()}{np_last.lower()}")) or "parent"
+        np_username = base_username
+        suffix = 1
+        while User.query.filter_by(school_id=school_id, username=np_username).first():
+            np_username = f"{base_username}{suffix}"
+            suffix += 1
+
+    np_password = (new_parent_data.get("password") or "parent123").strip() or "parent123"
+    if len(np_password) < 6:
+        raise ValueError("Parent password must be at least 6 characters.")
+
+    np_rel = (new_parent_data.get("relationship_type") or "").strip()[:50] or None
+    np_address = _compose_legacy_address(
+        np_personal["street_address"],
+        np_personal["city"],
+        np_personal["country"],
+        new_parent_data.get("address"),
+    )
+
+    return {
+        "first_name": np_first,
+        "last_name": np_last,
+        "phone": np_phone,
+        "email": np_email,
+        "username": np_username,
+        "password": np_password,
+        "relationship_type": np_rel,
+        "address": np_address,
+        "personal": np_personal,
+    }
+
+
+def _create_inline_parent_records(prepared: dict, school_id: int) -> Parent:
+    p_personal = prepared["personal"]
+    p_user = User(
+        school_id=school_id,
+        username=prepared["username"],
+        role="parent",
+        email=prepared["email"],
+        first_name=prepared["first_name"],
+        middle_name=p_personal["middle_name"],
+        last_name=prepared["last_name"],
+        phone=prepared["phone"],
+        dob=p_personal["dob"],
+        gender=p_personal["gender"],
+        street_address=p_personal["street_address"],
+        city=p_personal["city"],
+        country=p_personal["country"],
+        date_of_entry=p_personal["date_of_entry"],
+        is_verified=True,
+    )
+    p_user.set_password(prepared["password"])
+    db.session.add(p_user)
+    db.session.flush()
+
+    parent_rec = Parent(
+        school_id=school_id,
+        user_id=p_user.id,
+        first_name=prepared["first_name"],
+        middle_name=p_personal["middle_name"],
+        last_name=prepared["last_name"],
+        dob=p_personal["dob"],
+        gender=p_personal["gender"],
+        phone=prepared["phone"],
+        email=prepared["email"],
+        street_address=p_personal["street_address"],
+        city=p_personal["city"],
+        country=p_personal["country"],
+        address=prepared["address"],
+        date_of_entry=p_personal["date_of_entry"],
+    )
+    db.session.add(parent_rec)
+    db.session.flush()
+    return parent_rec
+
+
+def _resolve_school_parents_list(raw_parent_ids, school_id: int) -> tuple[list[Parent] | None, tuple | None]:
+    """Resolve and tenant-verify a list of existing Parent IDs. Returns (parents_list, error_response)."""
+    if raw_parent_ids is None:
+        return None, None
+    if isinstance(raw_parent_ids, (int, str)):
+        raw_list = [raw_parent_ids] if str(raw_parent_ids).strip() else []
+    elif isinstance(raw_parent_ids, (list, tuple)):
+        raw_list = list(raw_parent_ids)
+    else:
+        return None, (jsonify({"error": "parent_ids must be a list of parent IDs."}), 400)
+
+    resolved: list[Parent] = []
+    seen = set()
+    for raw_pid in raw_list:
+        if raw_pid in (None, ""):
+            continue
+        try:
+            pid = int(raw_pid)
+        except (ValueError, TypeError):
+            return None, (jsonify({"error": "Invalid parent/guardian ID provided."}), 400)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        p_obj = db.session.get(Parent, pid)
+        if not p_obj:
+            return None, (jsonify({"error": f"Selected parent/guardian (ID {pid}) was not found."}), 404)
+        if p_obj.school_id != school_id:
+            return None, (jsonify({"error": "Selected parent/guardian does not belong to your school."}), 403)
+        resolved.append(p_obj)
+    return resolved, None
 
 
 @api.route("/admin/students", methods=["POST"])
@@ -662,11 +1207,22 @@ def api_admin_create_student():
     gender = (data.get("gender") or "").strip()
     class_id = data.get("class_id")
     raw_phone = data.get("phone")
+    email_raw = (data.get("email") or "").strip()
+    email = email_raw.lower() if email_raw else None
     parent_username = (data.get("parent_username") or "").strip()
     raw_parent_phone = data.get("parent_phone")
+    default_rel_type = (data.get("relationship_type") or "").strip()[:50] or None
 
     if not all([first_name, last_name, admission_no, gender, class_id]):
         return jsonify({"error": "First name, last name, admission number, gender, and class are required."}), 400
+
+    if email and "@" not in email:
+        return jsonify({"error": "Please enter a valid student email address."}), 400
+
+    try:
+        personal = _extract_personal_fields(data, max_gender_len=10)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
 
     phone = None
     if raw_phone:
@@ -693,13 +1249,45 @@ def api_admin_create_student():
     if Student.query.filter_by(school_id=school_id, admission_no=admission_no).first():
         return jsonify({"error": "Admission number already exists in your school."}), 400
 
+    if User.query.filter_by(school_id=school_id, username=admission_no).first():
+        return jsonify({"error": f"Username/admission number '{admission_no}' is already in use in your school."}), 400
+
+    raw_parent_ids = data.get("parent_ids")
+    if raw_parent_ids is None and data.get("parent_id") not in (None, ""):
+        raw_parent_ids = [data.get("parent_id")]
+    existing_parents, parent_err = _resolve_school_parents_list(raw_parent_ids, school_id)
+    if parent_err:
+        return parent_err
+
+    new_parent_payload = data.get("new_parent")
+    prepared_new_parent = None
+    if new_parent_payload:
+        try:
+            prepared_new_parent = _validate_and_prepare_inline_parent(new_parent_payload, school_id)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
+    composed_address = _compose_legacy_address(
+        personal["street_address"],
+        personal["city"],
+        personal["country"],
+        data.get("address"),
+    )
+
     student = Student(
         school_id=school_id,
         first_name=first_name,
+        middle_name=personal["middle_name"],
         last_name=last_name,
         admission_no=admission_no,
-        gender=gender,
+        dob=personal["dob"],
+        gender=personal["gender"] or gender,
         phone=phone or None,
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        address=composed_address,
+        date_of_entry=personal["date_of_entry"],
         status="active",
         class_id=class_id,
     )
@@ -709,6 +1297,17 @@ def api_admin_create_student():
     user = User(
         school_id=school_id,
         username=admission_no,
+        email=email,
+        first_name=first_name,
+        middle_name=personal["middle_name"],
+        last_name=last_name,
+        phone=phone or None,
+        dob=personal["dob"],
+        gender=personal["gender"] or gender,
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        date_of_entry=personal["date_of_entry"],
         role="student",
         student_id=student.id,
         password_hash=generate_password_hash("student123"),
@@ -718,7 +1317,46 @@ def api_admin_create_student():
     db.session.flush()
     student.user_id = user.id
 
-    if parent_username:
+    linked_parent_ids: list[int] = []
+    rel_map = data.get("guardian_relationships") if isinstance(data.get("guardian_relationships"), dict) else {}
+
+    if existing_parents:
+        for p_obj in existing_parents:
+            if p_obj.id in linked_parent_ids:
+                continue
+            rel_val = (rel_map.get(str(p_obj.id)) or default_rel_type or "").strip()[:50] or None
+            db.session.add(
+                ParentStudent(
+                    school_id=school_id,
+                    parent_id=p_obj.id,
+                    student_id=student.id,
+                    relationship_type=rel_val,
+                )
+            )
+            linked_parent_ids.append(p_obj.id)
+
+    created_parent_info = None
+    if prepared_new_parent:
+        new_p = _create_inline_parent_records(prepared_new_parent, school_id)
+        if new_p.id not in linked_parent_ids:
+            db.session.add(
+                ParentStudent(
+                    school_id=school_id,
+                    parent_id=new_p.id,
+                    student_id=student.id,
+                    relationship_type=prepared_new_parent["relationship_type"] or default_rel_type,
+                )
+            )
+            linked_parent_ids.append(new_p.id)
+        created_parent_info = {
+            "parent_id": new_p.id,
+            "username": prepared_new_parent["username"],
+            "full_name": new_p.full_name,
+        }
+
+    if linked_parent_ids:
+        student.parent_id = linked_parent_ids[0]
+    elif parent_username:
         parent_user = User.query.filter_by(
             school_id=school_id, username=parent_username, role="parent"
         ).first()
@@ -751,8 +1389,14 @@ def api_admin_create_student():
 
         student.parent_id = parent_rec.id
         db.session.add(
-            ParentStudent(school_id=school_id, parent_id=parent_rec.id, student_id=student.id)
+            ParentStudent(
+                school_id=school_id,
+                parent_id=parent_rec.id,
+                student_id=student.id,
+                relationship_type=default_rel_type,
+            )
         )
+        linked_parent_ids.append(parent_rec.id)
 
     record_activity(
         "student",
@@ -764,10 +1408,14 @@ def api_admin_create_student():
         commit=False,
     )
     db.session.commit()
-    return jsonify({
-        "message": f"Student {first_name} {last_name} ({admission_no}) registered! Default password: student123",
+    resp_payload = {
+        "message": f"Student {student.full_name} ({admission_no}) registered! Default password: student123",
         "student_id": student.id,
-    }), 201
+        "parent_ids": linked_parent_ids,
+    }
+    if created_parent_info:
+        resp_payload["created_parent"] = created_parent_info
+    return jsonify(resp_payload), 201
 
 
 @api.route("/admin/students/<int:student_id>", methods=["PUT"])
@@ -783,9 +1431,23 @@ def api_admin_update_student(student_id: int):
     first_name = (data.get("first_name") or student.first_name).strip()
     last_name = (data.get("last_name") or student.last_name).strip()
     admission_no = (data.get("admission_no") or student.admission_no).strip()
-    gender = (data.get("gender") or student.gender).strip()
+    gender = (data.get("gender") or student.gender or "").strip()
     status = (data.get("status") or student.status or "active").strip().lower()
     class_id_val = data.get("class_id")
+    default_rel_type = (data.get("relationship_type") or "").strip()[:50] or None
+
+    try:
+        personal = _extract_personal_fields(data, existing=student, max_gender_len=10)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    email_Provided = "email" in data
+    email_val = None
+    if email_Provided:
+        raw_em = (data.get("email") or "").strip()
+        email_val = raw_em.lower() if raw_em else None
+        if email_val and "@" not in email_val:
+            return jsonify({"error": "Please enter a valid student email address."}), 400
 
     raw_phone = data.get("phone")
     phone = student.phone
@@ -816,6 +1478,21 @@ def api_admin_update_student(student_id: int):
         if existing:
             return jsonify({"error": f"Admission number '{admission_no}' is already used by another student."}), 400
 
+    # Pre-validate guardian updates if provided
+    has_parent_ids_update = "parent_ids" in data
+    resolved_parents = None
+    if has_parent_ids_update:
+        resolved_parents, p_err = _resolve_school_parents_list(data.get("parent_ids"), school_id)
+        if p_err:
+            return p_err
+
+    prepared_new_parent = None
+    if data.get("new_parent"):
+        try:
+            prepared_new_parent = _validate_and_prepare_inline_parent(data.get("new_parent"), school_id)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
     # Handle class change / transfer
     old_class_name = student.school_class.name if student.school_class else "Unassigned"
     if class_id_val is not None:
@@ -839,35 +1516,99 @@ def api_admin_update_student(student_id: int):
             return jsonify({"error": "Invalid class selected."}), 400
 
     student.first_name = first_name
+    student.middle_name = personal["middle_name"]
     student.last_name = last_name
     student.admission_no = admission_no
-    student.gender = gender
+    student.dob = personal["dob"]
+    student.gender = personal["gender"] or gender or student.gender
     student.phone = phone or None
+    student.street_address = personal["street_address"]
+    student.city = personal["city"]
+    student.country = personal["country"]
+    student.address = _compose_legacy_address(
+        personal["street_address"],
+        personal["city"],
+        personal["country"],
+        data.get("address") if "address" in data else student.address,
+    )
+    student.date_of_entry = personal["date_of_entry"]
     student.status = status
 
-    # Update parent phone if provided
+    # Synchronize multi-guardian links if requested
+    if has_parent_ids_update or prepared_new_parent:
+        existing_links = ParentStudent.query.filter_by(school_id=school_id, student_id=student.id).all()
+        existing_by_pid = {lk.parent_id: lk for lk in existing_links}
+        rel_map = data.get("guardian_relationships") if isinstance(data.get("guardian_relationships"), dict) else {}
+
+        desired_pids: list[int] = (
+            [p.id for p in (resolved_parents or [])]
+            if has_parent_ids_update
+            else list(existing_by_pid.keys())
+        )
+
+        if prepared_new_parent:
+            new_p = _create_inline_parent_records(prepared_new_parent, school_id)
+            if new_p.id not in desired_pids:
+                desired_pids.append(new_p.id)
+            if prepared_new_parent["relationship_type"]:
+                rel_map[str(new_p.id)] = prepared_new_parent["relationship_type"]
+
+        for pid, lk in list(existing_by_pid.items()):
+            if pid not in desired_pids:
+                db.session.delete(lk)
+            elif str(pid) in rel_map:
+                lk.relationship_type = (rel_map[str(pid)] or "").strip()[:50] or lk.relationship_type
+
+        for pid in desired_pids:
+            if pid not in existing_by_pid:
+                rel_val = (rel_map.get(str(pid)) or default_rel_type or "").strip()[:50] or None
+                db.session.add(
+                    ParentStudent(
+                        school_id=school_id,
+                        parent_id=pid,
+                        student_id=student.id,
+                        relationship_type=rel_val,
+                    )
+                )
+
+        student.parent_id = desired_pids[0] if desired_pids else None
+
+    # Update parent phone if provided (legacy payload support)
     if parent_phone is not None and student.parent_id:
         parent = Parent.query.filter_by(id=student.parent_id, school_id=school_id).first()
         if parent:
             parent.phone = parent_phone or None
 
-    # Update linked User username if admission_no changed
+    # Mirror personal info & admission_no onto linked User
     if student.user_id:
         user = db.session.get(User, student.user_id)
-        if user and user.username != admission_no:
-            user.username = admission_no
+        if user:
+            if user.username != admission_no:
+                user.username = admission_no
+            if email_Provided:
+                user.email = email_val
+            user.first_name = student.first_name
+            user.middle_name = student.middle_name
+            user.last_name = student.last_name
+            user.phone = student.phone
+            user.dob = student.dob
+            user.gender = student.gender
+            user.street_address = student.street_address
+            user.city = student.city
+            user.country = student.country
+            user.date_of_entry = student.date_of_entry
 
     record_activity(
         "student",
         "student_updated",
-        f"Student record updated for {admission_no} ({first_name} {last_name}).",
+        f"Student record updated for {admission_no} ({student.full_name}).",
         school_id=school_id,
         target_type="student",
         target_id=admission_no,
         commit=False,
     )
     db.session.commit()
-    return jsonify({"message": f"Student '{first_name} {last_name}' updated successfully."})
+    return jsonify({"message": f"Student '{student.full_name}' updated successfully."})
 
 
 @api.route("/admin/students/<int:student_id>/status", methods=["POST"])
@@ -960,16 +1701,31 @@ def api_admin_create_teacher():
     first_name = (data.get("first_name") or "").strip()
     last_name = (data.get("last_name") or "").strip()
     raw_phone = (data.get("phone") or "").strip()
-    specialization = (data.get("subject_specialization") or "").strip()
-    email = (data.get("email") or "").strip()
+    specialization = (data.get("subject_specialization") or data.get("specialization") or "").strip()
+    email_raw = (data.get("email") or "").strip()
+    email = email_raw.lower() if email_raw else ""
 
     if not all([first_name, last_name, raw_phone]):
         return jsonify({"error": "First name, last name, and phone number are required."}), 400
+
+    if email and "@" not in email:
+        return jsonify({"error": "Please enter a valid teacher email address."}), 400
+
+    try:
+        personal = _extract_personal_fields(data)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
 
     try:
         phone = validate_and_normalize_phone(raw_phone, required=True)
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
+
+    if Teacher.query.filter_by(school_id=school_id, phone=phone).first():
+        return jsonify({"error": "A teacher with this phone number already exists in your school."}), 400
+
+    if email and Teacher.query.filter(Teacher.school_id == school_id, func.lower(Teacher.email) == email).first():
+        return jsonify({"error": "A teacher with this email address already exists in your school."}), 400
 
     staff_no = "ST" + str(random.randint(1000, 9999))
     while Teacher.query.filter_by(school_id=school_id, staff_no=staff_no).first():
@@ -979,6 +1735,16 @@ def api_admin_create_teacher():
         school_id=school_id,
         username=staff_no,
         email=email or None,
+        first_name=first_name,
+        middle_name=personal["middle_name"],
+        last_name=last_name,
+        phone=phone,
+        dob=personal["dob"],
+        gender=personal["gender"],
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        date_of_entry=personal["date_of_entry"],
         role="teacher",
         password_hash=generate_password_hash("teacher123"),
         is_verified=True,
@@ -990,9 +1756,17 @@ def api_admin_create_teacher():
         school_id=school_id,
         user_id=user.id,
         first_name=first_name,
+        middle_name=personal["middle_name"],
         last_name=last_name,
+        dob=personal["dob"],
+        gender=personal["gender"],
         phone=phone,
         email=email or None,
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        date_of_entry=personal["date_of_entry"],
+        hire_date=personal["date_of_entry"] or datetime.date.today(),
         subject_specialization=specialization or None,
         staff_no=staff_no,
         is_active=True,
@@ -1028,8 +1802,26 @@ def api_admin_update_teacher(teacher_id: int):
     data = request.get_json(silent=True) or request.form
     first_name = (data.get("first_name") or teacher.first_name).strip()
     last_name = (data.get("last_name") or teacher.last_name).strip()
-    specialization = (data.get("subject_specialization") or teacher.subject_specialization or "").strip()
-    email = (data.get("email") or teacher.email or "").strip()
+    specialization = (
+        data.get("subject_specialization")
+        if "subject_specialization" in data
+        else (data.get("specialization") if "specialization" in data else (teacher.subject_specialization or ""))
+    )
+    specialization = (specialization or "").strip()
+
+    if "email" in data:
+        email_raw = (data.get("email") or "").strip()
+        email = email_raw.lower() if email_raw else ""
+    else:
+        email = (teacher.email or "").strip().lower()
+
+    if email and "@" not in email:
+        return jsonify({"error": "Please enter a valid teacher email address."}), 400
+
+    try:
+        personal = _extract_personal_fields(data, existing=teacher)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
 
     raw_phone = data.get("phone")
     phone = teacher.phone
@@ -1042,28 +1834,57 @@ def api_admin_update_teacher(teacher_id: int):
     if not all([first_name, last_name, phone]):
         return jsonify({"error": "First name, last name, and phone number are required."}), 400
 
+    if Teacher.query.filter(Teacher.school_id == school_id, Teacher.phone == phone, Teacher.id != teacher.id).first():
+        return jsonify({"error": "Another teacher in your school already uses this phone number."}), 400
+
+    if email and Teacher.query.filter(
+        Teacher.school_id == school_id,
+        func.lower(Teacher.email) == email,
+        Teacher.id != teacher.id,
+    ).first():
+        return jsonify({"error": "Another teacher in your school already uses this email address."}), 400
+
     teacher.first_name = first_name
+    teacher.middle_name = personal["middle_name"]
     teacher.last_name = last_name
+    teacher.dob = personal["dob"]
+    teacher.gender = personal["gender"]
     teacher.phone = phone
     teacher.email = email or None
+    teacher.street_address = personal["street_address"]
+    teacher.city = personal["city"]
+    teacher.country = personal["country"]
+    teacher.date_of_entry = personal["date_of_entry"]
+    if personal["date_of_entry"]:
+        teacher.hire_date = personal["date_of_entry"]
     teacher.subject_specialization = specialization or None
 
     if teacher.user_id:
         user = db.session.get(User, teacher.user_id)
         if user:
             user.email = email or None
+            user.first_name = teacher.first_name
+            user.middle_name = teacher.middle_name
+            user.last_name = teacher.last_name
+            user.phone = teacher.phone
+            user.dob = teacher.dob
+            user.gender = teacher.gender
+            user.street_address = teacher.street_address
+            user.city = teacher.city
+            user.country = teacher.country
+            user.date_of_entry = teacher.date_of_entry
 
     record_activity(
         "staff",
         "teacher_updated",
-        f"Teacher record updated for {teacher.staff_no} ({first_name} {last_name}).",
+        f"Teacher record updated for {teacher.staff_no} ({teacher.full_name}).",
         school_id=school_id,
         target_type="teacher",
         target_id=teacher.staff_no,
         commit=False,
     )
     db.session.commit()
-    return jsonify({"message": f"Teacher {first_name} {last_name} ({teacher.staff_no}) updated successfully."})
+    return jsonify({"message": f"Teacher {teacher.full_name} ({teacher.staff_no}) updated successfully."})
 
 
 @api.route("/admin/teachers/<int:teacher_id>/toggle-status", methods=["POST"])
@@ -1110,36 +1931,99 @@ def api_admin_delete_teacher(teacher_id: int):
     school_id = get_current_school_id()
     teacher = Teacher.query.filter_by(id=teacher_id, school_id=school_id).first_or_404()
 
-    # Check dependencies
+    # Check dependencies across all related models
     tt_count = Timetable.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
     class_count = SchoolClass.query.filter_by(school_id=school_id, class_teacher_id=teacher.id).count()
+    allocation_count = ClassTeacherAllocation.query.filter(
+        (ClassTeacherAllocation.school_id == school_id) &
+        ((ClassTeacherAllocation.teacher_id == teacher.id) | (ClassTeacherAllocation.previous_teacher_id == teacher.id))
+    ).count()
+    substitute_count = SubstituteAllocation.query.filter(
+        (SubstituteAllocation.school_id == school_id) &
+        ((SubstituteAllocation.primary_teacher_id == teacher.id) | (SubstituteAllocation.substitute_teacher_id == teacher.id))
+    ).count()
+    assignment_count = Assignment.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
+    material_count = Material.query.filter_by(school_id=school_id, teacher_id=teacher.id).count()
+    attendance_count = Attendance.query.filter_by(school_id=school_id, recorded_by_id=teacher.id).count()
+    subj_attendance_count = SubjectAttendance.query.filter_by(school_id=school_id, recorded_by_id=teacher.user_id).count() if teacher.user_id else 0
 
-    if tt_count > 0 or class_count > 0:
+    blocking_reasons = []
+    if tt_count > 0:
+        blocking_reasons.append(f"{tt_count} timetable slot(s)")
+    if class_count > 0:
+        blocking_reasons.append(f"{class_count} class teacher role(s)")
+    if allocation_count > 0:
+        blocking_reasons.append(f"{allocation_count} class teacher allocation(s)")
+    if substitute_count > 0:
+        blocking_reasons.append(f"{substitute_count} substitute assignment(s)")
+    if assignment_count > 0:
+        blocking_reasons.append(f"{assignment_count} homework assignment(s)")
+    if material_count > 0:
+        blocking_reasons.append(f"{material_count} study material(s)")
+    if attendance_count > 0:
+        blocking_reasons.append(f"{attendance_count} attendance roll-call record(s)")
+    if subj_attendance_count > 0:
+        blocking_reasons.append(f"{subj_attendance_count} subject attendance record(s)")
+
+    if blocking_reasons:
         return jsonify({
+            "success": False,
             "error": (
-                f"Cannot delete teacher with existing records ({tt_count} timetable slot(s), "
-                f"{class_count} class teacher role(s)). Please deactivate the teacher instead to retain academic history."
-            )
+                f"Cannot permanently delete teacher with existing records ({', '.join(blocking_reasons)}). "
+                f"Please deactivate this teacher instead to retain academic audit trails and historical records."
+            ),
+            "code": "TEACHER_HAS_DEPENDENCIES",
+            "dependencies": {
+                "timetable": tt_count,
+                "classes": class_count,
+                "allocations": allocation_count,
+                "substitutes": substitute_count,
+                "assignments": assignment_count,
+                "materials": material_count,
+                "attendance": attendance_count,
+                "subject_attendance": subj_attendance_count,
+            },
+            "recommendation": "deactivate",
         }), 400
 
     staff_no = teacher.staff_no
     name = f"{teacher.first_name} {teacher.last_name}"
+    user_id = teacher.user_id
 
-    if teacher.user_id:
-        User.query.filter_by(id=teacher.user_id, school_id=school_id).delete()
+    try:
+        # Safely remove empty subject-teacher assignments before deleting teacher
+        TeacherAssignment.query.filter_by(school_id=school_id, teacher_id=teacher.id).delete(synchronize_session=False)
 
-    db.session.delete(teacher)
-    record_activity(
-        "staff",
-        "teacher_deleted",
-        f"Teacher record deleted ({staff_no}, {name}).",
-        school_id=school_id,
-        target_type="teacher",
-        target_id=staff_no,
-        commit=False,
-    )
-    db.session.commit()
-    return jsonify({"message": f"Teacher {name} ({staff_no}) deleted successfully."})
+        # Delete teacher record first to satisfy foreign key constraints referencing users.id
+        db.session.delete(teacher)
+        db.session.flush()
+
+        # If a linked user exists, remove user account afterwards
+        if user_id:
+            User.query.filter_by(id=user_id, school_id=school_id).delete(synchronize_session=False)
+
+        record_activity(
+            "staff",
+            "teacher_deleted",
+            f"Teacher record deleted ({staff_no}, {name}).",
+            school_id=school_id,
+            target_type="teacher",
+            target_id=staff_no,
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "success": True,
+            "message": f"Teacher {name} ({staff_no}) was deleted successfully.",
+        })
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Failed to delete teacher %s: %s", teacher_id, exc)
+        return jsonify({
+            "success": False,
+            "error": "Failed to delete teacher record due to a database constraint. Please deactivate the teacher instead.",
+            "code": "DATABASE_ERROR",
+        }), 500
 
 
 @api.route("/admin/classes", methods=["POST"])
@@ -1773,36 +2657,172 @@ def api_admin_set_fees():
         return err
     school_id = get_current_school_id()
     data = request.get_json(silent=True) or request.form
-    class_id = data.get("class_id")
+
     term_id = data.get("term_id")
     amount = data.get("amount")
+    scope = (data.get("scope") or data.get("assignment_scope") or "").strip().lower()
+    name = (data.get("name") or "Tuition Fee").strip()
+    category = (data.get("category") or "Tuition").strip()
+    description = (data.get("description") or "").strip() or None
+    due_date_str = (data.get("due_date") or "").strip()
 
     try:
-        class_id = int(class_id)
         term_id = int(term_id)
         amount = float(amount)
         if amount <= 0:
             raise ValueError
     except (ValueError, TypeError):
-        return jsonify({"error": "Valid class, term, and positive ZMW amount are required."}), 400
+        return jsonify({
+            "success": False,
+            "error": "A valid term and a positive fee amount are required.",
+            "code": "INVALID_FEE_AMOUNT"
+        }), 400
 
-    if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
-        return jsonify({"error": "Invalid class for your school."}), 403
-    if not Term.query.filter_by(id=term_id, school_id=school_id).first():
-        return jsonify({"error": "Invalid term for your school."}), 403
+    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
+    if not term:
+        return jsonify({
+            "success": False,
+            "error": "The selected academic term does not exist for your school.",
+            "code": "TERM_NOT_FOUND"
+        }), 404
 
-    existing = FeeStructure.query.filter_by(
-        school_id=school_id, class_id=class_id, term_id=term_id
-    ).first()
-    if existing:
-        existing.amount = amount
+    due_date = None
+    if due_date_str:
+        try:
+            due_date = datetime.datetime.strptime(due_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({
+                "success": False,
+                "error": "Invalid due date format. Expected YYYY-MM-DD.",
+                "code": "INVALID_DATE"
+            }), 400
+
+    # Determine target classes based on scope
+    target_classes = []
+    if scope == "all":
+        target_classes = SchoolClass.query.filter_by(school_id=school_id).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": "No classes exist in this school to assign fees to.",
+                "code": "NO_CLASSES_FOUND"
+            }), 400
+    elif scope == "grade":
+        grade_level = (data.get("grade_level") or "").strip()
+        if not grade_level:
+            return jsonify({
+                "success": False,
+                "error": "Please specify a grade level.",
+                "code": "MISSING_GRADE_LEVEL"
+            }), 400
+        target_classes = SchoolClass.query.filter(
+            SchoolClass.school_id == school_id,
+            func.lower(SchoolClass.grade_level) == grade_level.lower()
+        ).all()
+        if not target_classes:
+            # Fallback check if class name starts with or contains grade_level
+            target_classes = SchoolClass.query.filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.name.ilike(f"%{grade_level}%")
+            ).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": f"No classes found for grade '{grade_level}'.",
+                "code": "NO_CLASSES_FOR_GRADE"
+            }), 400
+    elif scope == "selected":
+        class_ids = data.get("class_ids") or []
+        if isinstance(class_ids, str):
+            class_ids = [int(x.strip()) for x in class_ids.split(",") if x.strip().isdigit()]
+        elif isinstance(class_ids, list):
+            try:
+                class_ids = [int(x) for x in class_ids]
+            except (ValueError, TypeError):
+                class_ids = []
+        if not class_ids:
+            return jsonify({
+                "success": False,
+                "error": "Please select at least one class.",
+                "code": "MISSING_SELECTED_CLASSES"
+            }), 400
+        target_classes = SchoolClass.query.filter(
+            SchoolClass.school_id == school_id,
+            SchoolClass.id.in_(class_ids)
+        ).all()
+        if not target_classes:
+            return jsonify({
+                "success": False,
+                "error": "None of the selected classes were found for your school.",
+                "code": "CLASSES_NOT_FOUND"
+            }), 400
+    else:
+        # Default or 'individual' scope
+        class_id = data.get("class_id")
+        try:
+            class_id = int(class_id)
+        except (ValueError, TypeError):
+            return jsonify({
+                "success": False,
+                "error": "A valid class is required.",
+                "code": "MISSING_CLASS_ID"
+            }), 400
+        single_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first()
+        if not single_class:
+            return jsonify({
+                "success": False,
+                "error": "The specified class does not exist in your school.",
+                "code": "CLASS_NOT_FOUND"
+            }), 404
+        target_classes = [single_class]
+
+    created_count = 0
+    updated_count = 0
+
+    try:
+        for c in target_classes:
+            existing = FeeStructure.query.filter_by(
+                school_id=school_id, class_id=c.id, term_id=term_id
+            ).first()
+            if existing:
+                existing.amount = amount
+                existing.name = name
+                existing.category = category
+                existing.description = description
+                existing.due_date = due_date
+                updated_count += 1
+            else:
+                new_fee = FeeStructure(
+                    school_id=school_id,
+                    class_id=c.id,
+                    term_id=term_id,
+                    amount=amount,
+                    name=name,
+                    category=category,
+                    description=description,
+                    due_date=due_date,
+                )
+                db.session.add(new_fee)
+                created_count += 1
+
         db.session.commit()
-        return jsonify({"message": "Fee structure updated successfully.", "id": existing.id})
 
-    f = FeeStructure(school_id=school_id, class_id=class_id, term_id=term_id, amount=amount)
-    db.session.add(f)
-    db.session.commit()
-    return jsonify({"message": "Fee structure saved successfully.", "id": f.id}), 201
+        msg = f"Fee structure successfully configured for {len(target_classes)} class(es) ({created_count} created, {updated_count} updated)."
+        return jsonify({
+            "success": True,
+            "message": msg,
+            "classes_affected": len(target_classes),
+            "created_count": created_count,
+            "updated_count": updated_count,
+        }), 201
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Error saving fee structure: %s", exc)
+        return jsonify({
+            "success": False,
+            "error": "A database error occurred while saving fee structures. Please try again.",
+            "code": "DATABASE_ERROR"
+        }), 500
 
 
 @api.route("/admin/manual-payment", methods=["POST"])
@@ -1814,63 +2834,113 @@ def api_admin_manual_payment():
     school_id = get_current_school_id()
     data = request.get_json(silent=True) or request.form
 
-    student_id = data.get("student_id")
-    term_id = data.get("term_id")
-    amount = data.get("amount")
+    from decimal import Decimal
+
+    student_id_raw = data.get("student_id")
+    term_id_raw = data.get("term_id")
+    amount_raw = data.get("amount")
     bank_reference = (data.get("bank_reference") or "").strip()
     payment_date_str = data.get("payment_date") or datetime.date.today().isoformat()
+    currency = (data.get("currency") or "ZMW").strip().upper()
 
-    if not all([student_id, term_id, amount, bank_reference]):
+    if not all([student_id_raw, term_id_raw, amount_raw is not None and str(amount_raw).strip() != "", bank_reference]):
         return jsonify({"error": "Student, term, amount, and bank reference are required."}), 400
 
     try:
-        student_id = int(student_id)
-        term_id = int(term_id)
-        amount = float(amount)
-        if amount <= 0:
-            raise ValueError
+        student_id = int(student_id_raw)
+        term_id = int(term_id_raw)
         payment_date = datetime.datetime.strptime(payment_date_str, "%Y-%m-%d")
     except (ValueError, TypeError):
         return jsonify({"error": "Invalid payment input values."}), 400
 
-    student = Student.query.filter_by(id=student_id, school_id=school_id).first()
-    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
-    if not student or not term:
-        return jsonify({"error": "Student or term does not belong to your school."}), 404
+    try:
+        amount_dec = parse_zmw_amount(amount_raw, allow_zero=False)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    if Payment.query.filter_by(school_id=school_id, bank_reference=bank_reference).first():
-        return jsonify({"error": "This bank reference has already been recorded."}), 400
+    # Start a clean, short write transaction and serialize per-school & per-student
+    # (no external network requests occur while row locks are held).
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
 
-    reference = generate_unique_reference(school_id)
-    payment = Payment(
-        school_id=school_id,
-        student_id=student.id,
-        term_id=term.id,
-        amount_paid=amount,
-        currency="ZMW",
-        reference=reference,
-        bank_reference=bank_reference,
-        payment_method="manual",
-        status="completed",
-        payment_date=payment_date,
-    )
-    db.session.add(payment)
-    record_activity(
-        "payment",
-        "fee_payment_confirmed",
-        f"Manual fee payment recorded ({student.admission_no}) — K{amount:.2f} (Receipt: {reference}).",
-        school_id=school_id,
-        status="success",
-        target_type="payment",
-        target_id=reference,
-        commit=False,
-    )
-    db.session.commit()
-    return jsonify({
-        "message": f"Payment recorded! Receipt: {reference}",
-        "payment_id": payment.id,
-        "reference": reference,
-    }), 201
+    try:
+        school_obj = (
+            db.session.query(School)
+            .filter_by(id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not school_obj:
+            db.session.rollback()
+            return jsonify({"error": "School not found."}), 404
+
+        expected_currency = (school_obj.currency or "ZMW").upper()
+        if currency != expected_currency:
+            db.session.rollback()
+            return jsonify({"error": f"Invalid currency '{currency}'. Expected '{expected_currency}'."}), 400
+
+        student = (
+            db.session.query(Student)
+            .filter_by(id=student_id, school_id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        term = db.session.query(Term).filter_by(id=term_id, school_id=school_id).first()
+        if not student or not term:
+            db.session.rollback()
+            return jsonify({"error": "Student or term does not belong to your school."}), 404
+
+        if Payment.query.filter_by(school_id=school_id, bank_reference=bank_reference).first():
+            db.session.rollback()
+            return jsonify({"error": "This bank reference has already been recorded."}), 400
+
+        balance_dec = Decimal(str(calculate_balance(student.id, term.id, school_id))).quantize(Decimal("0.01"))
+        if balance_dec <= Decimal("0.00"):
+            db.session.rollback()
+            return jsonify({"error": "This student has no outstanding fee balance for the selected term."}), 400
+        if amount_dec > balance_dec:
+            db.session.rollback()
+            return jsonify({
+                "error": f"Payment amount K{amount_dec:.2f} cannot exceed outstanding balance of K{balance_dec:.2f}."
+            }), 400
+
+        amount = float(amount_dec)
+        reference = generate_unique_reference(school_id)
+        payment = Payment(
+            school_id=school_id,
+            student_id=student.id,
+            term_id=term.id,
+            amount_paid=amount,
+            currency=expected_currency,
+            reference=reference,
+            bank_reference=bank_reference,
+            payment_method="manual",
+            status="completed",
+            payment_date=payment_date,
+        )
+        db.session.add(payment)
+        record_activity(
+            "payment",
+            "fee_payment_confirmed",
+            f"Manual fee payment recorded ({student.admission_no}) — K{amount:.2f} (Receipt: {reference}).",
+            school_id=school_id,
+            status="success",
+            target_type="payment",
+            target_id=reference,
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "message": f"Payment recorded! Receipt: {reference}",
+            "payment_id": payment.id,
+            "reference": reference,
+        }), 201
+    except Exception:
+        db.session.rollback()
+        raise
 
 
 @api.route("/admin/timetable", methods=["POST"])
@@ -2204,13 +3274,24 @@ def api_admin_list_parents():
     payload = []
     for p in parents:
         links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
+        av_path = p.avatar_path or (p.user.avatar_path if p.user else None)
         payload.append({
             "id": p.id,
             "first_name": p.first_name,
+            "middle_name": p.middle_name or "",
             "last_name": p.last_name,
+            "full_name": p.full_name,
+            "dob": p.dob.isoformat() if p.dob else "",
+            "gender": p.gender or "",
             "phone": p.phone or "",
             "email": p.email or "",
+            "street_address": p.street_address or "",
+            "city": p.city or "",
+            "country": p.country or "",
             "address": p.address or "",
+            "date_of_entry": p.date_of_entry.isoformat() if p.date_of_entry else "",
+            "avatar_url": _avatar_url_for("parent", p.id, av_path),
+            "has_avatar": bool(av_path),
             "user_id": p.user_id,
             "username": p.user.username if p.user else "",
             "linked_students": [
@@ -2218,11 +3299,13 @@ def api_admin_list_parents():
                     "id": lk.student.id,
                     "first_name": lk.student.first_name,
                     "last_name": lk.student.last_name,
+                    "full_name": lk.student.full_name,
                     "admission_no": lk.student.admission_no,
                     "class_name": class_map.get(lk.student.class_id, "—"),
+                    "relationship_type": lk.relationship_type or "Parent / Guardian",
                 }
                 for lk in links if lk.student
-            ]
+            ],
         })
     return jsonify({"parents": payload})
 
@@ -2239,23 +3322,60 @@ def api_admin_create_parent():
     first_name = (data.get("first_name") or "").strip()
     last_name = (data.get("last_name") or "").strip()
     phone_raw = (data.get("phone") or "").strip()
-    email = (data.get("email") or "").strip()
+    email_raw = (data.get("email") or "").strip()
+    email = email_raw.lower() if email_raw else ""
     username = (data.get("username") or "").strip()
     password = (data.get("password") or "parent123").strip()
     student_ids = data.get("student_ids") or []
+    relationship_type = (data.get("relationship_type") or "").strip()[:50] or None
 
     if not first_name or not last_name:
         return jsonify({"error": "First name and last name are required."}), 400
 
+    if email and "@" not in email:
+        return jsonify({"error": "Please enter a valid email address."}), 400
+
+    try:
+        personal = _extract_personal_fields(data)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
     phone = None
     if phone_raw:
         try:
-            phone = validate_and_normalize_phone(phone_raw, required=False)
+            phone = validate_and_normalize_phone(phone_raw, required=False) or None
         except ValueError as ve:
             return jsonify({"error": str(ve)}), 400
 
+    if phone and Parent.query.filter_by(school_id=school_id, phone=phone).first():
+        return jsonify({"error": "A parent/guardian with this phone number already exists in your school."}), 400
+
+    if email and Parent.query.filter(Parent.school_id == school_id, func.lower(Parent.email) == email).first():
+        return jsonify({"error": "A parent/guardian with this email address already exists in your school."}), 400
+
+    # Pre-validate student_ids belong to this school
+    validated_students: list[Student] = []
+    if isinstance(student_ids, (list, tuple)):
+        seen_sids = set()
+        for sid in student_ids:
+            if sid in (None, ""):
+                continue
+            try:
+                sid_int = int(sid)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid student ID provided."}), 400
+            if sid_int in seen_sids:
+                continue
+            seen_sids.add(sid_int)
+            stu = db.session.get(Student, sid_int)
+            if not stu:
+                return jsonify({"error": f"Selected student (ID {sid_int}) was not found."}), 404
+            if stu.school_id != school_id:
+                return jsonify({"error": "Selected student does not belong to your school."}), 403
+            validated_students.append(stu)
+
     if not username:
-        base_username = (phone or f"{first_name.lower()}{last_name.lower()}").replace(" ", "")
+        base_username = re.sub(r"[^a-z0-9_.\-]", "", (phone or f"{first_name.lower()}{last_name.lower()}")) or "parent"
         username = base_username
         suffix = 1
         while User.query.filter_by(school_id=school_id, username=username).first():
@@ -2265,11 +3385,28 @@ def api_admin_create_parent():
         if User.query.filter_by(school_id=school_id, username=username).first():
             return jsonify({"error": f"Username '{username}' is already taken in this school."}), 400
 
+    composed_address = _compose_legacy_address(
+        personal["street_address"],
+        personal["city"],
+        personal["country"],
+        data.get("address"),
+    )
+
     user = User(
         school_id=school_id,
         username=username,
         role="parent",
         email=email or None,
+        first_name=first_name,
+        middle_name=personal["middle_name"],
+        last_name=last_name,
+        phone=phone,
+        dob=personal["dob"],
+        gender=personal["gender"],
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        date_of_entry=personal["date_of_entry"],
         is_verified=True,
     )
     user.set_password(password or "parent123")
@@ -2280,35 +3417,37 @@ def api_admin_create_parent():
         school_id=school_id,
         user_id=user.id,
         first_name=first_name,
+        middle_name=personal["middle_name"],
         last_name=last_name,
+        dob=personal["dob"],
+        gender=personal["gender"],
         phone=phone,
         email=email or None,
-        address=(data.get("address") or "").strip() or None,
+        street_address=personal["street_address"],
+        city=personal["city"],
+        country=personal["country"],
+        address=composed_address,
+        date_of_entry=personal["date_of_entry"],
     )
     db.session.add(parent)
     db.session.flush()
 
     linked_count = 0
-    if isinstance(student_ids, (list, tuple)):
-        for sid in student_ids:
-            try:
-                sid_int = int(sid)
-                stu = Student.query.filter_by(id=sid_int, school_id=school_id).first()
-                if stu:
-                    db.session.add(ParentStudent(
-                        school_id=school_id,
-                        parent_id=parent.id,
-                        student_id=stu.id,
-                    ))
-                    stu.parent_id = parent.id
-                    linked_count += 1
-            except (ValueError, TypeError):
-                continue
+    for stu in validated_students:
+        db.session.add(ParentStudent(
+            school_id=school_id,
+            parent_id=parent.id,
+            student_id=stu.id,
+            relationship_type=relationship_type,
+        ))
+        if not stu.parent_id:
+            stu.parent_id = parent.id
+        linked_count += 1
 
     record_activity(
         "parent",
         "parent_created",
-        f"Parent '{first_name} {last_name}' provisioned ({username}) with {linked_count} linked child(ren).",
+        f"Parent '{parent.full_name}' provisioned ({username}) with {linked_count} linked child(ren).",
         school_id=school_id,
         target_type="parent",
         target_id=str(parent.id),
@@ -2316,10 +3455,155 @@ def api_admin_create_parent():
     )
     db.session.commit()
     return jsonify({
-        "message": f"Parent '{first_name} {last_name}' provisioned successfully.",
+        "message": f"Parent '{parent.full_name}' provisioned successfully.",
         "parent_id": parent.id,
         "username": username,
     }), 201
+
+
+@api.route("/admin/parents/<int:parent_id>", methods=["PUT"])
+@login_required
+def api_admin_update_parent(parent_id: int):
+    err = _require_role("admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    parent = Parent.query.filter_by(id=parent_id, school_id=school_id).first_or_404()
+    data = request.get_json(silent=True) or request.form
+
+    first_name = (data.get("first_name") or parent.first_name).strip()
+    last_name = (data.get("last_name") or parent.last_name).strip()
+    if not first_name or not last_name:
+        return jsonify({"error": "First name and last name are required."}), 400
+
+    try:
+        personal = _extract_personal_fields(data, existing=parent)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if "phone" in data:
+        raw_phone = (data.get("phone") or "").strip()
+        try:
+            phone = validate_and_normalize_phone(raw_phone, required=False) or None if raw_phone else None
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    else:
+        phone = parent.phone
+
+    if "email" in data:
+        email_raw = (data.get("email") or "").strip()
+        email = email_raw.lower() if email_raw else None
+    else:
+        email = (parent.email or "").strip().lower() or None
+
+    if email and "@" not in email:
+        return jsonify({"error": "Please enter a valid email address."}), 400
+
+    if phone and Parent.query.filter(Parent.school_id == school_id, Parent.phone == phone, Parent.id != parent.id).first():
+        return jsonify({"error": "Another parent/guardian in your school already uses this phone number."}), 400
+
+    if email and Parent.query.filter(
+        Parent.school_id == school_id,
+        func.lower(Parent.email) == email,
+        Parent.id != parent.id,
+    ).first():
+        return jsonify({"error": "Another parent/guardian in your school already uses this email address."}), 400
+
+    # Optional multi-student link synchronization
+    has_student_ids = "student_ids" in data and isinstance(data.get("student_ids"), (list, tuple))
+    validated_students: list[Student] = []
+    if has_student_ids:
+        seen_sids = set()
+        for sid in data.get("student_ids") or []:
+            if sid in (None, ""):
+                continue
+            try:
+                sid_int = int(sid)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid student ID provided."}), 400
+            if sid_int in seen_sids:
+                continue
+            seen_sids.add(sid_int)
+            stu = db.session.get(Student, sid_int)
+            if not stu:
+                return jsonify({"error": f"Selected student (ID {sid_int}) was not found."}), 404
+            if stu.school_id != school_id:
+                return jsonify({"error": "Selected student does not belong to your school."}), 403
+            validated_students.append(stu)
+
+    parent.first_name = first_name
+    parent.middle_name = personal["middle_name"]
+    parent.last_name = last_name
+    parent.dob = personal["dob"]
+    parent.gender = personal["gender"]
+    parent.phone = phone
+    parent.email = email
+    parent.street_address = personal["street_address"]
+    parent.city = personal["city"]
+    parent.country = personal["country"]
+    parent.address = _compose_legacy_address(
+        personal["street_address"],
+        personal["city"],
+        personal["country"],
+        data.get("address") if "address" in data else parent.address,
+    )
+    parent.date_of_entry = personal["date_of_entry"]
+
+    if parent.user_id:
+        u = db.session.get(User, parent.user_id)
+        if u:
+            u.email = email
+            u.first_name = parent.first_name
+            u.middle_name = parent.middle_name
+            u.last_name = parent.last_name
+            u.phone = parent.phone
+            u.dob = parent.dob
+            u.gender = parent.gender
+            u.street_address = parent.street_address
+            u.city = parent.city
+            u.country = parent.country
+            u.date_of_entry = parent.date_of_entry
+
+    if has_student_ids:
+        rel_type = (data.get("relationship_type") or "").strip()[:50] or None
+        existing_links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent.id).all()
+        existing_by_sid = {lk.student_id: lk for lk in existing_links}
+        desired_sids = [s.id for s in validated_students]
+
+        for sid, lk in list(existing_by_sid.items()):
+            if sid not in desired_sids:
+                db.session.delete(lk)
+                stu_obj = db.session.get(Student, sid)
+                if stu_obj and stu_obj.parent_id == parent.id:
+                    other = ParentStudent.query.filter(
+                        ParentStudent.school_id == school_id,
+                        ParentStudent.student_id == sid,
+                        ParentStudent.parent_id != parent.id,
+                    ).first()
+                    stu_obj.parent_id = other.parent_id if other else None
+
+        for stu in validated_students:
+            if stu.id not in existing_by_sid:
+                db.session.add(ParentStudent(
+                    school_id=school_id,
+                    parent_id=parent.id,
+                    student_id=stu.id,
+                    relationship_type=rel_type,
+                ))
+                if not stu.parent_id:
+                    stu.parent_id = parent.id
+
+    record_activity(
+        "parent",
+        "parent_updated",
+        f"Parent record updated for '{parent.full_name}'.",
+        school_id=school_id,
+        target_type="parent",
+        target_id=str(parent.id),
+        commit=False,
+    )
+    db.session.commit()
+    return jsonify({"message": f"Parent '{parent.full_name}' updated successfully."})
 
 
 @api.route("/admin/parents/<int:parent_id>/link-student", methods=["POST"])
@@ -2409,6 +3693,94 @@ def api_teacher_overview():
     class_map = {c.id: c.name for c in all_classes}
     subj_map = {s.id: s.name for s in all_subjects}
 
+    today_date = datetime.date.today()
+    assigned_class_info = None
+
+    if teacher_rec:
+        active_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=school_id, teacher_id=teacher_rec.id, status="active"
+        ).first()
+
+        assigned_class_obj = None
+        is_substitute = False
+        sub_reason = None
+
+        if active_alloc:
+            assigned_class_obj = db.session.get(SchoolClass, active_alloc.class_id)
+
+        if not assigned_class_obj:
+            assigned_class_obj = SchoolClass.query.filter_by(
+                school_id=school_id, class_teacher_id=teacher_rec.id, is_active=True
+            ).first()
+
+        sub_alloc = SubstituteAllocation.query.filter(
+            SubstituteAllocation.school_id == school_id,
+            SubstituteAllocation.substitute_teacher_id == teacher_rec.id,
+            SubstituteAllocation.is_active.is_(True),
+            SubstituteAllocation.start_date <= today_date,
+            SubstituteAllocation.end_date >= today_date,
+        ).first()
+
+        if sub_alloc and not assigned_class_obj:
+            assigned_class_obj = db.session.get(SchoolClass, sub_alloc.class_id)
+            is_substitute = True
+            sub_reason = sub_alloc.reason
+
+        if assigned_class_obj:
+            c_students = Student.query.filter_by(
+                school_id=school_id, class_id=assigned_class_obj.id, status="active"
+            ).all()
+            total_students_c = len(c_students)
+            boys_count = sum(1 for s in c_students if (s.gender or "").lower() == "male")
+            girls_count = sum(1 for s in c_students if (s.gender or "").lower() == "female")
+
+            today_att = Attendance.query.filter_by(
+                school_id=school_id, class_id=assigned_class_obj.id, date=today_date
+            ).all()
+            att_marked = len(today_att) > 0
+            att_status = "submitted" if att_marked else "not_started"
+            first_att = today_att[0] if att_marked else None
+            submitted_at = first_att.updated_at.isoformat() if (first_att and first_att.updated_at) else None
+
+            pres_c = sum(1 for a in today_att if a.status in ("Present", "Late"))
+            abs_c = sum(1 for a in today_att if a.status in ("Absent", "Sick"))
+            late_c = sum(1 for a in today_att if a.status == "Late")
+            exc_c = sum(1 for a in today_att if a.status == "Excused")
+
+            c_timetables = Timetable.query.filter_by(
+                school_id=school_id, class_id=assigned_class_obj.id, is_active=True
+            ).order_by(Timetable.start_time.asc()).all()
+
+            assigned_class_info = {
+                "id": assigned_class_obj.id,
+                "name": assigned_class_obj.name,
+                "grade_level": getattr(assigned_class_obj, "grade_level", None) or getattr(assigned_class_obj, "grade", None) or assigned_class_obj.name,
+                "section": getattr(assigned_class_obj, "section", None) or "",
+                "is_substitute": is_substitute,
+                "substitute_reason": sub_reason,
+                "total_students": total_students_c,
+                "boys_count": boys_count,
+                "girls_count": girls_count,
+                "attendance_status": att_status,
+                "attendance_submitted": att_marked,
+                "submitted_at": submitted_at,
+                "present_count": pres_c,
+                "absent_count": abs_c,
+                "late_count": late_c,
+                "excused_count": exc_c,
+                "timetable": [
+                    {
+                        "id": tt.id,
+                        "day": tt.day,
+                        "start_time": tt.start_time,
+                        "end_time": tt.end_time,
+                        "subject_name": subj_map.get(tt.subject_id, "—"),
+                        "room": tt.room or "Main Classroom",
+                    }
+                    for tt in c_timetables
+                ],
+            }
+
     if current_user.role == "teacher":
         if not teacher_rec:
             assigned_cids, assigned_sids, class_subj_map = set(), set(), {}
@@ -2417,35 +3789,32 @@ def api_teacher_overview():
 
         visible_classes = [c for c in all_classes if c.id in assigned_cids]
         visible_subjects = [s for s in all_subjects if s.id in assigned_sids]
+
+        # Strict creator-based ownership: teachers only see and manage their own created content
+        tid = teacher_rec.id if teacher_rec else -1
         materials = (
-            Material.query.filter(
-                Material.school_id == school_id,
-                db.or_(
-                    Material.teacher_id == (teacher_rec.id if teacher_rec else -1),
-                    Material.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
-            )
+            Material.query.filter_by(school_id=school_id, teacher_id=tid)
             .order_by(Material.id.desc())
             .all()
         )
         assignments = (
-            Assignment.query.filter(
-                Assignment.school_id == school_id,
-                db.or_(
-                    Assignment.teacher_id == (teacher_rec.id if teacher_rec else -1),
-                    Assignment.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
-            )
+            Assignment.query.filter_by(school_id=school_id, teacher_id=tid)
             .order_by(Assignment.created_at.desc())
             .all()
         )
+        classroom_notes = (
+            ClassroomNote.query.filter_by(school_id=school_id, teacher_id=tid)
+            .order_by(ClassroomNote.created_at.desc())
+            .all()
+        )
+
+        announcement_filters = [Announcement.class_id.is_(None)]
+        if assigned_cids:
+            announcement_filters.append(Announcement.class_id.in_(assigned_cids))
         announcements = (
             Announcement.query.filter(
                 Announcement.school_id == school_id,
-                db.or_(
-                    Announcement.class_id.is_(None),
-                    Announcement.class_id.in_(assigned_cids) if assigned_cids else False,
-                ),
+                db.or_(*announcement_filters),
             )
             .order_by(Announcement.created_at.desc())
             .limit(20)
@@ -2457,16 +3826,33 @@ def api_teacher_overview():
         class_subj_map = {c.id: [s.id for s in all_subjects] for c in all_classes}
         materials = Material.query.filter_by(school_id=school_id).order_by(Material.id.desc()).all()
         assignments = Assignment.query.filter_by(school_id=school_id).order_by(Assignment.created_at.desc()).all()
+        classroom_notes = ClassroomNote.query.filter_by(school_id=school_id).order_by(ClassroomNote.created_at.desc()).all()
         announcements = Announcement.query.filter_by(school_id=school_id).order_by(Announcement.created_at.desc()).limit(20).all()
+
+    all_teachers = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_name_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in all_teachers}
 
     return jsonify({
         "teacher": {
             "id": teacher_rec.id if teacher_rec else None,
             "staff_no": teacher_rec.staff_no if teacher_rec else current_user.username,
             "first_name": teacher_rec.first_name if teacher_rec else "Teacher",
+            "middle_name": (teacher_rec.middle_name or "") if teacher_rec else "",
             "last_name": teacher_rec.last_name if teacher_rec else "",
+            "full_name": teacher_rec.full_name if teacher_rec else current_user.username,
+            "dob": teacher_rec.dob.isoformat() if (teacher_rec and teacher_rec.dob) else "",
+            "gender": (teacher_rec.gender or "") if teacher_rec else "",
+            "email": (teacher_rec.email or current_user.email or "") if teacher_rec else (current_user.email or ""),
+            "phone": (teacher_rec.phone or "") if teacher_rec else "",
+            "street_address": (teacher_rec.street_address or "") if teacher_rec else "",
+            "city": (teacher_rec.city or "") if teacher_rec else "",
+            "country": (teacher_rec.country or "") if teacher_rec else "",
+            "date_of_entry": (teacher_rec.date_of_entry or teacher_rec.hire_date).isoformat() if (teacher_rec and (teacher_rec.date_of_entry or teacher_rec.hire_date)) else "",
             "specialization": teacher_rec.subject_specialization if teacher_rec else None,
+            "avatar_url": _avatar_url_for("teacher", teacher_rec.id, teacher_rec.avatar_path or current_user.avatar_path) if teacher_rec else _avatar_url_for("user", current_user.id, current_user.avatar_path),
+            "has_avatar": bool((teacher_rec.avatar_path if teacher_rec else None) or current_user.avatar_path),
         },
+        "assigned_class": assigned_class_info,
         "classes": [{"id": c.id, "name": c.name, "capacity": c.capacity} for c in visible_classes],
         "subjects": [{"id": s.id, "name": s.name, "code": s.code} for s in visible_subjects],
         "class_subject_map": class_subj_map,
@@ -2492,7 +3878,10 @@ def api_teacher_overview():
                 "class_name": class_map.get(m.class_id, "—"),
                 "subject_id": m.subject_id,
                 "subject_name": subj_map.get(m.subject_id, "—"),
+                "teacher_id": m.teacher_id,
+                "teacher_name": teacher_name_map.get(m.teacher_id, "School Staff"),
                 "file_size": getattr(m, "file_size", None),
+                "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
                 "is_archived": bool(getattr(m, "is_archived", False)),
                 "is_author": bool(teacher_rec and m.teacher_id == teacher_rec.id),
             }
@@ -2507,14 +3896,48 @@ def api_teacher_overview():
                 "class_name": class_map.get(a.class_id, "—"),
                 "subject_id": a.subject_id,
                 "subject_name": subj_map.get(a.subject_id, "—"),
+                "teacher_id": a.teacher_id,
+                "teacher_name": teacher_name_map.get(a.teacher_id, "School Staff"),
                 "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                 "deadline": a.deadline.isoformat() if a.deadline else None,
+                "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                 "has_attachment": bool(getattr(a, "attachment_path", None)),
                 "attachment_name": getattr(a, "attachment_name", None),
                 "attachment_type": getattr(a, "attachment_type", None),
-                "submissions_count": Submission.query.filter_by(school_id=school_id, assignment_id=a.id).count(),
+                "allow_resubmission": bool(a.allow_resubmission if a.allow_resubmission is not None else True),
+                "allow_late_submission": bool(a.allow_late_submission if a.allow_late_submission is not None else True),
+                "allow_zip": bool(getattr(a, "allow_zip", False)),
+                "max_marks": float(getattr(a, "max_marks", None) or 100.0),
+                "max_file_size_mb": int(getattr(a, "max_file_size_mb", None) or 15),
+                "max_attachments": int(getattr(a, "max_attachments", None) or 5),
+                **_assignment_counts_for_teacher(a, school_id),
+                "is_author": bool(teacher_rec and a.teacher_id == teacher_rec.id),
             }
             for a in assignments
+        ],
+        "classroom_notes": [
+            {
+                "id": n.id,
+                "title": n.title,
+                "description": n.description or "",
+                "topic": n.topic or "",
+                "class_id": n.class_id,
+                "class_name": class_map.get(n.class_id, "—"),
+                "subject_id": n.subject_id,
+                "subject_name": subj_map.get(n.subject_id, "—"),
+                "teacher_id": n.teacher_id,
+                "teacher_name": teacher_name_map.get(n.teacher_id, "School Staff"),
+                "has_attachment": bool(n.attachment_path),
+                "attachment_name": n.attachment_name,
+                "attachment_type": n.attachment_type,
+                "file_size": n.file_size,
+                "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                "is_published": bool(n.is_published),
+                "is_archived": bool(n.is_archived),
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+                "is_author": bool(teacher_rec and n.teacher_id == teacher_rec.id),
+            }
+            for n in classroom_notes
         ],
         "announcements": [
             {
@@ -2543,9 +3966,48 @@ def api_teacher_attendance(class_id):
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
         if not teacher_rec:
             return jsonify({"error": "No teacher profile found for your account."}), 403
-        assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
-        if class_id not in assigned_cids:
-            return jsonify({"error": "You are not authorized to record attendance for this class."}), 403
+
+        # Class teacher or active substitute authorization check
+        req_date_str = request.args.get("date") if request.method == "GET" else ((request.get_json(silent=True) or {}).get("date"))
+        try:
+            target_date = datetime.datetime.strptime(req_date_str, "%Y-%m-%d").date() if req_date_str else datetime.date.today()
+        except (ValueError, TypeError):
+            target_date = datetime.date.today()
+
+        designated_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=school_id, class_id=class_id, status="active"
+        ).first()
+        designated_tid = designated_alloc.teacher_id if designated_alloc else school_class.class_teacher_id
+        is_designated = bool(designated_tid is not None and designated_tid == teacher_rec.id)
+
+        is_substitute = False
+        sub = SubstituteAllocation.query.filter(
+            SubstituteAllocation.school_id == school_id,
+            SubstituteAllocation.class_id == class_id,
+            SubstituteAllocation.substitute_teacher_id == teacher_rec.id,
+            SubstituteAllocation.is_active.is_(True),
+            SubstituteAllocation.start_date <= target_date,
+            SubstituteAllocation.end_date >= target_date,
+        ).first()
+        if sub:
+            is_substitute = True
+
+        if designated_tid is not None:
+            if teacher_rec.id != designated_tid and not is_substitute:
+                return jsonify({"error": "You are not the designated class teacher or active substitute for this class."}), 403
+        else:
+            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+            if class_id not in assigned_cids and not is_substitute:
+                return jsonify({"error": "You are not the designated class teacher or active substitute for this class."}), 403
+
+        if request.method == "POST":
+            settings = SMSSettings.query.filter_by(school_id=school_id).first()
+            window_hours = settings.attendance_correction_window_hours if settings else 24
+            days_diff = (datetime.date.today() - target_date).days
+            if not current_app.config.get("TESTING") and days_diff > 0 and (days_diff * 24) > window_hours:
+                return jsonify({
+                    "error": "The daily attendance register for this date is closed (past the allowed correction window). Please contact a school administrator to request an attendance correction."
+                }), 403
 
     students = Student.query.filter_by(school_id=school_id, class_id=class_id).order_by(Student.first_name.asc()).all()
 
@@ -2556,30 +4018,40 @@ def api_teacher_attendance(class_id):
         except ValueError:
             date_obj = datetime.date.today()
 
+        att_session = AttendanceSession.query.filter_by(
+            school_id=school_id, class_id=class_id, date=date_obj
+        ).first()
         existing_records = Attendance.query.filter_by(school_id=school_id, class_id=class_id, date=date_obj).all()
-        already_recorded = len(existing_records) > 0
+        already_recorded = bool(att_session is not None or len(existing_records) > 0)
         existing = {a.student_id: a.status for a in existing_records}
-        present_count = sum(1 for a in existing_records if a.status == "Present")
-        absent_count = sum(1 for a in existing_records if a.status == "Absent")
+        existing_remarks = {a.student_id: (a.remarks or "") for a in existing_records}
+        present_count = sum(1 for a in existing_records if a.status in ("Present", "Late"))
+        absent_count = sum(1 for a in existing_records if a.status in ("Absent", "Sick", "Excused"))
 
         recorded_by_name = None
         updated_at_str = None
-        if existing_records:
-            first_rec = existing_records[0]
-            if first_rec.recorded_by:
-                recorded_by_name = f"{first_rec.recorded_by.first_name} {first_rec.recorded_by.last_name}"
-            elif first_rec.recorded_by_id:
-                u = db.session.get(User, first_rec.recorded_by_id)
+        recorder_uid = att_session.recorded_by_user_id if att_session else None
+        if not recorder_uid and existing_records:
+            recorder_uid = existing_records[0].recorded_by_id
+        if recorder_uid:
+            rec_teacher = Teacher.query.filter_by(school_id=school_id, user_id=recorder_uid).first()
+            if rec_teacher:
+                recorded_by_name = f"{rec_teacher.first_name} {rec_teacher.last_name}".strip()
+            else:
+                u = db.session.get(User, recorder_uid)
                 if u:
                     recorded_by_name = u.username
-            if first_rec.updated_at:
-                updated_at_str = first_rec.updated_at.isoformat()
+        if att_session and att_session.updated_at:
+            updated_at_str = att_session.updated_at.isoformat()
+        elif existing_records and existing_records[0].updated_at:
+            updated_at_str = existing_records[0].updated_at.isoformat()
 
         return jsonify({
             "class_id": school_class.id,
             "class_name": school_class.name,
             "date": date_obj.isoformat(),
             "already_recorded": already_recorded,
+            "session_id": att_session.id if att_session else None,
             "present_count": present_count,
             "absent_count": absent_count,
             "recorded_by_name": recorded_by_name,
@@ -2591,6 +4063,7 @@ def api_teacher_attendance(class_id):
                     "first_name": s.first_name,
                     "last_name": s.last_name,
                     "status": existing.get(s.id, "Present"),
+                    "remarks": existing_remarks.get(s.id, ""),
                 }
                 for s in students
             ],
@@ -2598,7 +4071,7 @@ def api_teacher_attendance(class_id):
 
     data = request.get_json(silent=True) or {}
     date_str = data.get("date") or datetime.date.today().isoformat()
-    records = data.get("records") or {}
+    records = data.get("records") or data.get("attendance") or {}
     allow_edit = bool(data.get("allow_edit", False))
 
     try:
@@ -2606,29 +4079,105 @@ def api_teacher_attendance(class_id):
     except ValueError:
         return jsonify({"error": "Invalid date format."}), 400
 
-    existing_count = Attendance.query.filter_by(school_id=school_id, class_id=class_id, date=date_obj).count()
-    if existing_count > 0 and not allow_edit:
+    att_session = AttendanceSession.query.filter_by(
+        school_id=school_id, class_id=class_id, date=date_obj
+    ).first()
+    existing_records = Attendance.query.filter_by(
+        school_id=school_id, class_id=class_id, date=date_obj
+    ).all()
+    already_exists = bool(att_session is not None or len(existing_records) > 0)
+
+    def _already_saved_response():
+        saved_present = sum(1 for a in existing_records if a.status in ("Present", "Late"))
+        saved_absent = sum(1 for a in existing_records if a.status in ("Absent", "Sick", "Excused"))
+        saved_at = (
+            att_session.updated_at.isoformat()
+            if (att_session and att_session.updated_at)
+            else (existing_records[0].updated_at.isoformat() if (existing_records and existing_records[0].updated_at) else None)
+        )
         return jsonify({
-            "error": "Attendance has already been recorded for this class on this date. Please unlock edit mode to make changes.",
+            "success": False,
+            "code": "ATTENDANCE_ALREADY_SAVED",
+            "error": "Daily attendance for this class and date has already been saved.",
+            "message": "Daily attendance for this class and date has already been saved.",
             "already_recorded": True,
+            "data": {
+                "already_saved": True,
+                "class_id": school_class.id,
+                "class_name": school_class.name,
+                "date": date_obj.isoformat(),
+                "present_count": saved_present,
+                "absent_count": saved_absent,
+                "saved_at": saved_at,
+            },
         }), 409
 
+    if already_exists:
+        if not allow_edit:
+            return _already_saved_response()
+        # Authorised correction check: teachers must be the designated class teacher, active substitute, or original recorder
+        if current_user.role == "teacher" and teacher_rec:
+            recorder_uid = att_session.recorded_by_user_id if att_session else (existing_records[0].recorded_by_id if existing_records else None)
+            if recorder_uid and recorder_uid != current_user.id:
+                if not is_designated and not is_substitute:
+                    return jsonify({
+                        "success": False,
+                        "code": "ATTENDANCE_EDIT_FORBIDDEN",
+                        "error": "This attendance register was recorded by another teacher. Only the original teacher, designated class teacher, active substitute, or an administrator may modify it.",
+                    }), 403
+
     now_utc = utc_now()
+    active_term = Term.query.filter_by(school_id=school_id, is_active=True).first()
+
+    # Acquire DB-level unique session lock for new daily attendance submissions
+    if not att_session:
+        att_session = AttendanceSession(
+            school_id=school_id,
+            class_id=class_id,
+            date=date_obj,
+            academic_year_id=active_term.academic_year_id if active_term else None,
+            term_id=active_term.id if active_term else None,
+            recorded_by_user_id=current_user.id,
+            total_students=len(students),
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        db.session.add(att_session)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            # Concurrent simultaneous submission hit uq_attendance_session_school_class_date
+            att_session = AttendanceSession.query.filter_by(
+                school_id=school_id, class_id=class_id, date=date_obj
+            ).first()
+            existing_records = Attendance.query.filter_by(
+                school_id=school_id, class_id=class_id, date=date_obj
+            ).all()
+            return _already_saved_response()
+
     present_c = 0
     absent_c = 0
+    remarks_map = data.get("remarks") or {}
     for s in students:
         status = records.get(str(s.id)) or records.get(s.id) or "Present"
-        if status not in ("Present", "Absent"):
+        if status not in ("Present", "Absent", "Late", "Excused", "Sick"):
             status = "Present"
-        if status == "Present":
+        if status in ("Present", "Late"):
             present_c += 1
         else:
             absent_c += 1
 
+        student_remark = remarks_map.get(str(s.id)) or remarks_map.get(s.id)
+
         rec = Attendance.query.filter_by(school_id=school_id, student_id=s.id, date=date_obj).first()
+        was_already_alerted = bool(rec and rec.status == status)
+
         if rec:
             rec.status = status
-            rec.recorded_by_id = teacher_rec.id if teacher_rec else current_user.id
+            if student_remark is not None:
+                rec.remarks = student_remark
+            rec.recorded_by_id = current_user.id
             rec.updated_at = now_utc
         else:
             db.session.add(
@@ -2638,28 +4187,341 @@ def api_teacher_attendance(class_id):
                     class_id=class_id,
                     date=date_obj,
                     status=status,
-                    recorded_by_id=teacher_rec.id if teacher_rec else current_user.id,
+                    remarks=student_remark,
+                    recorded_by_id=current_user.id,
                     updated_at=now_utc,
                 )
             )
 
-    action_label = "updated" if existing_count > 0 else "saved"
+        # Avoid duplicate alerts: only dispatch if entering Absent/Sick status anew
+        if status in ("Absent", "Sick") and not was_already_alerted:
+            parent_ids = set()
+            if s.parent_id:
+                parent_ids.add(s.parent_id)
+            ps_links = ParentStudent.query.filter_by(school_id=school_id, student_id=s.id).all()
+            for psl in ps_links:
+                parent_ids.add(psl.parent_id)
+            for pid in parent_ids:
+                parent = db.session.get(Parent, pid)
+                if parent and parent.user_id:
+                    send_notification(
+                        parent.user_id,
+                        school_id,
+                        f"Attendance Alert: {s.first_name} {s.last_name} was marked {status.lower()} on {date_obj.isoformat()}.",
+                        "attendance",
+                    )
+
+    att_session.present_count = present_c
+    att_session.absent_count = absent_c
+    att_session.total_students = len(students)
+    att_session.updated_at = now_utc
+
+    action_label = "updated" if already_exists else "saved"
     record_activity(
         "attendance",
-        "attendance_recorded",
+        "attendance_corrected" if already_exists else "attendance_recorded",
         f"Attendance register {action_label} for {school_class.name} ({date_obj.isoformat()}) — {present_c} present, {absent_c} absent.",
         school_id=school_id,
         target_type="class",
         target_id=school_class.name,
         commit=False,
     )
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing_records = Attendance.query.filter_by(
+            school_id=school_id, class_id=class_id, date=date_obj
+        ).all()
+        return _already_saved_response()
+
     return jsonify({
+        "success": True,
         "message": f"Attendance register {action_label} for {school_class.name} ({date_obj.isoformat()}).",
         "already_recorded": True,
+        "session_id": att_session.id,
+        "saved": len(students),
         "present_count": present_c,
         "absent_count": absent_c,
     })
+
+
+# ══════════════════════════════════════════════════════════════════
+#  PHASE 0009 — ASSIGNMENT SUBMISSION, GRADING & NOTIFICATION HELPERS
+# ══════════════════════════════════════════════════════════════════
+
+_PREVIEWABLE_SUBMISSION_EXTS = {"pdf", "png", "jpg", "jpeg"}
+
+
+def _send_notification_dedup(user_id: int | None, school_id: int, message: str, notif_type: str) -> bool:
+    """Queue a notification only if an identical (school_id, user_id, type, message) does not already exist."""
+    if not user_id or not school_id or not message:
+        return False
+    exists = Notification.query.filter_by(
+        school_id=school_id,
+        user_id=user_id,
+        type=notif_type,
+        message=message,
+    ).first()
+    if exists:
+        return False
+    send_notification(user_id, school_id, message, notif_type)
+    return True
+
+
+def _parse_bool_flag(val, default: bool) -> bool:
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _assignment_allowed_extensions(assignment: Assignment | None) -> set[str]:
+    base = set(
+        current_app.config.get(
+            "SUBMISSION_ALLOWED_EXTENSIONS",
+            {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "jpg", "jpeg", "png"},
+        )
+    )
+    allow_zip = bool(getattr(assignment, "allow_zip", False)) or bool(
+        current_app.config.get("SUBMISSION_ALLOW_ZIP", False)
+    )
+    if allow_zip:
+        base.add("zip")
+    return base
+
+
+def _assignment_max_file_bytes(assignment: Assignment | None) -> int:
+    cfg_max = int(current_app.config.get("SUBMISSION_MAX_BYTES", 15 * 1024 * 1024))
+    mb = getattr(assignment, "max_file_size_mb", None) if assignment else None
+    if mb and int(mb) > 0:
+        return min(int(mb) * 1024 * 1024, max(cfg_max, int(mb) * 1024 * 1024))
+    return cfg_max
+
+
+def _assignment_deadline_dt(assignment: Assignment | None) -> datetime.datetime | None:
+    if not assignment or not assignment.deadline:
+        return None
+    dl = assignment.deadline
+    if dl.tzinfo is not None:
+        dl = dl.replace(tzinfo=None)
+    # Treat date-only midnight deadlines as end-of-day (23:59:59)
+    if dl.hour == 0 and dl.minute == 0 and dl.second == 0:
+        dl = dl.replace(hour=23, minute=59, second=59)
+    return dl
+
+
+def _now_naive_utc() -> datetime.datetime:
+    now = utc_now()
+    return now.replace(tzinfo=None) if now.tzinfo is not None else now
+
+
+def _can_student_resubmit(assignment: Assignment, latest_sub: Submission | None) -> bool:
+    now = _now_naive_utc()
+    dl = _assignment_deadline_dt(assignment)
+    is_past_due = bool(dl and now > dl)
+    allow_late = bool(assignment.allow_late_submission if assignment.allow_late_submission is not None else True)
+
+    if latest_sub is None:
+        return (not is_past_due) or allow_late
+
+    sub_status = (latest_sub.status or "submitted").lower()
+    if sub_status == "returned" or bool(latest_sub.allow_resubmit):
+        return True
+    if sub_status == "graded" or latest_sub.marks is not None:
+        return False
+    allow_resub = bool(assignment.allow_resubmission if assignment.allow_resubmission is not None else True)
+    if not allow_resub:
+        return False
+    return (not is_past_due) or allow_late
+
+
+def _compute_student_assignment_category(assignment: Assignment, latest_sub: Submission | None) -> str:
+    now = _now_naive_utc()
+    dl = _assignment_deadline_dt(assignment)
+    if latest_sub is not None:
+        sub_status = (latest_sub.status or "submitted").lower()
+        if sub_status == "graded" or latest_sub.marks is not None:
+            return "graded"
+        if sub_status == "returned":
+            return "pending"
+        return "submitted"
+    if dl and now > dl:
+        return "overdue"
+    if dl and (dl - now) <= datetime.timedelta(hours=72):
+        return "pending"
+    return "upcoming"
+
+
+def _serialize_submission(sub: Submission, assignment: Assignment | None = None) -> dict:
+    a = assignment or sub.assignment
+    max_marks = float(getattr(a, "max_marks", None) or 100.0) if a else 100.0
+    grade_val = None
+    if sub.marks is not None and max_marks > 0:
+        pct = max(0.0, min(100.0, (float(sub.marks) / max_marks) * 100.0))
+        grade_val = calculate_grade(pct)
+
+    attachments_payload = []
+    if sub.attachments:
+        for att in sub.attachments:
+            ext = (att.file_type or "").lower()
+            previewable = ext in _PREVIEWABLE_SUBMISSION_EXTS
+            attachments_payload.append({
+                "id": att.id,
+                "file_name": att.file_name,
+                "file_type": ext,
+                "content_type": att.content_type or "application/octet-stream",
+                "file_size": att.file_size,
+                "previewable": previewable,
+                "download_url": f"/api/submissions/{sub.id}/files/{att.id}",
+                "preview_url": f"/api/submissions/{sub.id}/files/{att.id}?inline=1" if previewable else None,
+            })
+    elif sub.file_path:
+        fname = sub.file_name or os.path.basename(sub.file_path.split("?")[0])
+        ext = (sub.file_type or (fname.rsplit(".", 1)[1].lower() if "." in fname else "")).lower()
+        previewable = ext in _PREVIEWABLE_SUBMISSION_EXTS
+        attachments_payload.append({
+            "id": None,
+            "file_name": fname,
+            "file_type": ext,
+            "content_type": "application/octet-stream",
+            "file_size": sub.file_size,
+            "previewable": previewable,
+            "download_url": f"/api/submissions/{sub.id}/download",
+            "preview_url": f"/api/submissions/{sub.id}/download?inline=1" if previewable else None,
+        })
+
+    return {
+        "id": sub.id,
+        "assignment_id": sub.assignment_id,
+        "student_id": sub.student_id,
+        "file_path": sub.file_path,
+        "file_name": sub.file_name or (attachments_payload[0]["file_name"] if attachments_payload else None),
+        "comment": sub.comment or "",
+        "status": sub.status or ("graded" if sub.marks is not None else "submitted"),
+        "is_late": bool(sub.is_late),
+        "version_number": int(sub.version_number or 1),
+        "is_latest": bool(sub.is_latest if sub.is_latest is not None else True),
+        "allow_resubmit": bool(sub.allow_resubmit),
+        "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
+        "marks": sub.marks,
+        "max_marks": max_marks,
+        "grade": grade_val,
+        "feedback": sub.feedback or "",
+        "graded_at": sub.graded_at.isoformat() if sub.graded_at else None,
+        "returned_at": sub.returned_at.isoformat() if sub.returned_at else None,
+        "receipt_code": sub.receipt_code or f"SUB-{sub.school_id}-{sub.assignment_id}-{sub.id}",
+        "receipt_url": f"/api/submissions/{sub.id}/receipt",
+        "attachments": attachments_payload,
+    }
+
+
+def _get_student_and_parent_user_ids(student: Student, school_id: int) -> tuple[int | None, list[int]]:
+    stu_user = _get_record_user(student)
+    if not stu_user:
+        stu_user = User.query.filter_by(school_id=school_id, username=student.admission_no, role="student").first()
+    stu_uid = stu_user.id if stu_user else None
+
+    parent_uids: list[int] = []
+    seen_p = set()
+    links = ParentStudent.query.filter_by(school_id=school_id, student_id=student.id).all()
+    for lk in links:
+        if lk.parent and lk.parent.school_id == school_id and lk.parent.user_id and lk.parent.user_id not in seen_p:
+            seen_p.add(lk.parent.user_id)
+            parent_uids.append(lk.parent.user_id)
+    if student.parent_id:
+        p = Parent.query.filter_by(id=student.parent_id, school_id=school_id).first()
+        if p and p.user_id and p.user_id not in seen_p:
+            seen_p.add(p.user_id)
+            parent_uids.append(p.user_id)
+    return stu_uid, parent_uids
+
+
+def _emit_deadline_notifications_for_student(
+    student: Student,
+    assignments: list[Assignment],
+    latest_by_aid: dict[int, Submission],
+    school_id: int,
+) -> bool:
+    """Emit deduplicated upcoming-deadline (<=48h) and overdue/missing-submission notifications."""
+    now = _now_naive_utc()
+    stu_uid, parent_uids = _get_student_and_parent_user_ids(student, school_id)
+    created_any = False
+
+    for a in assignments:
+        if a.id in latest_by_aid:
+            continue
+        dl = _assignment_deadline_dt(a)
+        if not dl:
+            continue
+        dl_label = a.deadline.strftime("%Y-%m-%d") if a.deadline else ""
+        if now > dl:
+            if stu_uid:
+                if _send_notification_dedup(
+                    stu_uid,
+                    school_id,
+                    f"Overdue assignment: '{a.title}' (due {dl_label}) has not been submitted yet.",
+                    "assignment_overdue",
+                ):
+                    created_any = True
+            for p_uid in parent_uids:
+                if _send_notification_dedup(
+                    p_uid,
+                    school_id,
+                    f"Missing assignment submission: {student.full_name} has not submitted '{a.title}' (due {dl_label}).",
+                    "assignment_missing",
+                ):
+                    created_any = True
+        elif (dl - now) <= datetime.timedelta(hours=48):
+            if stu_uid:
+                if _send_notification_dedup(
+                    stu_uid,
+                    school_id,
+                    f"Upcoming assignment deadline: '{a.title}' is due on {dl_label}.",
+                    "assignment_deadline",
+                ):
+                    created_any = True
+            for p_uid in parent_uids:
+                if _send_notification_dedup(
+                    p_uid,
+                    school_id,
+                    f"Upcoming deadline for {student.full_name}: '{a.title}' is due on {dl_label}.",
+                    "assignment_deadline",
+                ):
+                    created_any = True
+
+    return created_any
+
+
+def _assignment_counts_for_teacher(assignment: Assignment, school_id: int) -> dict:
+    class_students = Student.query.filter_by(
+        school_id=school_id, class_id=assignment.class_id, status="active"
+    ).all()
+    total_students = len(class_students)
+    all_subs = (
+        Submission.query.filter_by(school_id=school_id, assignment_id=assignment.id)
+        .order_by(Submission.version_number.desc(), Submission.id.desc())
+        .all()
+    )
+    latest_by_sid: dict[int, Submission] = {}
+    for sub in all_subs:
+        if sub.student_id not in latest_by_sid:
+            latest_by_sid[sub.student_id] = sub
+
+    submitted_count = len(latest_by_sid)
+    pending_count = max(0, total_students - submitted_count)
+    graded_count = sum(1 for s in latest_by_sid.values() if (s.status == "graded" or s.marks is not None))
+    late_count = sum(1 for s in latest_by_sid.values() if bool(s.is_late))
+    returned_count = sum(1 for s in latest_by_sid.values() if s.status == "returned")
+    return {
+        "total_students": total_students,
+        "submissions_count": submitted_count,
+        "pending_count": pending_count,
+        "graded_count": graded_count,
+        "late_count": late_count,
+        "returned_count": returned_count,
+    }
 
 
 @api.route("/teacher/assignments", methods=["POST"])
@@ -2684,20 +4546,45 @@ def api_teacher_create_assignment():
     try:
         class_id = int(class_id)
         subject_id = int(subject_id)
-        due_dt = datetime.datetime.strptime(due_date, "%Y-%m-%d")
+        due_str = str(due_date).strip()
+        if len(due_str) > 10:
+            due_dt = datetime.datetime.fromisoformat(due_str.replace("Z", ""))
+        else:
+            due_dt = datetime.datetime.strptime(due_str, "%Y-%m-%d")
     except (ValueError, TypeError):
         return jsonify({"error": "Invalid class, subject, or due date."}), 400
 
     assignment_date = datetime.date.today()
     if assignment_date_str:
         try:
-            assignment_date = datetime.datetime.strptime(assignment_date_str, "%Y-%m-%d").date()
+            assignment_date = datetime.datetime.strptime(str(assignment_date_str)[:10], "%Y-%m-%d").date()
         except (ValueError, TypeError):
             pass
 
+    allow_resubmission = _parse_bool_flag(data.get("allow_resubmission"), True)
+    allow_late_submission = _parse_bool_flag(data.get("allow_late_submission"), True)
+    allow_zip = _parse_bool_flag(data.get("allow_zip"), False)
+    try:
+        max_marks = float(data.get("max_marks") or 100.0)
+        if max_marks <= 0 or max_marks > 1000:
+            return jsonify({"error": "Maximum marks must be between 1 and 1000."}), 400
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid maximum marks value."}), 400
+    try:
+        max_file_size_mb = int(data.get("max_file_size_mb") or 15)
+        max_file_size_mb = max(1, min(50, max_file_size_mb))
+    except (ValueError, TypeError):
+        max_file_size_mb = 15
+    try:
+        max_attachments = int(data.get("max_attachments") or 5)
+        max_attachments = max(1, min(10, max_attachments))
+    except (ValueError, TypeError):
+        max_attachments = 5
+
     if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
         return jsonify({"error": "Invalid class."}), 404
-    if not Subject.query.filter_by(id=subject_id, school_id=school_id).first():
+    subj_obj = Subject.query.filter_by(id=subject_id, school_id=school_id).first()
+    if not subj_obj:
         return jsonify({"error": "Invalid subject."}), 404
 
     teacher_rec = None
@@ -2712,31 +4599,52 @@ def api_teacher_create_assignment():
         if class_subjects and subject_id not in class_subjects:
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
-    # File attachment processing (up to 10MB)
+    # File attachment processing (up to 10MB via direct server upload OR verified client upload for >4MB)
     attachment_path = None
     attachment_name = None
     attachment_type = None
 
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
     uploaded_file = request.files.get("file") or request.files.get("attachment")
-    if uploaded_file and uploaded_file.filename:
-        if not allowed_file(uploaded_file.filename):
-            return jsonify({"error": "Attachment type not allowed. Supported types: PDF, DOC, DOCX, PNG, JPG, TXT."}), 400
-
-        uploaded_file.seek(0, os.SEEK_END)
-        file_length = uploaded_file.tell()
-        uploaded_file.seek(0)
-        if file_length > 10 * 1024 * 1024:
-            return jsonify({"error": "Attachment file size exceeds the 10 MB limit."}), 400
-
-        clean_orig = secure_filename(uploaded_file.filename)
-        filename = f"assign_{school_id}_{int(utc_now().timestamp())}_{clean_orig}"
-        save_dir = os.path.join(current_app.config["UPLOAD_FOLDER"], "assignments")
-        os.makedirs(save_dir, exist_ok=True)
-        uploaded_file.save(os.path.join(save_dir, filename))
-
-        attachment_path = f"assignments/{filename}"
-        attachment_name = uploaded_file.filename
-        attachment_type = uploaded_file.filename.rsplit(".", 1)[1].lower() if "." in uploaded_file.filename else "unknown"
+    if uploaded_blob_url:
+        orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+        try:
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=10 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="assignments",
+                max_bytes=10 * 1024 * 1024,
+            )
+            attachment_path = verified["stored_ref"]
+            attachment_name = orig_name
+            attachment_type = ext
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageFileNotFoundError as fnf:
+            return jsonify({"error": str(fnf)}), 404
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+    elif uploaded_file and uploaded_file.filename:
+        try:
+            stored = storage_service.upload_file(
+                uploaded_file,
+                school_id=school_id,
+                category="assignments",
+                max_bytes=10 * 1024 * 1024,
+                local_dir=current_app.config.get("ASSIGNMENT_UPLOAD") or current_app.config.get("UPLOAD_FOLDER"),
+            )
+            attachment_path = stored["stored_ref"]
+            attachment_name = stored["original_name"]
+            attachment_type = stored["ext"]
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
 
     a = Assignment(
         school_id=school_id,
@@ -2750,19 +4658,122 @@ def api_teacher_create_assignment():
         attachment_path=attachment_path,
         attachment_name=attachment_name,
         attachment_type=attachment_type,
+        allow_resubmission=allow_resubmission,
+        allow_late_submission=allow_late_submission,
+        allow_zip=allow_zip,
+        max_marks=max_marks,
+        max_file_size_mb=max_file_size_mb,
+        max_attachments=max_attachments,
     )
-    db.session.add(a)
-    record_activity(
-        "assignment",
-        "assignment_created",
-        f"Assignment '{title}' created for class ID {class_id}.",
-        school_id=school_id,
-        target_type="assignment",
-        target_id=title,
-        commit=False,
-    )
-    db.session.commit()
+    try:
+        db.session.add(a)
+        db.session.flush()
+
+        # Notify all active students in the class and their linked parents (deduplicated)
+        due_label = due_dt.strftime("%Y-%m-%d")
+        class_students = Student.query.filter_by(school_id=school_id, class_id=class_id, status="active").all()
+        notified_parents = set()
+        for stu in class_students:
+            stu_uid, p_uids = _get_student_and_parent_user_ids(stu, school_id)
+            if stu_uid:
+                _send_notification_dedup(
+                    stu_uid,
+                    school_id,
+                    f"New {subj_obj.name} assignment: '{title}' (Due: {due_label}).",
+                    "assignment",
+                )
+            for p_uid in p_uids:
+                key = (p_uid, stu.id)
+                if key not in notified_parents:
+                    notified_parents.add(key)
+                    _send_notification_dedup(
+                        p_uid,
+                        school_id,
+                        f"New {subj_obj.name} assignment for {stu.full_name}: '{title}' (Due: {due_label}).",
+                        "assignment",
+                    )
+
+        record_activity(
+            "assignment",
+            "assignment_created",
+            f"Assignment '{title}' created for class ID {class_id}.",
+            school_id=school_id,
+            target_type="assignment",
+            target_id=title,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if attachment_path:
+            storage_service.delete_file(
+                attachment_path,
+                local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to save assignment record: %s", exc)
+        return jsonify({"error": "Failed to save assignment. Please try again."}), 500
     return jsonify({"message": "Assignment created successfully.", "id": a.id}), 201
+
+
+@api.route("/teacher/assignments/<int:assignment_id>/settings", methods=["PATCH", "PUT"])
+@login_required
+def api_teacher_update_assignment_settings(assignment_id: int):
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    a = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or a.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can update assignment settings."}), 403
+
+    data = request.get_json(silent=True) or request.form
+    if "allow_resubmission" in data:
+        a.allow_resubmission = _parse_bool_flag(data.get("allow_resubmission"), True)
+    if "allow_late_submission" in data:
+        a.allow_late_submission = _parse_bool_flag(data.get("allow_late_submission"), True)
+    if "allow_zip" in data:
+        a.allow_zip = _parse_bool_flag(data.get("allow_zip"), False)
+    if "max_marks" in data and data.get("max_marks") not in (None, ""):
+        try:
+            mm = float(data.get("max_marks"))
+            if mm <= 0 or mm > 1000:
+                return jsonify({"error": "Maximum marks must be between 1 and 1000."}), 400
+            a.max_marks = mm
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid maximum marks."}), 400
+    if "max_file_size_mb" in data and data.get("max_file_size_mb") not in (None, ""):
+        try:
+            a.max_file_size_mb = max(1, min(50, int(data.get("max_file_size_mb"))))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid file size limit."}), 400
+    if "due_date" in data or "deadline" in data:
+        raw_dl = (data.get("due_date") or data.get("deadline") or "").strip()
+        if raw_dl:
+            try:
+                a.deadline = (
+                    datetime.datetime.fromisoformat(raw_dl.replace("Z", ""))
+                    if len(raw_dl) > 10
+                    else datetime.datetime.strptime(raw_dl, "%Y-%m-%d")
+                )
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid deadline date format."}), 400
+
+    db.session.commit()
+    return jsonify({
+        "message": "Assignment settings updated.",
+        "assignment": {
+            "id": a.id,
+            "allow_resubmission": bool(a.allow_resubmission),
+            "allow_late_submission": bool(a.allow_late_submission),
+            "allow_zip": bool(a.allow_zip),
+            "max_marks": float(a.max_marks or 100.0),
+            "max_file_size_mb": int(a.max_file_size_mb or 15),
+            "deadline": a.deadline.isoformat() if a.deadline else None,
+        },
+    })
 
 
 @api.route("/assignments/<int:assignment_id>/attachment", methods=["GET"])
@@ -2778,14 +4789,10 @@ def api_download_assignment_attachment(assignment_id: int):
         authorized = True
     elif current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if teacher_rec:
-            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
-            if assignment.class_id in assigned_cids or assignment.teacher_id == teacher_rec.id:
-                authorized = True
+        if teacher_rec and assignment.teacher_id == teacher_rec.id:
+            authorized = True
     elif current_user.role == "student":
-        student_rec = Student.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not student_rec:
-            student_rec = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+        student_rec = _resolve_current_student(school_id)
         if student_rec and student_rec.class_id == assignment.class_id:
             authorized = True
     elif current_user.role == "parent":
@@ -2793,23 +4800,29 @@ def api_download_assignment_attachment(assignment_id: int):
         if parent_rec:
             links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
             for lk in links:
-                if lk.student and lk.student.class_id == assignment.class_id:
+                if lk.student and lk.student.school_id == school_id and lk.student.class_id == assignment.class_id:
                     authorized = True
                     break
 
     if not authorized:
         return jsonify({"error": "You are not authorized to download this assignment attachment."}), 403
 
-    filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], assignment.attachment_path)
-    if not os.path.exists(filepath):
-        filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], os.path.basename(assignment.attachment_path))
-    if not os.path.exists(filepath):
-        return jsonify({"error": "Attachment file not found on disk."}), 404
+    try:
+        file_buf, content_type = storage_service.download_file(
+            assignment.attachment_path,
+            local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Attachment file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
 
+    inline = request.args.get("inline") in ("1", "true")
     return send_file(
-        filepath,
-        as_attachment=True,
-        download_name=assignment.attachment_name or os.path.basename(filepath),
+        file_buf,
+        mimetype=content_type,
+        as_attachment=not inline,
+        download_name=assignment.attachment_name or os.path.basename(assignment.attachment_path),
     )
 
 
@@ -2821,25 +4834,71 @@ def api_teacher_submissions(assignment_id):
         return err
     school_id = get_current_school_id()
     assignment = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
-    subs = Submission.query.filter_by(school_id=school_id, assignment_id=assignment_id).all()
-    student_map = {
-        s.id: f"{s.first_name} {s.last_name} ({s.admission_no})"
-        for s in Student.query.filter_by(school_id=school_id).all()
-    }
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or (assignment.teacher_id and assignment.teacher_id != teacher_rec.id):
+            return jsonify({"error": "You are not authorized to view submissions for this assignment."}), 403
+
+    all_subs = (
+        Submission.query.filter_by(school_id=school_id, assignment_id=assignment_id)
+        .order_by(Submission.version_number.desc(), Submission.id.desc())
+        .all()
+    )
+    class_students = (
+        Student.query.filter_by(school_id=school_id, class_id=assignment.class_id, status="active")
+        .order_by(Student.last_name.asc(), Student.first_name.asc())
+        .all()
+    )
+    student_map = {s.id: s for s in Student.query.filter_by(school_id=school_id).all()}
+
+    history_by_sid: dict[int, list[Submission]] = {}
+    for sub in all_subs:
+        history_by_sid.setdefault(sub.student_id, []).append(sub)
+
+    latest_subs: list[dict] = []
+    for sid, subs_list in history_by_sid.items():
+        latest = subs_list[0]
+        stu = student_map.get(sid)
+        item = _serialize_submission(latest, assignment)
+        item["student_name"] = f"{stu.full_name} ({stu.admission_no})" if stu else "—"
+        item["admission_no"] = stu.admission_no if stu else ""
+        item["history_count"] = len(subs_list)
+        item["history"] = [_serialize_submission(h, assignment) for h in subs_list]
+        latest_subs.append(item)
+
+    student_roster = []
+    for stu in class_students:
+        stu_hist = history_by_sid.get(stu.id, [])
+        latest = stu_hist[0] if stu_hist else None
+        student_roster.append({
+            "student_id": stu.id,
+            "student_name": stu.full_name,
+            "admission_no": stu.admission_no,
+            "avatar_url": _avatar_url_for("student", stu.id, _record_avatar_path(stu)),
+            "status": (latest.status or ("graded" if latest.marks is not None else "submitted")) if latest else "not_submitted",
+            "is_late": bool(latest.is_late) if latest else False,
+            "latest_submission": _serialize_submission(latest, assignment) if latest else None,
+            "history": [_serialize_submission(h, assignment) for h in stu_hist],
+        })
+
+    counts = _assignment_counts_for_teacher(assignment, school_id)
     return jsonify({
-        "assignment": {"id": assignment.id, "title": assignment.title},
-        "submissions": [
-            {
-                "id": sub.id,
-                "student_id": sub.student_id,
-                "student_name": student_map.get(sub.student_id, "—"),
-                "file_path": sub.file_path,
-                "marks": sub.marks,
-                "feedback": sub.feedback,
-                "submitted_at": sub.submitted_at.isoformat() if sub.submitted_at else None,
-            }
-            for sub in subs
-        ],
+        "assignment": {
+            "id": assignment.id,
+            "title": assignment.title,
+            "description": assignment.description or "",
+            "deadline": assignment.deadline.isoformat() if assignment.deadline else None,
+            "max_marks": float(assignment.max_marks or 100.0),
+            "allow_resubmission": bool(assignment.allow_resubmission if assignment.allow_resubmission is not None else True),
+            "allow_late_submission": bool(assignment.allow_late_submission if assignment.allow_late_submission is not None else True),
+            "allow_zip": bool(assignment.allow_zip),
+            "max_file_size_mb": int(assignment.max_file_size_mb or 15),
+            "max_attachments": int(assignment.max_attachments or 5),
+            **counts,
+        },
+        "submissions": latest_subs,
+        "student_roster": student_roster,
     })
 
 
@@ -2851,16 +4910,91 @@ def api_teacher_grade_submission(submission_id):
         return err
     school_id = get_current_school_id()
     sub = Submission.query.filter_by(id=submission_id, school_id=school_id).first_or_404()
+    assignment = Assignment.query.filter_by(id=sub.assignment_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "Only the authoring teacher or administrator can grade this submission."}), 403
+        if assignment.teacher_id and assignment.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can grade this submission."}), 403
+        if not assignment.teacher_id:
+            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+            if assignment.class_id not in assigned_cids:
+                return jsonify({"error": "You are not assigned to teach this class."}), 403
+
+    if sub.is_latest is False:
+        return jsonify({"error": "Cannot grade or return a superseded submission version. Please grade the student's latest version."}), 400
+
     data = request.get_json(silent=True) or request.form
-    try:
-        marks = float(data.get("marks"))
-    except (ValueError, TypeError):
-        return jsonify({"error": "Valid numeric marks are required."}), 400
+    action = (data.get("action") or "grade").strip().lower()
     feedback = (data.get("feedback") or "").strip()
-    sub.marks = marks
-    sub.feedback = feedback
+    max_marks = float(assignment.max_marks or 100.0)
+
+    if action == "return":
+        sub.status = "returned"
+        sub.feedback = feedback
+        sub.allow_resubmit = True
+        sub.returned_at = utc_now()
+        if data.get("marks") not in (None, ""):
+            try:
+                m_val = float(data.get("marks"))
+                if m_val < 0 or m_val > max_marks:
+                    return jsonify({"error": f"Marks must be between 0 and {max_marks:g}."}), 400
+                sub.marks = m_val
+            except (ValueError, TypeError):
+                return jsonify({"error": "Valid numeric marks are required."}), 400
+        action_msg = "Submission returned to student for correction."
+    else:
+        try:
+            marks = float(data.get("marks"))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Valid numeric marks are required."}), 400
+        if marks < 0 or marks > max_marks:
+            return jsonify({"error": f"Marks must be between 0 and {max_marks:g}."}), 400
+        sub.marks = marks
+        sub.feedback = feedback
+        sub.status = "graded"
+        sub.graded_at = utc_now()
+        sub.graded_by_user_id = current_user.id
+        if "allow_resubmit" in data:
+            sub.allow_resubmit = _parse_bool_flag(data.get("allow_resubmit"), False)
+        action_msg = "Submission graded successfully."
+
+    # Notify student and linked parents (deduplicated)
+    stu = db.session.get(Student, sub.student_id)
+    if stu and stu.school_id == school_id:
+        stu_uid, parent_uids = _get_student_and_parent_user_ids(stu, school_id)
+        if action == "return":
+            stu_msg = f"Assignment '{assignment.title}' was returned for correction.{' Feedback: ' + feedback[:120] if feedback else ''}"
+            par_msg = f"{stu.full_name}'s assignment '{assignment.title}' was returned for correction by the teacher."
+            n_type = "assignment_returned"
+        else:
+            pct = max(0.0, min(100.0, (float(sub.marks) / max_marks) * 100.0))
+            grade_str = calculate_grade(pct)
+            stu_msg = f"Assignment '{assignment.title}' graded: {sub.marks:g}/{max_marks:g} ({grade_str}).{' Feedback: ' + feedback[:100] if feedback else ''}"
+            par_msg = f"{stu.full_name}'s assignment '{assignment.title}' has been graded: {sub.marks:g}/{max_marks:g} ({grade_str})."
+            n_type = "assignment_graded"
+
+        if stu_uid:
+            _send_notification_dedup(stu_uid, school_id, stu_msg, n_type)
+        for p_uid in parent_uids:
+            _send_notification_dedup(p_uid, school_id, par_msg, n_type)
+
+    record_activity(
+        "academic",
+        "submission_returned" if action == "return" else "submission_graded",
+        f"Submission #{sub.id} for '{assignment.title}' {'returned for correction' if action == 'return' else f'graded ({sub.marks}/{max_marks})'}.",
+        school_id=school_id,
+        target_type="submission",
+        target_id=str(sub.id),
+        commit=False,
+    )
     db.session.commit()
-    return jsonify({"message": "Submission graded successfully."})
+    return jsonify({
+        "message": action_msg,
+        "submission": _serialize_submission(sub, assignment),
+    })
 
 
 @api.route("/teacher/results/<int:class_id>/<int:subject_id>/<int:exam_id>", methods=["GET", "POST"])
@@ -2891,20 +5025,37 @@ def api_teacher_results(class_id, subject_id, exam_id):
 
     if request.method == "GET":
         existing = {
-            r.student_id: r.marks
+            r.student_id: {
+                "marks": r.marks,
+                "status": getattr(r, "status", "published") or "published",
+                "remarks": getattr(r, "remarks", "") or "",
+            }
             for r in Result.query.filter_by(school_id=school_id, subject_id=subject_id, exam_id=exam_id).all()
         }
+        overall_status = "unrecorded"
+        if existing:
+            statuses = [v["status"] for v in existing.values()]
+            if all(st == "published" for st in statuses):
+                overall_status = "published"
+            elif any(st == "submitted" for st in statuses):
+                overall_status = "submitted"
+            else:
+                overall_status = "draft"
+
         return jsonify({
             "subject_name": subject.name,
             "exam_name": exam.name,
+            "overall_status": overall_status,
             "students": [
                 {
                     "id": s.id,
                     "admission_no": s.admission_no,
                     "first_name": s.first_name,
                     "last_name": s.last_name,
-                    "marks": existing.get(s.id, ""),
-                    "grade": calculate_grade(existing[s.id]) if s.id in existing else "—",
+                    "marks": existing[s.id]["marks"] if s.id in existing else "",
+                    "remarks": existing[s.id]["remarks"] if s.id in existing else "",
+                    "status": existing[s.id]["status"] if s.id in existing else "draft",
+                    "grade": calculate_grade(existing[s.id]["marks"]) if s.id in existing else "—",
                 }
                 for s in students
             ],
@@ -2912,7 +5063,41 @@ def api_teacher_results(class_id, subject_id, exam_id):
 
     data = request.get_json(silent=True) or {}
     marks_map = data.get("marks") or {}
+    remarks_map = data.get("remarks") or {}
+    action = data.get("action") or "submit_for_approval"
+    target_status = "draft" if action == "save_draft" else "submitted"
     saved_count = 0
+    student_ids = [s.id for s in students]
+
+    # Lock check: Teachers cannot modify batches that are currently under review or already published
+    if current_user.role == "teacher":
+        locked_res = Result.query.filter(
+            Result.school_id == school_id,
+            Result.subject_id == subject_id,
+            Result.exam_id == exam_id,
+            Result.student_id.in_(student_ids),
+            Result.status.in_(["submitted", "published"]),
+        ).first()
+        if locked_res:
+            if locked_res.status == "submitted":
+                return jsonify({
+                    "error": "This examination batch is currently submitted for administrator review and locked. Contact your school administrator to request revisions."
+                }), 403
+            elif locked_res.status == "published":
+                return jsonify({
+                    "error": "These examination marks have already been approved and published. Published results cannot be modified without administrator authorization."
+                }), 403
+
+    if not marks_map and target_status == "submitted":
+        existing_res_list = Result.query.filter(
+            Result.school_id == school_id,
+            Result.subject_id == subject_id,
+            Result.exam_id == exam_id,
+            Result.student_id.in_(student_ids),
+        ).all()
+        for r in existing_res_list:
+            r.status = "submitted"
+            saved_count += 1
 
     for s in students:
         raw_val = marks_map.get(str(s.id), marks_map.get(s.id))
@@ -2925,11 +5110,16 @@ def api_teacher_results(class_id, subject_id, exam_id):
         if score < 0 or score > 100:
             return jsonify({"error": f"Marks for {s.first_name} must be between 0 and 100."}), 400
 
+        student_remark = remarks_map.get(str(s.id)) or remarks_map.get(s.id)
+
         existing_res = Result.query.filter_by(
             school_id=school_id, student_id=s.id, subject_id=subject_id, exam_id=exam_id
         ).first()
         if existing_res:
             existing_res.marks = score
+            existing_res.status = target_status
+            if student_remark is not None:
+                existing_res.remarks = student_remark
         else:
             db.session.add(
                 Result(
@@ -2938,21 +5128,39 @@ def api_teacher_results(class_id, subject_id, exam_id):
                     subject_id=subject_id,
                     exam_id=exam_id,
                     marks=score,
+                    status=target_status,
+                    remarks=student_remark,
                 )
             )
         saved_count += 1
 
+    if target_status == "submitted" and saved_count == 0:
+        return jsonify({"error": "Cannot submit an empty examination batch for approval. Please enter at least one mark."}), 400
+
+    status_label = "draft saved" if target_status == "draft" else "submitted for administrator review"
     record_activity(
         "exam",
         "results_recorded",
-        f"Examination results updated for {subject.name} ({exam.name}) — {saved_count} student record(s).",
+        f"Examination marks ({status_label}) for {subject.name} ({exam.name}) — {saved_count} student record(s).",
         school_id=school_id,
         target_type="exam",
         target_id=exam.name,
         commit=False,
     )
+    if target_status == "submitted":
+        admin_user = User.query.filter_by(school_id=school_id, role="admin").first()
+        if admin_user:
+            send_notification(
+                admin_user.id,
+                school_id,
+                f"New exam marks submitted for approval: {subject.name} ({exam.name}) - {saved_count} student(s).",
+                "exam",
+            )
     db.session.commit()
-    return jsonify({"message": f"Saved exam marks for {saved_count} student(s)."})
+    return jsonify({
+        "message": f"Saved {saved_count} mark(s) as {target_status}.",
+        "status": target_status,
+    })
 
 
 @api.route("/teacher/materials", methods=["POST"])
@@ -2962,16 +5170,18 @@ def api_teacher_upload_material():
     if err:
         return err
     school_id = get_current_school_id()
-    title = (request.form.get("title") or "").strip()
-    description = (request.form.get("description") or "").strip()
-    class_id = request.form.get("class_id")
-    subject_id = request.form.get("subject_id")
-    term_id = request.form.get("term_id")
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    class_id = data.get("class_id")
+    subject_id = data.get("subject_id")
+    term_id = data.get("term_id")
     file = request.files.get("file")
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
 
-    if not all([title, description, class_id, subject_id, file]) or not file.filename:
+    if not all([title, description, class_id, subject_id]) or (not uploaded_blob_url and (not file or not file.filename)):
         return jsonify({"error": "Title, description, class, subject, and file are required."}), 400
-    if not allowed_file(file.filename):
+    if not uploaded_blob_url and not allowed_file(file.filename):
         return jsonify({"error": "File type not allowed."}), 400
 
     try:
@@ -3004,31 +5214,57 @@ def api_teacher_upload_material():
         if class_subjects and subject_id not in class_subjects:
             return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
 
-    file.seek(0, os.SEEK_END)
-    file_size = file.tell()
-    file.seek(0)
-    if file_size > 15 * 1024 * 1024:
-        return jsonify({"error": "Study material exceeds the 15 MB limit."}), 400
+    try:
+        if uploaded_blob_url:
+            orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+            storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            stored = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="materials",
+                max_bytes=15 * 1024 * 1024,
+            )
+        else:
+            stored = storage_service.upload_file(
+                file,
+                school_id=school_id,
+                category="materials",
+                max_bytes=15 * 1024 * 1024,
+                local_dir=current_app.config.get("UPLOAD_FOLDER"),
+            )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError as fnf:
+        return jsonify({"error": str(fnf)}), 404
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
 
-    filename = f"{school_id}_{int(utc_now().timestamp())}_{secure_filename(file.filename)}"
-    os.makedirs(current_app.config["UPLOAD_FOLDER"], exist_ok=True)
-    file.save(os.path.join(current_app.config["UPLOAD_FOLDER"], filename))
-
-    mat = Material(
-        school_id=school_id,
-        title=title,
-        description=description,
-        filename=filename,
-        teacher_id=teacher_rec.id if teacher_rec else None,
-        class_id=class_id,
-        subject_id=subject_id,
-        term_id=term_id_int,
-        file_size=file_size,
-        is_archived=False,
-    )
-    db.session.add(mat)
-    db.session.commit()
-    return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
+    try:
+        mat = Material(
+            school_id=school_id,
+            title=title,
+            description=description,
+            filename=stored["stored_ref"],
+            teacher_id=teacher_rec.id if teacher_rec else None,
+            class_id=class_id,
+            subject_id=subject_id,
+            term_id=term_id_int,
+            file_size=stored["file_size"],
+            is_archived=False,
+        )
+        db.session.add(mat)
+        db.session.commit()
+        return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
+    except Exception as exc:
+        db.session.rollback()
+        storage_service.delete_file(
+            stored["stored_ref"],
+            local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+        )
+        current_app.logger.exception("Failed to save study material: %s", exc)
+        return jsonify({"error": "Failed to upload study material. Please try again."}), 500
 
 
 @api.route("/materials/<int:material_id>/download", methods=["GET"])
@@ -3042,33 +5278,38 @@ def api_download_material(material_id: int):
         authorized = True
     elif current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if teacher_rec:
-            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
-            if mat.class_id in assigned_cids or mat.teacher_id == teacher_rec.id:
-                authorized = True
-    elif current_user.role == "student":
-        student_rec = Student.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not student_rec:
-            student_rec = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
-        if student_rec and student_rec.class_id == mat.class_id:
+        if teacher_rec and mat.teacher_id == teacher_rec.id:
             authorized = True
+    elif current_user.role == "student":
+        if not getattr(mat, "is_archived", False):
+            student_rec = _resolve_current_student(school_id)
+            if student_rec and student_rec.class_id == mat.class_id:
+                authorized = True
     elif current_user.role == "parent":
-        parent_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if parent_rec:
-            links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
-            for lk in links:
-                if lk.student and lk.student.class_id == mat.class_id:
-                    authorized = True
-                    break
+        if not getattr(mat, "is_archived", False):
+            parent_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+            if parent_rec:
+                links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
+                for lk in links:
+                    if lk.student and lk.student.school_id == school_id and lk.student.class_id == mat.class_id:
+                        authorized = True
+                        break
 
     if not authorized:
         return jsonify({"error": "You are not authorized to download this study material."}), 403
 
-    filepath = os.path.join(current_app.config["UPLOAD_FOLDER"], mat.filename)
-    if not os.path.exists(filepath):
-        return jsonify({"error": "Material file not found on disk."}), 404
+    try:
+        file_buf, content_type = storage_service.download_file(
+            mat.filename,
+            local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Material file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
 
-    return send_file(filepath, as_attachment=True, download_name=mat.filename)
+    download_name = os.path.basename(mat.filename.split("?")[0]) if mat.filename else f"material_{mat.id}"
+    return send_file(file_buf, mimetype=content_type, as_attachment=True, download_name=download_name)
 
 
 @api.route("/materials/<int:material_id>/archive", methods=["POST"])
@@ -3079,7 +5320,7 @@ def api_archive_material(material_id: int):
 
     if current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not teacher_rec or (mat.teacher_id != teacher_rec.id and mat.teacher_id is not None):
+        if not teacher_rec or mat.teacher_id != teacher_rec.id:
             return jsonify({"error": "Only the authoring teacher or administrator can archive this material."}), 403
     elif current_user.role != "admin":
         return jsonify({"error": "Unauthorized."}), 403
@@ -3098,6 +5339,541 @@ def api_archive_material(material_id: int):
     })
 
 
+@api.route("/materials/<int:material_id>", methods=["DELETE"])
+@login_required
+def api_delete_material(material_id: int):
+    school_id = get_current_school_id()
+    mat = Material.query.filter_by(id=material_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or mat.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can delete this material."}), 403
+    elif current_user.role != "admin":
+        return jsonify({"error": "Unauthorized."}), 403
+
+    try:
+        stored_ref = mat.filename
+        title = mat.title
+        db.session.delete(mat)
+        db.session.commit()
+        if stored_ref:
+            storage_service.delete_file(
+                stored_ref,
+                local_dirs=[current_app.config.get("UPLOAD_FOLDER")],
+            )
+        return jsonify({"message": f"Material '{title}' deleted successfully."})
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Failed to delete study material %s: %s", material_id, exc)
+        return jsonify({"error": "Failed to delete study material."}), 500
+
+
+@api.route("/teacher/assignments/<int:assignment_id>", methods=["DELETE"])
+@login_required
+def api_delete_assignment(assignment_id: int):
+    school_id = get_current_school_id()
+    a = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or a.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can delete this assignment."}), 403
+    elif current_user.role != "admin":
+        return jsonify({"error": "Unauthorized."}), 403
+
+    subs_count = Submission.query.filter_by(school_id=school_id, assignment_id=a.id).count()
+    if subs_count > 0:
+        return jsonify({
+            "error": "This assignment already has student submissions and cannot be deleted to preserve grading history."
+        }), 400
+
+    title = a.title
+    att_ref = a.attachment_path
+    db.session.delete(a)
+    db.session.commit()
+    if att_ref:
+        storage_service.delete_file(
+            att_ref,
+            local_dirs=[current_app.config.get("ASSIGNMENT_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    return jsonify({"message": f"Assignment '{title}' deleted successfully."})
+
+
+# ══════════════════════════════════════════════════════════════════
+#  CLASSROOM NOTES MODULE (Teacher / Student / Parent / Admin)
+# ══════════════════════════════════════════════════════════════════
+
+@api.route("/storage/client-upload-token", methods=["POST"])
+@login_required
+def api_storage_client_upload_token():
+    """
+    Issue a short-lived, narrowly scoped Vercel Blob client upload token for files
+    larger than Vercel's 4.5 MB serverless request body limit.
+    Enforces role, tenant isolation, teacher class/subject assignment (or student
+    assignment class ownership for `submissions`), allowed file extensions, and
+    per-category max file size. Never exposes BLOB_READ_WRITE_TOKEN.
+    """
+    err = _require_role("teacher", "admin", "student")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or {}
+
+    category = (data.get("category") or "").strip().lower()
+    if current_user.role == "student":
+        if category != "submissions":
+            return jsonify({"error": "Students may only request upload tokens for assignment submissions."}), 403
+    elif category not in ("classroom_notes", "materials", "assignments", "submissions"):
+        return jsonify({"error": "Invalid upload category."}), 400
+
+    filename = (data.get("filename") or "").strip()
+    content_type = (data.get("content_type") or "").strip() or None
+    try:
+        file_size = int(data.get("file_size") or 0)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid file size."}), 400
+
+    allowed_exts = None
+    upload_subpath = None
+    if current_user.role == "student":
+        stu = _resolve_current_student(school_id)
+        if not stu:
+            return jsonify({"error": "Student profile not found."}), 404
+        raw_aid = data.get("assignment_id")
+        try:
+            aid = int(raw_aid)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Valid assignment_id is required to initiate submission upload."}), 400
+        assignment = Assignment.query.filter_by(id=aid, school_id=school_id).first()
+        if not assignment or assignment.class_id != stu.class_id:
+            return jsonify({"error": "You are not authorized to submit to this assignment."}), 403
+        latest_sub = (
+            Submission.query.filter_by(school_id=school_id, assignment_id=assignment.id, student_id=stu.id)
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .first()
+        )
+        if not _can_student_resubmit(assignment, latest_sub):
+            return jsonify({"error": "Submissions or resubmissions are currently closed for this assignment."}), 403
+        allowed_exts = _assignment_allowed_extensions(assignment)
+        max_bytes = _assignment_max_file_bytes(assignment)
+        upload_subpath = f"assignment_{assignment.id}/student_{stu.id}"
+    else:
+        class_id = data.get("class_id")
+        subject_id = data.get("subject_id")
+        if class_id is not None and str(class_id).strip() != "":
+            try:
+                class_id = int(class_id)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid class selected."}), 400
+            if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
+                return jsonify({"error": "Invalid class."}), 404
+        else:
+            class_id = None
+
+        if subject_id is not None and str(subject_id).strip() != "":
+            try:
+                subject_id = int(subject_id)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid subject selected."}), 400
+            if not Subject.query.filter_by(id=subject_id, school_id=school_id).first():
+                return jsonify({"error": "Invalid subject."}), 404
+        else:
+            subject_id = None
+
+        if current_user.role == "teacher":
+            teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+            if not teacher_rec:
+                return jsonify({"error": "No teacher profile found for your account."}), 403
+            if class_id is None:
+                return jsonify({"error": "Assigned class is required to initiate a file upload."}), 400
+            assigned_cids, _, class_subj_map = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+            if class_id not in assigned_cids:
+                return jsonify({"error": "You are not authorized to upload files for this class."}), 403
+            class_subjects = class_subj_map.get(class_id, [])
+            if subject_id is not None and class_subjects and subject_id not in class_subjects:
+                return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
+
+        max_bytes = 10 * 1024 * 1024 if category == "assignments" else 15 * 1024 * 1024
+
+    try:
+        token_info = storage_service.generate_client_upload_token(
+            school_id=school_id,
+            category=category,
+            filename=filename,
+            file_size=file_size,
+            content_type=content_type,
+            max_bytes=max_bytes,
+            allowed_extensions=allowed_exts,
+            subpath=upload_subpath,
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_TOKEN_FAILED"}), 502
+
+    return jsonify(token_info), 200
+
+
+def _save_classroom_note_file(uploaded_file, school_id: int):
+    if not uploaded_file or not uploaded_file.filename:
+        return None, None, None, None
+    stored = storage_service.upload_file(
+        uploaded_file,
+        school_id=school_id,
+        category="classroom_notes",
+        max_bytes=15 * 1024 * 1024,
+        local_dir=current_app.config.get("CLASSROOM_NOTES_UPLOAD")
+        or os.path.join(current_app.config.get("UPLOAD_FOLDER", "/tmp/uploads"), "classroom_notes"),
+    )
+    return stored["stored_ref"], stored["original_name"], stored["ext"], stored["file_size"]
+
+
+@api.route("/teacher/notes", methods=["GET", "POST"])
+@login_required
+def api_teacher_notes():
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    teacher_rec = None
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found for your account."}), 403
+
+    if request.method == "GET":
+        q = ClassroomNote.query.filter_by(school_id=school_id)
+        if current_user.role == "teacher":
+            q = q.filter_by(teacher_id=teacher_rec.id)
+        notes = q.order_by(ClassroomNote.created_at.desc()).all()
+        class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+        subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+        teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in Teacher.query.filter_by(school_id=school_id).all()}
+        return jsonify({
+            "notes": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "description": n.description or "",
+                    "topic": n.topic or "",
+                    "class_id": n.class_id,
+                    "class_name": class_map.get(n.class_id, "—"),
+                    "subject_id": n.subject_id,
+                    "subject_name": subj_map.get(n.subject_id, "—"),
+                    "teacher_id": n.teacher_id,
+                    "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                    "has_attachment": bool(n.attachment_path),
+                    "attachment_name": n.attachment_name,
+                    "attachment_type": n.attachment_type,
+                    "file_size": n.file_size,
+                    "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                    "is_published": bool(n.is_published),
+                    "is_archived": bool(n.is_archived),
+                    "created_at": n.created_at.isoformat() if n.created_at else None,
+                    "is_author": bool(teacher_rec and n.teacher_id == teacher_rec.id),
+                }
+                for n in notes
+            ]
+        })
+
+    # POST: Create new classroom note
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    topic = (data.get("topic") or "").strip() or None
+    class_id = data.get("class_id")
+    subject_id = data.get("subject_id")
+    pub_date_str = (data.get("publication_date") or "").strip()
+    raw_pub = data.get("is_published", "true")
+    is_published = str(raw_pub).lower() not in ("false", "0", "no", "draft")
+
+    if not all([title, class_id, subject_id]):
+        return jsonify({"error": "Title, class, and subject are required."}), 400
+
+    try:
+        class_id = int(class_id)
+        subject_id = int(subject_id)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid class or subject."}), 400
+
+    if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
+        return jsonify({"error": "Invalid class."}), 404
+    if not Subject.query.filter_by(id=subject_id, school_id=school_id).first():
+        return jsonify({"error": "Invalid subject."}), 404
+
+    if current_user.role == "teacher":
+        assigned_cids, _, class_subj_map = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        if class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to upload classroom notes for this class."}), 403
+        class_subjects = class_subj_map.get(class_id, [])
+        if class_subjects and subject_id not in class_subjects:
+            return jsonify({"error": "You are not assigned to teach this subject in this class."}), 403
+
+    publication_date = datetime.date.today()
+    if pub_date_str:
+        try:
+            publication_date = datetime.datetime.strptime(pub_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"error": "Invalid publication date format (expected YYYY-MM-DD)."}), 400
+
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
+    uploaded_file = request.files.get("file") or request.files.get("attachment")
+    try:
+        if uploaded_blob_url:
+            orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="classroom_notes",
+                max_bytes=15 * 1024 * 1024,
+            )
+            stored_name, file_size = verified["stored_ref"], verified["file_size"]
+        else:
+            stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError as fnf:
+        return jsonify({"error": str(fnf)}), 404
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+
+    note = ClassroomNote(
+        school_id=school_id,
+        teacher_id=teacher_rec.id if teacher_rec else None,
+        created_by_id=current_user.id,
+        class_id=class_id,
+        subject_id=subject_id,
+        title=title,
+        description=description,
+        topic=topic,
+        attachment_path=stored_name,
+        attachment_name=orig_name,
+        attachment_type=ext,
+        file_size=file_size,
+        publication_date=publication_date,
+        is_published=is_published,
+        is_archived=False,
+    )
+    try:
+        db.session.add(note)
+        record_activity(
+            "classroom_notes",
+            "note_created",
+            f"Classroom note '{title}' uploaded for class ID {class_id}.",
+            school_id=school_id,
+            target_type="classroom_note",
+            target_id=title,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if stored_name:
+            storage_service.delete_file(
+                stored_name,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to persist classroom note record: %s", exc)
+        return jsonify({"error": "Failed to save classroom note. Please try again."}), 500
+    return jsonify({"message": "Classroom note saved successfully.", "id": note.id}), 201
+
+
+@api.route("/teacher/notes/<int:note_id>", methods=["PUT", "DELETE"])
+@login_required
+def api_teacher_note_detail(note_id: int):
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or note.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can modify this classroom note."}), 403
+
+    if request.method == "DELETE":
+        stored_ref = note.attachment_path
+        title = note.title
+        try:
+            db.session.delete(note)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            current_app.logger.exception("Failed to delete classroom note %s: %s", note_id, exc)
+            return jsonify({"error": "Failed to delete classroom note."}), 500
+        if stored_ref:
+            storage_service.delete_file(
+                stored_ref,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        return jsonify({"message": f"Classroom note '{title}' deleted successfully."})
+
+    # PUT: Update title, description, topic, publication_date, is_published, or replace attachment
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    if "title" in data and (data.get("title") or "").strip():
+        note.title = data.get("title").strip()
+    if "description" in data:
+        note.description = (data.get("description") or "").strip()
+    if "topic" in data:
+        note.topic = (data.get("topic") or "").strip() or None
+    if "publication_date" in data and (data.get("publication_date") or "").strip():
+        try:
+            note.publication_date = datetime.datetime.strptime(data.get("publication_date").strip(), "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"error": "Invalid publication date format."}), 400
+    if "is_published" in data:
+        note.is_published = str(data.get("is_published")).lower() not in ("false", "0", "no", "draft")
+
+    old_attachment_ref = note.attachment_path
+    new_attachment_ref = None
+    uploaded_blob_url = (data.get("uploaded_blob_url") or "").strip()
+    uploaded_file = request.files.get("file") or request.files.get("attachment")
+    if uploaded_blob_url:
+        orig_name = (data.get("uploaded_file_name") or "").strip() or os.path.basename(uploaded_blob_url.split("?")[0])
+        try:
+            ext, _ = storage_service.validate_upload_metadata(orig_name, None, max_bytes=15 * 1024 * 1024)
+            verified = storage_service.verify_private_blob(
+                uploaded_blob_url,
+                school_id=school_id,
+                category="classroom_notes",
+                max_bytes=15 * 1024 * 1024,
+            )
+            stored_name, file_size = verified["stored_ref"], verified["file_size"]
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageFileNotFoundError as fnf:
+            return jsonify({"error": str(fnf)}), 404
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+        new_attachment_ref = stored_name
+        note.attachment_path = stored_name
+        note.attachment_name = orig_name
+        note.attachment_type = ext
+        note.file_size = file_size
+    elif uploaded_file and uploaded_file.filename:
+        try:
+            stored_name, orig_name, ext, file_size = _save_classroom_note_file(uploaded_file, school_id)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        except storage_service.StorageConfigurationError as sce:
+            return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+        except storage_service.StorageError as se:
+            return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+        new_attachment_ref = stored_name
+        note.attachment_path = stored_name
+        note.attachment_name = orig_name
+        note.attachment_type = ext
+        note.file_size = file_size
+
+    note.updated_at = utc_now()
+    try:
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        if new_attachment_ref:
+            storage_service.delete_file(
+                new_attachment_ref,
+                local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+        current_app.logger.exception("Failed to update classroom note %s: %s", note_id, exc)
+        return jsonify({"error": "Failed to update classroom note."}), 500
+
+    # Clean up old attachment only AFTER DB commit succeeds
+    if new_attachment_ref and old_attachment_ref and old_attachment_ref != new_attachment_ref:
+        storage_service.delete_file(
+            old_attachment_ref,
+            local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+
+    return jsonify({"message": f"Classroom note '{note.title}' updated successfully.", "id": note.id})
+
+
+@api.route("/teacher/notes/<int:note_id>/archive", methods=["POST"])
+@login_required
+def api_archive_classroom_note(note_id: int):
+    err = _require_role("teacher", "admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec or note.teacher_id != teacher_rec.id:
+            return jsonify({"error": "Only the authoring teacher or administrator can archive this classroom note."}), 403
+
+    data = request.get_json(silent=True) or {}
+    new_status = data.get("is_archived")
+    note.is_archived = (not bool(note.is_archived)) if new_status is None else bool(new_status)
+    note.updated_at = utc_now()
+    db.session.commit()
+    return jsonify({
+        "message": f"Classroom note '{note.title}' has been {'archived' if note.is_archived else 'restored'}.",
+        "is_archived": note.is_archived,
+    })
+
+
+@api.route("/notes/<int:note_id>/download", methods=["GET"])
+@login_required
+def api_download_classroom_note(note_id: int):
+    school_id = get_current_school_id()
+    note = ClassroomNote.query.filter_by(id=note_id, school_id=school_id).first_or_404()
+
+    authorized = False
+    if current_user.role == "admin":
+        authorized = True
+    elif current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if teacher_rec and note.teacher_id == teacher_rec.id:
+            authorized = True
+    elif current_user.role == "student":
+        if note.is_published and not note.is_archived:
+            stu = _resolve_current_student(school_id)
+            if stu and stu.class_id == note.class_id:
+                authorized = True
+    elif current_user.role == "parent":
+        if note.is_published and not note.is_archived:
+            p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+            if p:
+                links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
+                for lk in links:
+                    if lk.student and lk.student.school_id == school_id and lk.student.class_id == note.class_id:
+                        authorized = True
+                        break
+
+    if not authorized:
+        return jsonify({"error": "You are not authorized to download this classroom note."}), 403
+
+    if not note.attachment_path:
+        return jsonify({"error": "This classroom note does not have a file attachment."}), 404
+
+    try:
+        file_buf, content_type = storage_service.download_file(
+            note.attachment_path,
+            local_dirs=[current_app.config.get("CLASSROOM_NOTES_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Attachment file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
+
+    return send_file(
+        file_buf,
+        mimetype=content_type,
+        as_attachment=True,
+        download_name=note.attachment_name or os.path.basename(note.attachment_path.split("?")[0]),
+    )
+
+
 # ══════════════════════════════════════════════════════════════════
 #  STUDENT PORTAL
 # ══════════════════════════════════════════════════════════════════
@@ -3109,27 +5885,47 @@ def api_student_overview():
     if err:
         return err
     school_id = get_current_school_id()
-    stu = None
-    if current_user.student_id:
-        stu = Student.query.filter_by(id=current_user.student_id, school_id=school_id).first()
-    if not stu:
-        stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
+    stu = _resolve_current_student(school_id)
     if not stu:
         return jsonify({"error": "Student profile not found."}), 404
 
+    school_obj = db.session.get(School, school_id)
     school_class = SchoolClass.query.filter_by(id=stu.class_id, school_id=school_id).first()
     terms = Term.query.filter_by(school_id=school_id).all()
-    results = Result.query.filter_by(school_id=school_id, student_id=stu.id).all()
+    active_term_obj = next((t for t in terms if t.is_active), terms[0] if terms else None)
+    active_ay = db.session.get(AcademicYear, active_term_obj.academic_year_id) if (active_term_obj and active_term_obj.academic_year_id) else None
+
+    # Only show published / approved examination marks to students
+    results = (
+        Result.query.filter_by(school_id=school_id, student_id=stu.id)
+        .filter(Result.status.in_(["published", "approved"]) | Result.status.is_(None))
+        .all()
+    )
     materials = Material.query.filter_by(school_id=school_id, class_id=stu.class_id).all()
     assignments = (
         Assignment.query.filter_by(school_id=school_id, class_id=stu.class_id)
         .order_by(Assignment.created_at.desc())
         .all()
     )
-    submissions = {
-        sub.assignment_id: sub
-        for sub in Submission.query.filter_by(school_id=school_id, student_id=stu.id).all()
-    }
+    classroom_notes = (
+        ClassroomNote.query.filter_by(
+            school_id=school_id,
+            class_id=stu.class_id,
+            is_published=True,
+            is_archived=False,
+        )
+        .order_by(ClassroomNote.created_at.desc())
+        .all()
+    )
+    all_stu_subs = (
+        Submission.query.filter_by(school_id=school_id, student_id=stu.id)
+        .order_by(Submission.version_number.desc(), Submission.id.desc())
+        .all()
+    )
+    subs_history_by_aid: dict[int, list[Submission]] = {}
+    for sub in all_stu_subs:
+        subs_history_by_aid.setdefault(sub.assignment_id, []).append(sub)
+    submissions = {aid: hist[0] for aid, hist in subs_history_by_aid.items()}
     payments = (
         Payment.query.filter_by(school_id=school_id, student_id=stu.id)
         .order_by(Payment.payment_date.desc())
@@ -3145,19 +5941,59 @@ def api_student_overview():
         .all()
     )
     timetable = Timetable.query.filter_by(school_id=school_id, class_id=stu.class_id).all()
+    teachers = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in teachers}
     subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
     term_map = {t.id: t.name for t in terms}
+
+    class_teacher_name = None
+    if school_class:
+        active_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=school_id, class_id=school_class.id, status="active"
+        ).first()
+        ct_id = active_alloc.teacher_id if active_alloc else school_class.class_teacher_id
+        if ct_id and ct_id in teacher_map:
+            class_teacher_name = teacher_map[ct_id]
+
+    # Attendance statistics
+    att_records = Attendance.query.filter_by(school_id=school_id, student_id=stu.id).order_by(Attendance.date.desc()).all()
+    pres_c = sum(1 for a in att_records if a.status in ("Present", "Late"))
+    abs_c = sum(1 for a in att_records if a.status in ("Absent", "Sick", "Excused"))
+    tot_d = len(att_records)
+    att_rate = round(pres_c / tot_d * 100, 1) if tot_d > 0 else 100.0
+
+    class_name_str = school_class.name if school_class else "—"
 
     return jsonify({
         "student": {
             "id": stu.id,
             "admission_no": stu.admission_no,
             "first_name": stu.first_name,
+            "middle_name": stu.middle_name or "",
             "last_name": stu.last_name,
-            "gender": stu.gender,
+            "full_name": stu.full_name,
+            "dob": stu.dob.isoformat() if stu.dob else "",
+            "gender": stu.gender or "",
+            "phone": stu.phone or "",
+            "email": current_user.email or "",
+            "street_address": stu.street_address or "",
+            "city": stu.city or "",
+            "country": stu.country or "",
+            "address": stu.address or "",
+            "date_of_entry": stu.date_of_entry.isoformat() if stu.date_of_entry else "",
             "class_id": stu.class_id,
-            "class_name": school_class.name if school_class else "—",
+            "class_name": class_name_str,
+            "class_teacher_name": class_teacher_name,
+            "school_name": school_obj.name if school_obj else None,
+            "guardians": _serialize_student_guardians(stu, school_id),
+            "avatar_url": _avatar_url_for("student", stu.id, stu.avatar_path or current_user.avatar_path),
+            "has_avatar": bool(stu.avatar_path or current_user.avatar_path),
         },
+        "active_term": {
+            "id": active_term_obj.id,
+            "name": active_term_obj.name,
+            "academic_year": active_ay.year if active_ay else str(datetime.date.today().year),
+        } if active_term_obj else None,
         "fee_balances": [
             {
                 "term_id": t.id,
@@ -3192,33 +6028,74 @@ def api_student_overview():
             for r in results
         ],
         "assignments": [
-            {
+            (lambda a, latest, hist: {
                 "id": a.id,
                 "title": a.title,
-                "description": a.description,
+                "description": a.description or "",
                 "subject_name": subj_map.get(a.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(a.teacher_id, "School Staff"),
                 "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                 "deadline": a.deadline.isoformat() if a.deadline else None,
+                "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                 "has_attachment": bool(getattr(a, "attachment_path", None)),
                 "attachment_name": getattr(a, "attachment_name", None),
                 "attachment_type": getattr(a, "attachment_type", None),
-                "submitted": a.id in submissions,
-                "marks": submissions[a.id].marks if a.id in submissions else None,
-                "feedback": submissions[a.id].feedback if a.id in submissions else None,
-            }
+                "allow_resubmission": bool(a.allow_resubmission if a.allow_resubmission is not None else True),
+                "allow_late_submission": bool(a.allow_late_submission if a.allow_late_submission is not None else True),
+                "allow_zip": bool(getattr(a, "allow_zip", False)),
+                "max_marks": float(getattr(a, "max_marks", None) or 100.0),
+                "max_file_size_mb": int(getattr(a, "max_file_size_mb", None) or 15),
+                "max_attachments": int(getattr(a, "max_attachments", None) or 5),
+                "submitted": latest is not None,
+                "category": _compute_student_assignment_category(a, latest),
+                "submission_status": (latest.status or ("graded" if latest.marks is not None else "submitted")) if latest else "not_submitted",
+                "is_late": bool(latest.is_late) if latest else False,
+                "can_submit": _can_student_resubmit(a, latest),
+                "can_resubmit": (latest is not None) and _can_student_resubmit(a, latest),
+                "submitted_at": latest.submitted_at.isoformat() if (latest and latest.submitted_at) else None,
+                "marks": latest.marks if latest else None,
+                "grade": _serialize_submission(latest, a)["grade"] if latest else None,
+                "feedback": latest.feedback if latest else None,
+                "receipt_code": (latest.receipt_code or f"SUB-{school_id}-{a.id}-{latest.id}") if latest else None,
+                "receipt_url": f"/api/submissions/{latest.id}/receipt" if latest else None,
+                "latest_submission": _serialize_submission(latest, a) if latest else None,
+                "submission_history": [_serialize_submission(h, a) for h in hist],
+            })(a, submissions.get(a.id), subs_history_by_aid.get(a.id, []))
             for a in assignments
         ],
         "materials": [
             {
                 "id": m.id,
                 "title": m.title,
-                "description": m.description,
+                "description": m.description or "",
                 "filename": m.filename,
                 "file_size": getattr(m, "file_size", None),
                 "subject_name": subj_map.get(m.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(m.teacher_id, "School Staff"),
+                "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
             }
             for m in materials
             if not getattr(m, "is_archived", False)
+        ],
+        "classroom_notes": [
+            {
+                "id": n.id,
+                "title": n.title,
+                "description": n.description or "",
+                "topic": n.topic or "",
+                "subject_name": subj_map.get(n.subject_id, "—"),
+                "class_name": class_name_str,
+                "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                "has_attachment": bool(n.attachment_path),
+                "attachment_name": n.attachment_name,
+                "attachment_type": n.attachment_type,
+                "file_size": n.file_size,
+                "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                "created_at": n.created_at.isoformat() if n.created_at else None,
+            }
+            for n in classroom_notes
         ],
         "announcements": [
             {
@@ -3236,8 +6113,32 @@ def api_student_overview():
                 "start_time": tt.start_time,
                 "end_time": tt.end_time,
                 "subject_name": subj_map.get(tt.subject_id, "—"),
+                "teacher_name": teacher_map.get(tt.teacher_id, "—"),
+                "room": tt.room or "Main Classroom",
             }
             for tt in timetable
+        ],
+        "attendance": {
+            "present": pres_c,
+            "absent": abs_c,
+            "total": tot_d,
+            "rate": att_rate,
+            "records": [
+                {
+                    "date": a.date.isoformat(),
+                    "status": a.status,
+                    "remarks": a.remarks or "",
+                }
+                for a in att_records[:30]
+            ],
+        },
+        "terms": [
+            {
+                "id": t.id,
+                "name": t.name,
+                "is_active": t.is_active,
+            }
+            for t in terms
         ],
     })
 
@@ -3249,37 +6150,468 @@ def api_student_submit_assignment(assignment_id):
     if err:
         return err
     school_id = get_current_school_id()
-    stu = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first_or_404()
-    assignment = Assignment.query.filter_by(id=assignment_id, school_id=school_id, class_id=stu.class_id).first_or_404()
-    file = request.files.get("file")
+    stu = _resolve_current_student(school_id)
+    if not stu:
+        return jsonify({"error": "Student profile not found."}), 404
 
-    if not file or not file.filename:
-        return jsonify({"error": "Please choose a file to upload."}), 400
-    if not allowed_file(file.filename):
-        return jsonify({"error": "File type not allowed."}), 400
+    assignment = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
+    if assignment.class_id != stu.class_id:
+        return jsonify({"error": "You are not enrolled in the class for this assignment."}), 403
 
-    filename = f"{school_id}_{stu.id}_{int(utc_now().timestamp())}_{secure_filename(file.filename)}"
-    file.save(os.path.join(current_app.config["ASSIGNMENT_UPLOAD"], filename))
-
-    sub = Submission(
-        school_id=school_id,
-        assignment_id=assignment.id,
-        student_id=stu.id,
-        file_path=filename,
+    existing_subs = (
+        Submission.query.filter_by(school_id=school_id, assignment_id=assignment.id, student_id=stu.id)
+        .order_by(Submission.version_number.desc(), Submission.id.desc())
+        .all()
     )
-    db.session.add(sub)
-    record_activity(
-        "academic",
-        "assignment_submitted",
-        f"Assignment '{assignment.title}' submitted by {stu.admission_no}.",
-        school_id=school_id,
-        status="success",
-        target_type="assignment",
-        target_id=assignment.title,
-        commit=False,
+    latest_sub = existing_subs[0] if existing_subs else None
+    is_resubmission = latest_sub is not None
+
+    now = _now_naive_utc()
+    dl = _assignment_deadline_dt(assignment)
+    is_late = bool(dl and now > dl)
+    allow_late = bool(assignment.allow_late_submission if assignment.allow_late_submission is not None else True)
+
+    if not is_resubmission and is_late and not allow_late:
+        return jsonify({"error": "The submission deadline has passed and late submissions are not allowed."}), 403
+    if is_resubmission and not _can_student_resubmit(assignment, latest_sub):
+        return jsonify({"error": "Resubmission is not permitted for this assignment."}), 403
+
+    data = request.form if request.form else (request.get_json(silent=True) or {})
+    comment = (data.get("comment") or "").strip()
+    if len(comment) > 2000:
+        return jsonify({"error": "Submission comment must be 2000 characters or fewer."}), 400
+
+    allowed_exts = _assignment_allowed_extensions(assignment)
+    max_bytes = _assignment_max_file_bytes(assignment)
+    max_attachments = int(getattr(assignment, "max_attachments", None) or 5)
+
+    # Collect multipart files (`files` and/or legacy `file`) AND direct client-uploaded blobs (`uploaded_blobs`)
+    raw_files = []
+    for f in request.files.getlist("files"):
+        if f and f.filename:
+            raw_files.append(f)
+    single_f = request.files.get("file")
+    if single_f and single_f.filename and single_f not in raw_files:
+        raw_files.append(single_f)
+
+    uploaded_blobs_raw = data.get("uploaded_blobs")
+    uploaded_blobs: list[dict] = []
+    if isinstance(uploaded_blobs_raw, str) and uploaded_blobs_raw.strip():
+        try:
+            parsed_blobs = json.loads(uploaded_blobs_raw)
+            if isinstance(parsed_blobs, list):
+                uploaded_blobs = [b for b in parsed_blobs if isinstance(b, dict) and b.get("url")]
+        except ValueError:
+            return jsonify({"error": "Invalid uploaded_blobs payload."}), 400
+    elif isinstance(uploaded_blobs_raw, list):
+        uploaded_blobs = [b for b in uploaded_blobs_raw if isinstance(b, dict) and b.get("url")]
+
+    total_files = len(raw_files) + len(uploaded_blobs)
+    if total_files == 0:
+        return jsonify({"error": "Please attach at least one file to submit your assignment."}), 400
+    if total_files > max_attachments:
+        return jsonify({"error": f"You may upload at most {max_attachments} file(s) per submission."}), 400
+
+    local_dir = (
+        current_app.config.get("SUBMISSION_UPLOAD")
+        or current_app.config.get("ASSIGNMENT_UPLOAD")
+        or current_app.config.get("UPLOAD_FOLDER")
     )
-    db.session.commit()
-    return jsonify({"message": "Assignment submitted successfully."}), 201
+    stored_items: list[dict] = []
+    newly_uploaded_refs: list[str] = []
+
+    def _cleanup_new_uploads():
+        for ref in newly_uploaded_refs:
+            storage_service.delete_file(
+                ref,
+                local_dirs=[
+                    current_app.config.get("SUBMISSION_UPLOAD"),
+                    current_app.config.get("ASSIGNMENT_UPLOAD"),
+                    current_app.config.get("UPLOAD_FOLDER"),
+                ],
+            )
+
+    submission_subpath = f"assignment_{assignment.id}/student_{stu.id}"
+    max_total_bytes = int(current_app.config.get("SUBMISSION_MAX_TOTAL_BYTES", 25 * 1024 * 1024))
+    total_uploaded_bytes = 0
+
+    try:
+        # 1. Verify any direct client-uploaded Private Blobs (>4 MB)
+        for blob_item in uploaded_blobs:
+            b_url = (blob_item.get("url") or "").strip()
+            b_name = (blob_item.get("name") or "").strip() or os.path.basename(b_url.split("?")[0])
+            ext, guessed_ctype = storage_service.validate_upload_metadata(
+                b_name,
+                None,
+                max_bytes=max_bytes,
+                allowed_extensions=allowed_exts,
+            )
+            # Prevent reusing/hijacking an existing blob URL belonging to another submission
+            if SubmissionAttachment.query.filter_by(file_path=b_url).first():
+                raise ValueError("This uploaded file reference has already been submitted.")
+            verified = storage_service.verify_private_blob(
+                b_url,
+                school_id=school_id,
+                category="submissions",
+                max_bytes=max_bytes,
+                expected_subpath=submission_subpath,
+            )
+            f_sz = int(verified.get("file_size") or blob_item.get("size") or 0)
+            total_uploaded_bytes += f_sz
+            if total_uploaded_bytes > max_total_bytes:
+                limit_mb = round(max_total_bytes / (1024 * 1024))
+                raise ValueError(f"Total submission attachment size exceeds the {limit_mb} MB aggregate limit.")
+            stored_items.append({
+                "stored_ref": verified["stored_ref"],
+                "original_name": b_name,
+                "ext": ext,
+                "content_type": blob_item.get("content_type") or verified.get("content_type") or guessed_ctype,
+                "file_size": f_sz,
+            })
+
+        # 2. Upload multipart files via Private Blob (or local fallback in dev/test)
+        for f in raw_files:
+            stored = storage_service.upload_file(
+                f,
+                school_id=school_id,
+                category="submissions",
+                max_bytes=max_bytes,
+                local_dir=local_dir,
+                allowed_extensions=allowed_exts,
+                subpath=submission_subpath,
+                validate_content=True,
+            )
+            newly_uploaded_refs.append(stored["stored_ref"])
+            total_uploaded_bytes += int(stored.get("file_size") or 0)
+            if total_uploaded_bytes > max_total_bytes:
+                limit_mb = round(max_total_bytes / (1024 * 1024))
+                raise ValueError(f"Total submission attachment size exceeds the {limit_mb} MB aggregate limit.")
+            stored_items.append(stored)
+    except ValueError as ve:
+        _cleanup_new_uploads()
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError as fnf:
+        _cleanup_new_uploads()
+        return jsonify({"error": str(fnf)}), 404
+    except storage_service.StorageConfigurationError as sce:
+        _cleanup_new_uploads()
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        _cleanup_new_uploads()
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+
+    # Compute next_version atomically and preserve full submission history
+    if db.engine.dialect.name == "postgresql":
+        db.session.query(Submission.id).filter_by(
+            school_id=school_id, assignment_id=assignment.id, student_id=stu.id
+        ).with_for_update().all()
+    current_max_ver = (
+        db.session.query(func.coalesce(func.max(Submission.version_number), 0))
+        .filter_by(school_id=school_id, assignment_id=assignment.id, student_id=stu.id)
+        .scalar()
+        or 0
+    )
+    next_version = int(current_max_ver) + 1
+    receipt_code = f"SUB-{school_id}-{assignment.id}-{stu.id}-V{next_version}-{secrets.token_hex(3).upper()}"
+    primary = stored_items[0]
+
+    try:
+        # Atomically mark all previous versions for this (assignment, student) as not latest
+        Submission.query.filter_by(
+            school_id=school_id,
+            assignment_id=assignment.id,
+            student_id=stu.id,
+            is_latest=True,
+        ).update({"is_latest": False}, synchronize_session=False)
+
+        sub = Submission(
+            school_id=school_id,
+            assignment_id=assignment.id,
+            student_id=stu.id,
+            file_path=primary["stored_ref"],
+            file_name=primary["original_name"],
+            file_type=primary["ext"],
+            file_size=primary["file_size"],
+            comment=comment or None,
+            status="submitted",
+            is_late=is_late,
+            version_number=next_version,
+            is_latest=True,
+            allow_resubmit=False,
+            submitted_at=utc_now(),
+            receipt_code=receipt_code,
+        )
+        db.session.add(sub)
+        db.session.flush()
+
+        for item in stored_items:
+            db.session.add(
+                SubmissionAttachment(
+                    school_id=school_id,
+                    submission_id=sub.id,
+                    file_path=item["stored_ref"],
+                    file_name=item["original_name"],
+                    file_type=item["ext"],
+                    content_type=item["content_type"],
+                    file_size=item["file_size"],
+                )
+            )
+
+        # Notify authoring teacher (deduplicated)
+        if assignment.teacher_id:
+            t_rec = Teacher.query.filter_by(id=assignment.teacher_id, school_id=school_id).first()
+            if t_rec and t_rec.user_id:
+                verb = "resubmitted" if is_resubmission else "submitted"
+                late_tag = " (Late)" if is_late else ""
+                _send_notification_dedup(
+                    t_rec.user_id,
+                    school_id,
+                    f"{stu.full_name} ({stu.admission_no}) {verb} '{assignment.title}' (v{next_version}){late_tag}.",
+                    "assignment_resubmission" if is_resubmission else "assignment_submission",
+                )
+
+        record_activity(
+            "academic",
+            "assignment_resubmitted" if is_resubmission else "assignment_submitted",
+            f"Assignment '{assignment.title}' {'resubmitted' if is_resubmission else 'submitted'} (v{next_version}) by {stu.admission_no}.",
+            school_id=school_id,
+            status="success",
+            target_type="assignment",
+            target_id=assignment.title,
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        _cleanup_new_uploads()
+        current_app.logger.exception("Failed to commit assignment submission: %s", exc)
+        return jsonify({"error": "Failed to save your assignment submission. Please try again."}), 500
+
+    return jsonify({
+        "message": (
+            f"Assignment resubmitted successfully (Version {next_version})."
+            if is_resubmission
+            else "Assignment submitted successfully."
+        ),
+        "submission": _serialize_submission(sub, assignment),
+    }), 201
+
+
+@api.route("/student/assignments/<int:assignment_id>/history", methods=["GET"])
+@login_required
+def api_student_assignment_history(assignment_id: int):
+    err = _require_role("student")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    stu = _resolve_current_student(school_id)
+    if not stu:
+        return jsonify({"error": "Student profile not found."}), 404
+    assignment = Assignment.query.filter_by(id=assignment_id, school_id=school_id).first_or_404()
+    if assignment.class_id != stu.class_id:
+        return jsonify({"error": "You are not authorized to view this assignment."}), 403
+
+    hist = (
+        Submission.query.filter_by(school_id=school_id, assignment_id=assignment.id, student_id=stu.id)
+        .order_by(Submission.version_number.desc(), Submission.id.desc())
+        .all()
+    )
+    return jsonify({
+        "assignment_id": assignment.id,
+        "history": [_serialize_submission(h, assignment) for h in hist],
+    })
+
+
+def _authorize_submission_access(sub: Submission, school_id: int) -> bool:
+    if sub.school_id != school_id:
+        return False
+    if current_user.role == "admin":
+        return True
+    if current_user.role == "teacher":
+        t_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assignment = db.session.get(Assignment, sub.assignment_id)
+        return bool(t_rec and assignment and assignment.school_id == school_id and (assignment.teacher_id == t_rec.id or assignment.teacher_id is None))
+    if current_user.role == "student":
+        stu = _resolve_current_student(school_id)
+        return bool(stu and sub.student_id == stu.id)
+    if current_user.role == "parent":
+        p_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not p_rec:
+            return False
+        link = ParentStudent.query.filter_by(school_id=school_id, parent_id=p_rec.id, student_id=sub.student_id).first()
+        if link:
+            return True
+        stu = db.session.get(Student, sub.student_id)
+        return bool(stu and stu.school_id == school_id and stu.parent_id == p_rec.id)
+    return False
+
+
+@api.route("/submissions/<int:submission_id>/files/<int:attachment_id>", methods=["GET"])
+@login_required
+def api_download_submission_attachment(submission_id: int, attachment_id: int):
+    school_id = get_current_school_id()
+    sub = Submission.query.filter_by(id=submission_id, school_id=school_id).first_or_404()
+    if not _authorize_submission_access(sub, school_id):
+        return jsonify({"error": "You are not authorized to access this submission file."}), 403
+
+    att = SubmissionAttachment.query.filter_by(id=attachment_id, submission_id=sub.id, school_id=school_id).first_or_404()
+    try:
+        file_buf, content_type = storage_service.download_file(
+            att.file_path,
+            local_dirs=[
+                current_app.config.get("SUBMISSION_UPLOAD"),
+                current_app.config.get("ASSIGNMENT_UPLOAD"),
+                current_app.config.get("UPLOAD_FOLDER"),
+            ],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Submission file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
+
+    inline = request.args.get("inline") in ("1", "true") and (att.file_type or "").lower() in _PREVIEWABLE_SUBMISSION_EXTS
+    return send_file(
+        file_buf,
+        mimetype=att.content_type or content_type,
+        as_attachment=not inline,
+        download_name=att.file_name or os.path.basename(att.file_path.split("?")[0]),
+    )
+
+
+@api.route("/submissions/<int:submission_id>/download", methods=["GET"])
+@login_required
+def api_download_submission_primary(submission_id: int):
+    school_id = get_current_school_id()
+    sub = Submission.query.filter_by(id=submission_id, school_id=school_id).first_or_404()
+    if not _authorize_submission_access(sub, school_id):
+        return jsonify({"error": "You are not authorized to access this submission file."}), 403
+
+    if not sub.file_path:
+        return jsonify({"error": "No file attached to this submission."}), 404
+
+    try:
+        file_buf, content_type = storage_service.download_file(
+            sub.file_path,
+            local_dirs=[
+                current_app.config.get("SUBMISSION_UPLOAD"),
+                current_app.config.get("ASSIGNMENT_UPLOAD"),
+                current_app.config.get("UPLOAD_FOLDER"),
+            ],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Submission file not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
+
+    fname = sub.file_name or os.path.basename(sub.file_path.split("?")[0])
+    ext = (sub.file_type or (fname.rsplit(".", 1)[1].lower() if "." in fname else "")).lower()
+    inline = request.args.get("inline") in ("1", "true") and ext in _PREVIEWABLE_SUBMISSION_EXTS
+    return send_file(
+        file_buf,
+        mimetype=content_type,
+        as_attachment=not inline,
+        download_name=fname,
+    )
+
+
+@api.route("/submissions/<int:submission_id>/receipt", methods=["GET"])
+@login_required
+def api_submission_receipt(submission_id: int):
+    school_id = get_current_school_id()
+    sub = Submission.query.filter_by(id=submission_id, school_id=school_id).first_or_404()
+    if not _authorize_submission_access(sub, school_id):
+        return jsonify({"error": "You are not authorized to access this submission receipt."}), 403
+
+    assignment = db.session.get(Assignment, sub.assignment_id)
+    student = db.session.get(Student, sub.student_id)
+    school = db.session.get(School, school_id)
+    subject = db.session.get(Subject, assignment.subject_id) if assignment and assignment.subject_id else None
+    serialized = _serialize_submission(sub, assignment)
+
+    if request.args.get("format") == "json":
+        return jsonify({
+            "receipt_code": serialized["receipt_code"],
+            "school_name": school.name if school else "SchoolStacks",
+            "student_name": student.full_name if student else "—",
+            "admission_no": student.admission_no if student else "—",
+            "assignment_title": assignment.title if assignment else "—",
+            "subject_name": subject.name if subject else "—",
+            "submitted_at": serialized["submitted_at"],
+            "version_number": serialized["version_number"],
+            "is_late": serialized["is_late"],
+            "status": serialized["status"],
+            "files": [a["file_name"] for a in serialized["attachments"]],
+        })
+
+    files_lines = "\n".join(f"  - {a['file_name']}" for a in serialized["attachments"]) or "  - None"
+    receipt_text = (
+        f"====================================================\n"
+        f"  {school.name if school else 'SchoolStacks'} — ASSIGNMENT SUBMISSION RECEIPT\n"
+        f"====================================================\n"
+        f"Receipt Code : {serialized['receipt_code']}\n"
+        f"Student      : {student.full_name if student else '—'} ({student.admission_no if student else '—'})\n"
+        f"Assignment   : {assignment.title if assignment else '—'}\n"
+        f"Subject      : {subject.name if subject else '—'}\n"
+        f"Version      : v{serialized['version_number']}\n"
+        f"Submitted At : {serialized['submitted_at'] or '—'} UTC\n"
+        f"Timeliness   : {'LATE SUBMISSION' if serialized['is_late'] else 'ON TIME'}\n"
+        f"Status       : {serialized['status'].upper()}\n"
+        f"Submitted Files:\n{files_lines}\n"
+        f"====================================================\n"
+    )
+    return Response(
+        receipt_text,
+        mimetype="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="receipt_{serialized["receipt_code"]}.txt"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@api.route("/assignments/check-deadlines", methods=["POST"])
+@login_required
+def api_check_assignment_deadlines():
+    """
+    Explicit, idempotent endpoint to emit deduplicated upcoming-deadline (<=48h)
+    and overdue/missing-submission notifications for the authenticated user's scope.
+    Keeps GET overview endpoints completely read-only and side-effect-free.
+    """
+    school_id = get_current_school_id()
+    target_students: list[Student] = []
+
+    if current_user.role == "student":
+        stu = _resolve_current_student(school_id)
+        if stu:
+            target_students = [stu]
+    elif current_user.role == "parent":
+        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if p:
+            links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
+            target_students = [lk.student for lk in links if lk.student and lk.student.school_id == school_id]
+    elif current_user.role in ("admin", "teacher"):
+        target_students = Student.query.filter_by(school_id=school_id, status="active").all()
+
+    emitted_count = 0
+    for stu in target_students:
+        if not stu.class_id:
+            continue
+        assigns = Assignment.query.filter_by(school_id=school_id, class_id=stu.class_id).all()
+        subs = (
+            Submission.query.filter_by(school_id=school_id, student_id=stu.id)
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        )
+        latest_map: dict[int, Submission] = {}
+        for s in subs:
+            if s.assignment_id not in latest_map:
+                latest_map[s.assignment_id] = s
+        if _emit_deadline_notifications_for_student(stu, assigns, latest_map, school_id):
+            emitted_count += 1
+
+    if emitted_count > 0:
+        db.session.commit()
+    return jsonify({"status": "checked", "students_notified": emitted_count}), 200
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3297,23 +6629,38 @@ def api_parent_overview():
     links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all() if p else []
     children = [link.student for link in links if link.student and link.student.school_id == school_id]
 
+    school_obj = db.session.get(School, school_id)
     terms = Term.query.filter_by(school_id=school_id).all()
+    active_term_obj = next((t for t in terms if t.is_active), terms[0] if terms else None)
+    active_ay = db.session.get(AcademicYear, active_term_obj.academic_year_id) if (active_term_obj and active_term_obj.academic_year_id) else None
     term_map = {t.id: t.name for t in terms}
     class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
     subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in Teacher.query.filter_by(school_id=school_id).all()}
 
     children_payload = []
     class_ids = []
     for child in children:
         if child.class_id:
             class_ids.append(child.class_id)
-        results = Result.query.filter_by(school_id=school_id, student_id=child.id).all()
+        # Only show published / approved examination marks to parents
+        results = (
+            Result.query.filter_by(school_id=school_id, student_id=child.id)
+            .filter(Result.status.in_(["published", "approved"]) | Result.status.is_(None))
+            .all()
+        )
         att_records = (
             Attendance.query.filter_by(school_id=school_id, student_id=child.id)
             .order_by(Attendance.date.desc())
             .limit(30)
             .all()
         )
+        pres_c = sum(1 for a in att_records if a.status in ("Present", "Late"))
+        abs_c = sum(1 for a in att_records if a.status in ("Absent", "Sick", "Excused"))
+        tot_d = len(att_records)
+        att_rate = round(pres_c / tot_d * 100, 1) if tot_d > 0 else 100.0
+
+        child_timetable = Timetable.query.filter_by(school_id=school_id, class_id=child.class_id).all()
         payments = (
             Payment.query.filter_by(school_id=school_id, student_id=child.id)
             .order_by(Payment.payment_date.desc())
@@ -3332,19 +6679,54 @@ def api_parent_overview():
             .order_by(Assignment.created_at.desc())
             .all()
         )
+        child_all_subs = (
+            Submission.query.filter_by(school_id=school_id, student_id=child.id)
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        )
+        child_latest_by_aid: dict[int, Submission] = {}
+        for csub in child_all_subs:
+            if csub.assignment_id not in child_latest_by_aid:
+                child_latest_by_aid[csub.assignment_id] = csub
         child_materials = (
             Material.query.filter_by(school_id=school_id, class_id=child.class_id)
             .order_by(Material.id.desc())
             .all()
         )
+        child_notes = (
+            ClassroomNote.query.filter_by(
+                school_id=school_id,
+                class_id=child.class_id,
+                is_published=True,
+                is_archived=False,
+            )
+            .order_by(ClassroomNote.created_at.desc())
+            .all()
+        )
+        child_class_name = class_map.get(child.class_id, "—")
         children_payload.append({
             "id": child.id,
             "admission_no": child.admission_no,
             "first_name": child.first_name,
+            "middle_name": child.middle_name or "",
             "last_name": child.last_name,
-            "gender": child.gender,
+            "full_name": child.full_name,
+            "dob": child.dob.isoformat() if child.dob else "",
+            "gender": child.gender or "",
+            "street_address": child.street_address or "",
+            "city": child.city or "",
+            "country": child.country or "",
+            "date_of_entry": child.date_of_entry.isoformat() if child.date_of_entry else "",
+            "avatar_url": _avatar_url_for("student", child.id, _record_avatar_path(child)),
+            "has_avatar": bool(_record_avatar_path(child)),
             "class_id": child.class_id,
-            "class_name": class_map.get(child.class_id, "—"),
+            "class_name": child_class_name,
+            "school_name": school_obj.name if school_obj else None,
+            "active_term": {
+                "id": active_term_obj.id,
+                "name": active_term_obj.name,
+                "academic_year": active_ay.year if active_ay else str(datetime.date.today().year),
+            } if active_term_obj else None,
             "exams": [
                 {
                     "id": ex.id,
@@ -3361,30 +6743,64 @@ def api_parent_overview():
                 for ex in child_exams
             ],
             "assignments": [
-                {
+                (lambda a, csub: {
                     "id": a.id,
                     "title": a.title,
-                    "description": a.description,
+                    "description": a.description or "",
                     "subject_name": subj_map.get(a.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(a.teacher_id, "School Staff"),
                     "assignment_date": a.assignment_date.isoformat() if getattr(a, "assignment_date", None) else None,
                     "deadline": a.deadline.isoformat() if a.deadline else None,
+                    "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                     "has_attachment": bool(getattr(a, "attachment_path", None)),
                     "attachment_name": getattr(a, "attachment_name", None),
                     "attachment_type": getattr(a, "attachment_type", None),
-                }
+                    "max_marks": float(getattr(a, "max_marks", None) or 100.0),
+                    "submitted": csub is not None,
+                    "category": _compute_student_assignment_category(a, csub),
+                    "submission_status": (csub.status or ("graded" if csub.marks is not None else "submitted")) if csub else "not_submitted",
+                    "is_late": bool(csub.is_late) if csub else False,
+                    "submitted_at": csub.submitted_at.isoformat() if (csub and csub.submitted_at) else None,
+                    "marks": csub.marks if csub else None,
+                    "grade": _serialize_submission(csub, a)["grade"] if csub else None,
+                    "feedback": csub.feedback if csub else None,
+                    "latest_submission": _serialize_submission(csub, a) if csub else None,
+                })(a, child_latest_by_aid.get(a.id))
                 for a in child_assignments
             ],
             "materials": [
                 {
                     "id": m.id,
                     "title": m.title,
-                    "description": m.description,
+                    "description": m.description or "",
                     "filename": m.filename,
                     "file_size": getattr(m, "file_size", None),
                     "subject_name": subj_map.get(m.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(m.teacher_id, "School Staff"),
+                    "upload_date": m.upload_date.isoformat() if getattr(m, "upload_date", None) else None,
                 }
                 for m in child_materials
                 if not getattr(m, "is_archived", False)
+            ],
+            "classroom_notes": [
+                {
+                    "id": n.id,
+                    "title": n.title,
+                    "description": n.description or "",
+                    "topic": n.topic or "",
+                    "subject_name": subj_map.get(n.subject_id, "—"),
+                    "class_name": child_class_name,
+                    "teacher_name": teacher_map.get(n.teacher_id, "School Staff"),
+                    "has_attachment": bool(n.attachment_path),
+                    "attachment_name": n.attachment_name,
+                    "attachment_type": n.attachment_type,
+                    "file_size": n.file_size,
+                    "publication_date": n.publication_date.isoformat() if n.publication_date else None,
+                    "created_at": n.created_at.isoformat() if n.created_at else None,
+                }
+                for n in child_notes
             ],
             "fee_balances": [
                 {
@@ -3410,8 +6826,33 @@ def api_parent_overview():
                     "id": a.id,
                     "date": a.date.isoformat() if a.date else None,
                     "status": a.status,
+                    "remarks": a.remarks or "",
                 }
                 for a in att_records
+            ],
+            "attendance_stats": {
+                "present": pres_c,
+                "absent": abs_c,
+                "total": tot_d,
+                "rate": att_rate,
+            },
+            "timetable": [
+                {
+                    "id": tt.id,
+                    "day": tt.day,
+                    "start_time": tt.start_time,
+                    "end_time": tt.end_time,
+                    "subject_name": subj_map.get(tt.subject_id, "—"),
+                    "room": tt.room or "Main Classroom",
+                }
+                for tt in child_timetable
+            ],
+            "terms": [
+                {
+                    "id": t.id,
+                    "name": t.name,
+                }
+                for t in terms
             ],
             "payments": [
                 {
@@ -3446,8 +6887,20 @@ def api_parent_overview():
         "parent": {
             "id": p.id if p else None,
             "first_name": p.first_name if p else current_user.username,
+            "middle_name": (p.middle_name or "") if p else "",
             "last_name": p.last_name if p else "",
+            "full_name": p.full_name if p else current_user.username,
+            "dob": p.dob.isoformat() if (p and p.dob) else "",
+            "gender": (p.gender or "") if p else "",
             "phone": p.phone if p else None,
+            "email": (p.email or current_user.email or "") if p else (current_user.email or ""),
+            "street_address": (p.street_address or "") if p else "",
+            "city": (p.city or "") if p else "",
+            "country": (p.country or "") if p else "",
+            "address": (p.address or "") if p else "",
+            "date_of_entry": p.date_of_entry.isoformat() if (p and p.date_of_entry) else "",
+            "avatar_url": _avatar_url_for("parent", p.id, p.avatar_path or current_user.avatar_path) if p else _avatar_url_for("user", current_user.id, current_user.avatar_path),
+            "has_avatar": bool((p.avatar_path if p else None) or current_user.avatar_path),
         },
         "children": children_payload,
         "announcements": [
@@ -3469,6 +6922,9 @@ def api_parent_overview():
 @api.route("/billing/plans", methods=["GET"])
 @login_required
 def api_billing_plans():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
     school_id = get_current_school_id()
     school = School.query.filter_by(id=school_id, is_active=True).first_or_404()
     subs = (
@@ -3570,22 +7026,28 @@ def api_checkout_subscription():
                 callback_url=callback_url,
             )
         else:
+            customer_first = (school.name or "").strip()[:50]
+            customer_email = (school.email or current_user.email or "").strip()
+            if not customer_first or not customer_email:
+                sub.status = "failed"
+                db.session.commit()
+                return jsonify({"error": "School name and email are required for card checkout."}), 400
             res = client.initiate_card_collection(
                 reference_id=reference_id,
                 amount=amount,
-                narration=narration,
-                customer={
-                    "firstName": school.name[:30],
-                    "lastName": "School",
-                    "email": school.email,
-                    "phoneNumber": phone_number or "0977000000",
-                    "country": "ZM",
+                customer_info={
+                    "first_name": customer_first,
+                    "last_name": "School",
+                    "email": customer_email,
+                    "phone_number": phone_number or school.phone or "0977000000",
+                    "country": "Zambia",
                     "city": "Lusaka",
                     "address": school.address or "Lusaka, Zambia",
                 },
+                narration=narration,
                 back_url=back_url,
                 callback_url=callback_url,
-                currency=currency,
+                reference_data=f"school_id={school.id};plan={plan};cycle={cycle}",
             )
     except LipilaError as exc:
         sub.status = "failed"
@@ -3593,12 +7055,13 @@ def api_checkout_subscription():
         return jsonify({"error": str(exc)}), 400
 
     sub.lipila_transaction_id = res.get("transaction_id")
+    sub.is_sandbox_simulated = bool(res.get("is_simulated"))
     db.session.commit()
 
     return jsonify({
         "reference_id": reference_id,
         "status": sub.status,
-        "simulator": bool(res.get("simulator")),
+        "simulator": bool(res.get("is_simulated")),
         "redirect_url": res.get("redirect_url"),
     })
 
@@ -3606,58 +7069,104 @@ def api_checkout_subscription():
 @api.route("/billing/checkout-fee", methods=["POST"])
 @login_required
 def api_checkout_fee():
+    from decimal import Decimal
+
     data = request.get_json(silent=True) or request.form
     try:
         student_id = int(data.get("student_id"))
         term_id = int(data.get("term_id"))
-        amount = round(float(data.get("amount")), 2)
     except (ValueError, TypeError):
         return jsonify({"error": "Valid student, term, and ZMW amount are required."}), 400
 
+    try:
+        amount_dec = parse_zmw_amount(data.get("amount"), allow_zero=False)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     student, school = _authorize_student_fee_access(student_id)
     term = Term.query.filter_by(id=term_id, school_id=school.id).first_or_404()
-    balance = calculate_balance(student.id, term.id, school.id)
-
-    if amount <= 0:
-        return jsonify({"error": "Payment amount must be greater than K0.00."}), 400
-    if balance > 0 and amount > balance:
-        return jsonify({"error": f"Amount cannot exceed outstanding balance of K{balance:.2f}."}), 400
 
     payment_method = (data.get("payment_method") or "mobile_money").strip().lower()
     phone_number = (data.get("phone_number") or "").strip()
     if payment_method not in ("mobile_money", "card"):
         return jsonify({"error": "Please select Mobile Money or Card payment."}), 400
 
+    customer_first = (student.first_name or "").strip()[:50]
+    customer_last = (student.last_name or "").strip()[:50]
+    customer_email = (current_user.email or school.email or "").strip()
+    if payment_method == "card" and (not customer_first or not customer_last or not customer_email):
+        return jsonify({"error": "Student name and a valid contact email are required for card checkout."}), 400
+
     client = LipilaClient()
     reference_id = client.generate_reference("FEE")
+    school_id_val = school.id
+    school_currency = (school.currency or "ZMW").upper()
+    school_phone = school.phone
+    school_address = school.address
+    term_name = term.name
 
-    payment = Payment(
-        school_id=school.id,
-        student_id=student.id,
-        term_id=term.id,
-        amount_paid=amount,
-        currency="ZMW",
-        reference=None,
-        bank_reference=None,
-        lipila_reference_id=reference_id,
-        payment_method=payment_method,
-        account_number=normalize_zambia_phone(phone_number) if phone_number else None,
-        status="pending",
-        is_sandbox_simulated=client.simulator_enabled,
-        narration=f"School Fees - {student.first_name} {student.last_name} ({student.admission_no}) - {term.name}",
-    )
-    db.session.add(payment)
-    record_activity(
-        "payment",
-        "fee_payment_initiated",
-        f"School fee payment initiated ({student.admission_no}) — K{amount:.2f} via {payment_method} ({reference_id}).",
-        school_id=school.id,
-        status="pending",
-        target_type="payment",
-        target_id=reference_id,
-        commit=False,
-    )
-    db.session.commit()
+    # Lock student row inside a short transaction before balance check & pending insert.
+    # Commit completes BEFORE the outbound Lipila HTTP request so no DB lock is held over network I/O.
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+    try:
+        locked_student = (
+            db.session.query(Student)
+            .filter_by(id=student_id, school_id=school_id_val)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not locked_student:
+            db.session.rollback()
+            return jsonify({"error": "Student not found."}), 404
+
+        balance_dec = Decimal(str(calculate_balance(locked_student.id, term_id, school_id_val))).quantize(Decimal("0.01"))
+        if balance_dec <= Decimal("0.00"):
+            db.session.rollback()
+            return jsonify({"error": "There is no outstanding fee balance for this term."}), 400
+        if amount_dec > balance_dec:
+            db.session.rollback()
+            return jsonify({"error": f"Amount cannot exceed outstanding balance of K{balance_dec:.2f}."}), 400
+
+        amount = float(amount_dec)
+        narration_text = (
+            f"School Fees - {locked_student.first_name} {locked_student.last_name} "
+            f"({locked_student.admission_no}) - {term_name}"
+        )
+        student_address = locked_student.address
+        payment = Payment(
+            school_id=school_id_val,
+            student_id=locked_student.id,
+            term_id=term_id,
+            amount_paid=amount,
+            currency=school_currency,
+            reference=None,
+            bank_reference=None,
+            lipila_reference_id=reference_id,
+            payment_method=payment_method,
+            account_number=normalize_zambia_phone(phone_number) if phone_number else None,
+            status="pending",
+            is_sandbox_simulated=client.simulator_enabled,
+            narration=narration_text,
+        )
+        db.session.add(payment)
+        record_activity(
+            "payment",
+            "fee_payment_initiated",
+            f"School fee payment initiated ({locked_student.admission_no}) — K{amount:.2f} via {payment_method} ({reference_id}).",
+            school_id=school_id_val,
+            status="pending",
+            target_type="payment",
+            target_id=reference_id,
+            commit=False,
+        )
+        db.session.commit()
+        payment_id = payment.id
+    except Exception:
+        db.session.rollback()
+        raise
 
     callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or request.host_url.rstrip("/") + "/billing/webhook/lipila"
     back_url = request.host_url.rstrip("/") + f"/billing/status/{reference_id}"
@@ -3668,69 +7177,178 @@ def api_checkout_fee():
                 reference_id=reference_id,
                 amount=amount,
                 phone_number=phone_number,
-                narration=payment.narration,
-                email=current_user.email or school.email,
+                narration=narration_text,
+                email=customer_email,
                 callback_url=callback_url,
             )
         else:
             res = client.initiate_card_collection(
                 reference_id=reference_id,
                 amount=amount,
-                narration=payment.narration,
-                customer={
-                    "firstName": student.first_name,
-                    "lastName": student.last_name,
-                    "email": current_user.email or school.email,
-                    "phoneNumber": phone_number or school.phone or "0977000000",
-                    "country": "ZM",
+                customer_info={
+                    "first_name": customer_first,
+                    "last_name": customer_last,
+                    "email": customer_email,
+                    "phone_number": phone_number or school_phone or "0977000000",
+                    "country": "Zambia",
                     "city": "Lusaka",
-                    "address": school.address or "Lusaka, Zambia",
+                    "address": student_address or school_address or "Lusaka, Zambia",
                 },
+                narration=narration_text,
                 back_url=back_url,
                 callback_url=callback_url,
-                currency="ZMW",
+                reference_data=f"school_id={school_id_val};student_id={student_id};term_id={term_id}",
             )
     except LipilaError as exc:
-        payment.status = "failed"
-        db.session.commit()
+        p_fail = db.session.get(Payment, payment_id)
+        if p_fail and p_fail.status == "pending":
+            p_fail.status = "failed"
+            db.session.commit()
         return jsonify({"error": str(exc)}), 400
 
-    payment.lipila_transaction_id = res.get("transaction_id")
-    db.session.commit()
+    p_upd = db.session.get(Payment, payment_id)
+    if p_upd:
+        p_upd.lipila_transaction_id = res.get("transaction_id")
+        p_upd.is_sandbox_simulated = bool(res.get("is_simulated"))
+        db.session.commit()
 
     return jsonify({
         "reference_id": reference_id,
-        "status": payment.status,
-        "simulator": bool(res.get("simulator")),
+        "status": p_upd.status if p_upd else "pending",
+        "simulator": bool(res.get("is_simulated")),
         "redirect_url": res.get("redirect_url"),
     })
+
+
+def _can_access_billing_record(sub: Subscription | None, payment: Payment | None) -> bool:
+    """Strict record-level authorization for billing status, sandbox, and receipt endpoints."""
+    if not sub and not payment:
+        return False
+    if current_user.is_superadmin:
+        return True
+    school_id = get_current_school_id(required=False)
+    if not school_id:
+        return False
+
+    if sub:
+        return current_user.role == "admin" and sub.school_id == school_id
+
+    if payment.school_id != school_id:
+        return False
+    if current_user.role == "admin":
+        return True
+    if current_user.role == "student":
+        stu = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
+        if not stu:
+            return False
+        return bool(
+            stu.user_id == current_user.id
+            or current_user.student_id == stu.id
+            or stu.admission_no == current_user.username
+        )
+    if current_user.role == "parent":
+        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not p:
+            return False
+        if ParentStudent.query.filter_by(
+            school_id=school_id, parent_id=p.id, student_id=payment.student_id
+        ).first():
+            return True
+        stu = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
+        return bool(stu and stu.parent_id == p.id)
+    # Teachers and all other roles are strictly denied
+    return False
+
+
+def _lookup_authorized_billing_record(reference_id: str):
+    """Look up a subscription or fee payment and enforce ownership without leaking existence."""
+    if current_user.is_superadmin:
+        sub = Subscription.query.filter_by(lipila_reference_id=reference_id).first()
+        payment = None if sub else Payment.query.filter_by(lipila_reference_id=reference_id).first()
+    else:
+        school_id = get_current_school_id(required=False)
+        if not school_id:
+            return None, None
+        sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+        payment = None if sub else Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+
+    if not _can_access_billing_record(sub, payment):
+        return None, None
+    return sub, payment
 
 
 @api.route("/billing/status/<reference_id>", methods=["GET", "POST"])
 @login_required
 def api_billing_status(reference_id):
-    school_id = get_current_school_id()
-    sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-    payment = None
-    if not sub:
-        payment = Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-
+    # Step 1: Read record and authorize caller
+    sub, payment = _lookup_authorized_billing_record(reference_id)
     if not sub and not payment:
         return jsonify({"error": "Transaction not found."}), 404
 
     client = LipilaClient()
     record = sub or payment
+    should_poll = record.status == "pending" and not client.simulator_enabled
 
-    if record.status == "pending" and not client.simulator_enabled:
+    if should_poll:
+        # Step 2: End open DB transaction BEFORE waiting on outbound Lipila HTTP request
+        db.session.rollback()
+        status_res = None
         try:
-            status_res = client.check_collection_status(reference_id)
-            if status_res["status"] in ("completed", "failed"):
-                if sub:
-                    _settle_subscription(sub, status_res["status"], status_res.get("transaction_id"), is_simulated=False)
-                else:
-                    _settle_fee_payment(payment, status_res["status"], status_res.get("transaction_id"), is_simulated=False)
+            status_res = client.check_transaction_status(reference_id)
         except LipilaError:
-            pass
+            status_res = None
+
+        if status_res is not None:
+            remote_status = status_res.get("status", "pending")
+            remote_amount = status_res.get("amount")
+            remote_currency = (status_res.get("currency") or "").strip().upper()
+
+            if remote_status in ("completed", "failed"):
+                # Steps 3-8: Start fresh transaction, re-read & re-authorize, lock row, validate, settle once
+                if db.engine.dialect.name == "sqlite":
+                    db.session.execute(db.text("BEGIN IMMEDIATE"))
+                try:
+                    sub, payment = _lookup_authorized_billing_record(reference_id)
+                    if not sub and not payment:
+                        db.session.rollback()
+                        return jsonify({"error": "Transaction not found."}), 404
+
+                    record = sub or payment
+                    expected_amount = record.amount if sub else record.amount_paid
+                    expected_currency = (record.currency or "ZMW").upper()
+
+                    if remote_status == "completed":
+                        currency_ok = (not remote_currency) or (remote_currency == expected_currency)
+                        amount_ok = amounts_match_zmw(remote_amount, expected_amount)
+                        if currency_ok and amount_ok:
+                            if sub:
+                                sub = _settle_subscription(sub, "completed", status_res.get("transaction_id"), is_simulated=False)
+                            else:
+                                payment = _settle_fee_payment(payment, "completed", status_res.get("transaction_id"), is_simulated=False)
+                        else:
+                            db.session.rollback()
+                            current_app.logger.warning(
+                                "Rejected live status settlement for ref=%s: amount_ok=%s currency_ok=%s",
+                                reference_id,
+                                amount_ok,
+                                currency_ok,
+                            )
+                    elif remote_status == "failed":
+                        if sub:
+                            sub = _settle_subscription(sub, "failed", status_res.get("transaction_id"), is_simulated=False)
+                        else:
+                            payment = _settle_fee_payment(payment, "failed", status_res.get("transaction_id"), is_simulated=False)
+                except Exception:
+                    db.session.rollback()
+                    raise
+
+        # Refresh record for final serialization
+        sub, payment = _lookup_authorized_billing_record(reference_id)
+        if not sub and not payment:
+            return jsonify({"error": "Transaction not found."}), 404
+
+    record = sub or payment
+    record_school_id = record.school_id
 
     if sub:
         return jsonify({
@@ -3749,8 +7367,8 @@ def api_billing_status(reference_id):
             "receipt_ref": None,
         })
 
-    student = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
-    term = Term.query.filter_by(id=payment.term_id, school_id=school_id).first()
+    student = Student.query.filter_by(id=payment.student_id, school_id=record_school_id).first()
+    term = Term.query.filter_by(id=payment.term_id, school_id=record_school_id).first()
     return jsonify({
         "kind": "fee",
         "reference_id": payment.lipila_reference_id,
@@ -3779,28 +7397,55 @@ def api_billing_sandbox_action(reference_id):
     if not client.simulator_enabled:
         return jsonify({"error": "Sandbox simulator is disabled."}), 403
 
-    school_id = get_current_school_id()
-    sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-    payment = None
-    if not sub:
-        payment = Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+    sub, payment = _lookup_authorized_billing_record(reference_id)
     if not sub and not payment:
         return jsonify({"error": "Transaction not found."}), 404
 
     data = request.get_json(silent=True) or request.form
     action = (data.get("action") or "").strip().lower()
-    sim_tx_id = f"SIM-TX-{reference_id[-10:]}"
+    if action not in ("approve", "decline"):
+        return jsonify({"error": "Invalid sandbox action. Expected 'approve' or 'decline'."}), 400
 
-    if action == "approve":
-        if sub:
-            _settle_subscription(sub, "completed", transaction_id=sim_tx_id, is_simulated=True)
+    is_sub = bool(sub)
+    target_id = (sub or payment).id
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        ModelCls = Subscription if is_sub else Payment
+        locked = (
+            db.session.query(ModelCls)
+            .filter_by(id=target_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not locked or not _can_access_billing_record(locked if is_sub else None, None if is_sub else locked):
+            db.session.rollback()
+            return jsonify({"error": "Transaction not found."}), 404
+
+        if locked.status != "pending":
+            db.session.rollback()
+            return jsonify({
+                "error": f"Sandbox action is only allowed for pending transactions (current status: {locked.status})."
+            }), 400
+
+        sim_tx_id = f"SIM-TX-{reference_id[-10:]}"
+        if action == "approve":
+            if is_sub:
+                _settle_subscription(locked, "completed", transaction_id=sim_tx_id, is_simulated=True)
+            else:
+                _settle_fee_payment(locked, "completed", transaction_id=sim_tx_id, is_simulated=True)
         else:
-            _settle_fee_payment(payment, "completed", transaction_id=sim_tx_id, is_simulated=True)
-    elif action == "decline":
-        if sub:
-            _settle_subscription(sub, "failed", transaction_id=sim_tx_id, is_simulated=True)
-        else:
-            _settle_fee_payment(payment, "failed", transaction_id=sim_tx_id, is_simulated=True)
+            if is_sub:
+                _settle_subscription(locked, "failed", transaction_id=sim_tx_id, is_simulated=True)
+            else:
+                _settle_fee_payment(locked, "failed", transaction_id=sim_tx_id, is_simulated=True)
+    except Exception:
+        db.session.rollback()
+        raise
 
     return api_billing_status(reference_id)
 
@@ -3808,24 +7453,23 @@ def api_billing_sandbox_action(reference_id):
 @api.route("/billing/receipt/<int:payment_id>", methods=["GET"])
 @login_required
 def api_billing_receipt(payment_id):
-    school_id = get_current_school_id()
-    payment = Payment.query.filter_by(id=payment_id, school_id=school_id).first_or_404()
+    if current_user.is_superadmin:
+        payment = db.session.get(Payment, payment_id)
+        if not payment:
+            return jsonify({"error": "Receipt not found."}), 404
+    else:
+        school_id = get_current_school_id(required=False)
+        if not school_id:
+            return jsonify({"error": "Unauthorized."}), 403
+        payment = Payment.query.filter_by(id=payment_id, school_id=school_id).first()
+        if not payment:
+            return jsonify({"error": "Receipt not found."}), 404
+
+    if not _can_access_billing_record(None, payment):
+        return jsonify({"error": "Unauthorized access to receipt."}), 403
 
     if payment.status not in ("completed", None):
         return jsonify({"error": "Receipt is only available after payment is confirmed."}), 403
-
-    if current_user.role == "student":
-        own = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
-        if (not own or own.id != payment.student_id) and current_user.student_id != payment.student_id:
-            return jsonify({"error": "Unauthorized access to receipt."}), 403
-    elif current_user.role == "parent":
-        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not p or not ParentStudent.query.filter_by(
-            school_id=school_id, parent_id=p.id, student_id=payment.student_id
-        ).first():
-            return jsonify({"error": "Unauthorized access to receipt."}), 403
-    elif current_user.role not in ("admin", "superadmin"):
-        return jsonify({"error": "Unauthorized."}), 403
 
     school = db.session.get(School, payment.school_id)
     student = db.session.get(Student, payment.student_id)
@@ -3853,7 +7497,7 @@ def api_billing_receipt(payment_id):
             "class_name": school_class.name if school_class else "—",
         },
         "term_name": term.name if term else "—",
-        "remaining_balance": calculate_balance(student.id, term.id, school_id) if (student and term) else 0.0,
+        "remaining_balance": calculate_balance(student.id, term.id, payment.school_id) if (student and term) else 0.0,
     })
 
 
@@ -4967,3 +8611,3078 @@ def api_superadmin_override_plan(school_id):
         "message": f"School '{school.name}' plan updated to {new_plan.title()}.",
         "school": _serialize_school_for_superadmin(school),
     })
+
+
+# ══════════════════════════════════════════════════════════════════
+#  EXTENDED SMS ROLE ENDPOINTS: ATTENDANCE, EXAM APPROVALS, SETTINGS
+# ══════════════════════════════════════════════════════════════════
+
+@api.route("/admin/attendance/overview", methods=["GET"])
+@login_required
+def api_admin_attendance_overview():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    date_str = request.args.get("date") or datetime.date.today().isoformat()
+    class_id = request.args.get("class_id", type=int)
+
+    try:
+        date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        date_obj = datetime.date.today()
+
+    students_query = Student.query.filter_by(school_id=school_id, status="active")
+    if class_id:
+        students_query = students_query.filter_by(class_id=class_id)
+    students = students_query.order_by(Student.first_name.asc()).all()
+
+    att_query = Attendance.query.filter_by(school_id=school_id, date=date_obj)
+    if class_id:
+        att_query = att_query.filter_by(class_id=class_id)
+    att_records = att_query.all()
+    att_map = {a.student_id: a for a in att_records}
+
+    classes = SchoolClass.query.filter_by(school_id=school_id, is_active=True).all()
+    class_map = {c.id: c.name for c in classes}
+    parents = Parent.query.filter_by(school_id=school_id).all()
+    parent_map = {p.id: p.phone for p in parents}
+
+    present_count = sum(1 for a in att_records if a.status in ("Present", "Late"))
+    absent_count = sum(1 for a in att_records if a.status == "Absent")
+    late_count = sum(1 for a in att_records if a.status == "Late")
+    excused_count = sum(1 for a in att_records if a.status == "Excused")
+    sick_count = sum(1 for a in att_records if a.status == "Sick")
+    total_marked = len(att_records)
+    total_students = len(students)
+    rate = round((present_count / total_marked) * 100, 1) if total_marked > 0 else 0.0
+
+    student_rows = []
+    absent_list = []
+    for s in students:
+        a = att_map.get(s.id)
+        current_status = a.status if a else "Unmarked"
+        remarks = a.remarks if a else ""
+        row = {
+            "id": s.id,
+            "admission_no": s.admission_no,
+            "name": f"{s.first_name} {s.last_name}",
+            "class_id": s.class_id,
+            "class_name": class_map.get(s.class_id, "—"),
+            "status": current_status,
+            "remarks": remarks or "",
+            "guardian_phone": parent_map.get(s.parent_id, "No contact on file"),
+            "attendance_id": a.id if a else None,
+        }
+        student_rows.append(row)
+        if current_status in ("Absent", "Sick", "Excused"):
+            absent_list.append(row)
+
+    # Class Teacher Attendance Monitoring calculation
+    all_active_classes = SchoolClass.query.filter_by(school_id=school_id, is_active=True).all()
+    teachers_list = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_by_id = {t.id: t for t in teachers_list}
+
+    # Fetch active allocations
+    active_alloc_map = {
+        a.class_id: a.teacher_id
+        for a in ClassTeacherAllocation.query.filter_by(school_id=school_id, status="active").all()
+    }
+    # Active substitutes today
+    active_sub_map = {
+        s.class_id: s.substitute_teacher_id
+        for s in SubstituteAllocation.query.filter(
+            SubstituteAllocation.school_id == school_id,
+            SubstituteAllocation.is_active.is_(True),
+            SubstituteAllocation.start_date <= date_obj,
+            SubstituteAllocation.end_date >= date_obj,
+        ).all()
+    }
+
+    class_monitoring = []
+    classes_with_teachers = 0
+    classes_without_teachers = 0
+    submitted_classes_count = 0
+    pending_classes_count = 0
+    teachers_not_submitted = []
+
+    for cl in all_active_classes:
+        assigned_tid = active_alloc_map.get(cl.id) or cl.class_teacher_id
+        is_sub = cl.id in active_sub_map
+        effective_tid = active_sub_map.get(cl.id) or assigned_tid
+        effective_teacher = teacher_by_id.get(effective_tid)
+
+        if assigned_tid or is_sub:
+            classes_with_teachers += 1
+        else:
+            classes_without_teachers += 1
+
+        cl_students = Student.query.filter_by(school_id=school_id, class_id=cl.id, status="active").all()
+        cl_tot = len(cl_students)
+        cl_att = Attendance.query.filter_by(school_id=school_id, class_id=cl.id, date=date_obj).all()
+        cl_marked = len(cl_att)
+
+        if cl_marked == 0:
+            c_status = "not_started"
+            pending_classes_count += 1
+            if effective_teacher:
+                teachers_not_submitted.append({
+                    "class_id": cl.id,
+                    "class_name": cl.name,
+                    "teacher_id": effective_teacher.id,
+                    "teacher_name": f"{effective_teacher.first_name} {effective_teacher.last_name}",
+                    "teacher_phone": effective_teacher.phone or "",
+                    "teacher_email": effective_teacher.email or "",
+                    "is_substitute": is_sub,
+                })
+        elif cl_marked < cl_tot and cl_tot > 0:
+            c_status = "in_progress"
+            pending_classes_count += 1
+            if effective_teacher:
+                teachers_not_submitted.append({
+                    "class_id": cl.id,
+                    "class_name": cl.name,
+                    "teacher_id": effective_teacher.id,
+                    "teacher_name": f"{effective_teacher.first_name} {effective_teacher.last_name}",
+                    "teacher_phone": effective_teacher.phone or "",
+                    "teacher_email": effective_teacher.email or "",
+                    "is_substitute": is_sub,
+                })
+        else:
+            c_status = "submitted"
+            submitted_classes_count += 1
+
+        first_rec = cl_att[0] if cl_att else None
+        c_sub_time = first_rec.updated_at.isoformat() if (first_rec and first_rec.updated_at) else None
+
+        class_monitoring.append({
+            "class_id": cl.id,
+            "class_name": cl.name,
+            "status": c_status,
+            "teacher_name": f"{effective_teacher.first_name} {effective_teacher.last_name}" if effective_teacher else "Unassigned",
+            "is_substitute": is_sub,
+            "total_students": cl_tot,
+            "marked_students": cl_marked,
+            "present_count": sum(1 for a in cl_att if a.status in ("Present", "Late")),
+            "absent_count": sum(1 for a in cl_att if a.status in ("Absent", "Sick")),
+            "late_count": sum(1 for a in cl_att if a.status == "Late"),
+            "submitted_at": c_sub_time,
+        })
+
+    return jsonify({
+        "date": date_obj.isoformat(),
+        "class_id": class_id,
+        "classes": [{"id": c.id, "name": c.name} for c in classes],
+        "summary": {
+            "total_students": total_students,
+            "total_marked": total_marked,
+            "present_count": present_count,
+            "absent_count": absent_count,
+            "late_count": late_count,
+            "excused_count": excused_count,
+            "sick_count": sick_count,
+            "attendance_rate": rate,
+            "total_classes": len(all_active_classes),
+            "classes_with_teachers": classes_with_teachers,
+            "classes_without_teachers": classes_without_teachers,
+            "submitted_classes_count": submitted_classes_count,
+            "pending_classes_count": pending_classes_count,
+        },
+        "class_monitoring": class_monitoring,
+        "teachers_not_submitted": teachers_not_submitted,
+        "students": student_rows,
+        "absent_today": absent_list,
+    })
+
+
+@api.route("/admin/attendance/correct", methods=["POST"])
+@login_required
+def api_admin_attendance_correct():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or request.form
+
+    try:
+        student_id = int(data.get("student_id"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Valid student ID is required."}), 400
+
+    date_str = (data.get("date") or "").strip()
+    status = (data.get("status") or "").strip()
+    remarks = (data.get("remarks") or "").strip()
+    reason = (data.get("reason") or "").strip()
+
+    if not reason:
+        return jsonify({"error": "An administrative reason is required for attendance audit records."}), 400
+
+    if status not in ("Present", "Absent", "Late", "Excused", "Sick"):
+        return jsonify({"error": "Invalid attendance status."}), 400
+
+    try:
+        date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"error": "Invalid date format. Expected YYYY-MM-DD."}), 400
+
+    student = Student.query.filter_by(id=student_id, school_id=school_id).first_or_404()
+
+    rec = Attendance.query.filter_by(school_id=school_id, student_id=student.id, date=date_obj).first()
+    old_status = rec.status if rec else "Unmarked"
+    effective_remarks = remarks if remarks else reason
+
+    if rec:
+        rec.status = status
+        rec.remarks = effective_remarks
+        rec.recorded_by_id = current_user.id
+        rec.updated_at = utc_now()
+    else:
+        rec = Attendance(
+            school_id=school_id,
+            student_id=student.id,
+            class_id=student.class_id,
+            date=date_obj,
+            status=status,
+            remarks=effective_remarks,
+            recorded_by_id=current_user.id,
+            updated_at=utc_now(),
+        )
+        db.session.add(rec)
+
+    record_activity(
+        "attendance",
+        "attendance_corrected",
+        f"Attendance corrected for {student.first_name} {student.last_name} ({date_obj.isoformat()}): from '{old_status}' to '{status}'. Reason: {reason}",
+        school_id=school_id,
+        actor_user=current_user,
+        target_type="student",
+        target_id=student.id,
+        metadata={"old_status": old_status, "new_status": status, "reason": reason},
+        commit=True,
+    )
+
+    return jsonify({
+        "message": f"Attendance successfully updated to {status}.",
+        "student_id": student.id,
+        "date": date_obj.isoformat(),
+        "status": status,
+        "remarks": remarks,
+    })
+
+
+@api.route("/admin/results/pending", methods=["GET"])
+@login_required
+def api_admin_results_pending():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    # Query results awaiting approval
+    pending_results = (
+        Result.query.filter_by(school_id=school_id, status="submitted")
+        .all()
+    )
+
+    grouped = {}
+    for r in pending_results:
+        key = (r.exam_id, r.subject_id)
+        if key not in grouped:
+            grouped[key] = []
+        grouped[key].append(r)
+
+    classes = SchoolClass.query.filter_by(school_id=school_id).all()
+    class_map = {c.id: c.name for c in classes}
+    subjects = Subject.query.filter_by(school_id=school_id).all()
+    subj_map = {s.id: s.name for s in subjects}
+    exams = Exam.query.filter_by(school_id=school_id).all()
+    exam_map = {e.id: e for e in exams}
+
+    batches = []
+    for (exam_id, subject_id), res_list in grouped.items():
+        exam_obj = exam_map.get(exam_id)
+        first_r = res_list[0]
+        st_obj = db.session.get(Student, first_r.student_id)
+        class_id = st_obj.class_id if st_obj else None
+        avg_score = round(sum(r.marks for r in res_list) / len(res_list), 1)
+
+        batches.append({
+            "exam_id": exam_id,
+            "exam_name": exam_obj.name if exam_obj else "—",
+            "subject_id": subject_id,
+            "subject_name": subj_map.get(subject_id, "—"),
+            "class_id": class_id,
+            "class_name": class_map.get(class_id, "—") if class_id else "—",
+            "student_count": len(res_list),
+            "average_score": avg_score,
+            "submitted_at": first_r.updated_at.isoformat() if getattr(first_r, "updated_at", None) else None,
+        })
+
+    return jsonify({
+        "pending_batches": batches,
+        "total_pending_records": len(pending_results),
+    })
+
+
+@api.route("/admin/results/approve", methods=["POST"])
+@login_required
+def api_admin_results_approve():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or request.form
+
+    try:
+        exam_id = int(data.get("exam_id"))
+        subject_id = int(data.get("subject_id"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Exam ID and Subject ID are required."}), 400
+
+    class_id = data.get("class_id")
+    action = data.get("action") or "approve_publish"  # "approve_publish" or "reject_to_draft"
+
+    query = Result.query.filter_by(school_id=school_id, exam_id=exam_id, subject_id=subject_id)
+    if class_id:
+        student_ids = [s.id for s in Student.query.filter_by(school_id=school_id, class_id=int(class_id)).all()]
+        query = query.filter(Result.student_id.in_(student_ids))
+
+    results = query.all()
+    if not results:
+        return jsonify({"error": "No matching examination records found to process."}), 404
+
+    exam = db.session.get(Exam, exam_id)
+    subject = db.session.get(Subject, subject_id)
+
+    feedback = (data.get("feedback") or data.get("reason") or data.get("notes") or "").strip()
+    target_status = "published" if action in ("approve", "approve_publish") else "draft"
+    for r in results:
+        r.status = target_status
+        if target_status == "draft" and feedback:
+            r.remarks = f"Returned for revision: {feedback}"
+        r.updated_at = utc_now()
+
+    if target_status == "published":
+        # Create notifications for students and parents
+        for r in results:
+            s = db.session.get(Student, r.student_id)
+            if s and s.user_id:
+                send_notification(
+                    s.user_id,
+                    school_id,
+                    f"Exam Results Published: {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) - Score: {r.marks}",
+                    "exam",
+                )
+            # Notify parents (via foreign key or junction table)
+            parent_ids = set()
+            if s and s.parent_id:
+                parent_ids.add(s.parent_id)
+            if s:
+                ps_links = ParentStudent.query.filter_by(school_id=school_id, student_id=s.id).all()
+                for psl in ps_links:
+                    parent_ids.add(psl.parent_id)
+            for pid in parent_ids:
+                parent = db.session.get(Parent, pid)
+                if parent and parent.user_id:
+                    send_notification(
+                        parent.user_id,
+                        school_id,
+                        f"Exam Results Published for {s.first_name}: {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) - Score: {r.marks}",
+                        "exam",
+                    )
+    elif target_status == "draft":
+        # Notify the assigned teacher with administrative feedback
+        teacher_assign = TeacherAssignment.query.filter_by(
+            school_id=school_id,
+            class_id=int(class_id) if class_id else None,
+            subject_id=subject_id,
+        ).first() if class_id else None
+        teacher_uid = None
+        if teacher_assign and teacher_assign.teacher and teacher_assign.teacher.user_id:
+            teacher_uid = teacher_assign.teacher.user_id
+        if teacher_uid:
+            msg = f"Results for {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) were returned for revision."
+            if feedback:
+                msg += f" Note: {feedback}"
+            send_notification(teacher_uid, school_id, msg, "exam")
+
+    record_activity(
+        "exam",
+        "results_approved" if target_status == "published" else "results_rejected_to_draft",
+        f"Examination marks ({target_status}) for {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) — {len(results)} student(s).",
+        school_id=school_id,
+        actor_user=current_user,
+        target_type="exam",
+        target_id=exam.name if exam else str(exam_id),
+        commit=True,
+    )
+
+    action_label = "approved and published" if target_status == "published" else "returned to draft status for revision"
+    return jsonify({
+        "message": f"Successfully {action_label} {len(results)} student examination record(s).",
+        "status": target_status,
+        "count": len(results),
+    })
+
+
+@api.route("/admin/results/overview", methods=["GET"])
+@login_required
+def api_admin_results_overview():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    exam_id = request.args.get("exam_id", type=int)
+    class_id = request.args.get("class_id", type=int)
+    subject_id = request.args.get("subject_id", type=int)
+
+    query = Result.query.filter_by(school_id=school_id)
+    if exam_id:
+        query = query.filter_by(exam_id=exam_id)
+    if subject_id:
+        query = query.filter_by(subject_id=subject_id)
+    if class_id:
+        student_ids = [s.id for s in Student.query.filter_by(school_id=school_id, class_id=class_id).all()]
+        query = query.filter(Result.student_id.in_(student_ids))
+
+    results = query.all()
+
+    students = Student.query.filter_by(school_id=school_id).all()
+    student_map = {s.id: s for s in students}
+    subjects = Subject.query.filter_by(school_id=school_id).all()
+    subj_map = {s.id: s.name for s in subjects}
+    exams = Exam.query.filter_by(school_id=school_id).all()
+    exam_map = {e.id: e.name for e in exams}
+    classes = SchoolClass.query.filter_by(school_id=school_id).all()
+    class_map = {c.id: c.name for c in classes}
+
+    rows = []
+    for r in results:
+        s = student_map.get(r.student_id)
+        rows.append({
+            "id": r.id,
+            "student_id": r.student_id,
+            "admission_no": s.admission_no if s else "—",
+            "student_name": f"{s.first_name} {s.last_name}" if s else "—",
+            "class_name": class_map.get(s.class_id, "—") if s else "—",
+            "exam_id": r.exam_id,
+            "exam_name": exam_map.get(r.exam_id, "—"),
+            "subject_id": r.subject_id,
+            "subject_name": subj_map.get(r.subject_id, "—"),
+            "marks": r.marks,
+            "grade": calculate_grade(r.marks),
+            "status": getattr(r, "status", "published") or "published",
+            "remarks": getattr(r, "remarks", "") or "",
+        })
+
+    avg_score = round(sum(r.marks for r in results) / len(results), 1) if results else 0.0
+    pass_count = sum(1 for r in results if r.marks >= 50)
+    fail_count = sum(1 for r in results if r.marks < 50)
+
+    return jsonify({
+        "results": rows,
+        "count": len(rows),
+        "average": avg_score,
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+    })
+
+
+@api.route("/admin/report-cards", methods=["GET"])
+@login_required
+def api_admin_report_cards():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    class_id = request.args.get("class_id", type=int)
+    term_id = request.args.get("term_id", type=int)
+
+    classes = SchoolClass.query.filter_by(school_id=school_id, is_active=True).all()
+    terms = Term.query.filter_by(school_id=school_id).all()
+
+    if not class_id and classes:
+        class_id = classes[0].id
+    if not term_id and terms:
+        term_id = terms[0].id
+
+    students = Student.query.filter_by(school_id=school_id, class_id=class_id, status="active").order_by(Student.first_name.asc()).all()
+
+    student_cards = []
+    student_scores = {}
+    for s in students:
+        res = (
+            Result.query.join(Exam)
+            .filter(
+                Result.school_id == school_id,
+                Result.student_id == s.id,
+                Exam.term_id == term_id,
+                Result.status.in_(["published", "approved"]) | Result.status.is_(None),
+            )
+            .all()
+        )
+        total = sum(r.marks for r in res) if res else 0.0
+        avg = round(total / len(res), 1) if res else 0.0
+        student_scores[s.id] = avg
+
+    sorted_ranks = sorted(student_scores.items(), key=lambda x: x[1], reverse=True)
+    rank_map = {sid: idx + 1 for idx, (sid, _) in enumerate(sorted_ranks)}
+
+    for s in students:
+        avg = student_scores.get(s.id, 0.0)
+        grade = calculate_grade(avg) if avg > 0 else "—"
+        student_cards.append({
+            "id": s.id,
+            "admission_no": s.admission_no,
+            "name": f"{s.first_name} {s.last_name}",
+            "average": avg,
+            "final_grade": grade,
+            "class_rank": rank_map.get(s.id, 1),
+            "class_size": len(students),
+            "pdf_url": f"/student/report-card/{s.id}/{term_id}",
+        })
+
+    return jsonify({
+        "class_id": class_id,
+        "term_id": term_id,
+        "classes": [{"id": c.id, "name": c.name} for c in classes],
+        "terms": [{"id": t.id, "name": t.name} for t in terms],
+        "student_cards": student_cards,
+    })
+
+
+@api.route("/admin/settings", methods=["GET", "POST"])
+@login_required
+def api_admin_settings():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+    if not school:
+        return jsonify({"error": "School not found."}), 404
+
+    if request.method == "GET":
+        return jsonify({
+            "id": school.id,
+            "name": school.name,
+            "subdomain": school.subdomain,
+            "email": school.email,
+            "phone": school.phone or "",
+            "address": school.address or "",
+            "logo_url": school.logo_url or "",
+            "currency": getattr(school, "currency", "ZMW") or "ZMW",
+            "plan": school.plan,
+            "billing_cycle": school.billing_cycle,
+            "subscription_ends_at": school.subscription_ends_at.isoformat() if school.subscription_ends_at else None,
+        })
+
+    data = request.get_json(silent=True) or request.form
+    name = (data.get("name") or "").strip()
+    phone = (data.get("phone") or "").strip()
+    address = (data.get("address") or "").strip()
+    logo_url = (data.get("logo_url") or "").strip()
+    currency = (data.get("currency") or "ZMW").strip().upper()
+
+    if name:
+        school.name = name
+    if phone:
+        school.phone = phone
+    school.address = address
+    school.logo_url = logo_url
+    if currency in ("ZMW", "USD", "EUR", "GBP", "KES", "ZAR"):
+        school.currency = currency
+
+    record_activity(
+        "school",
+        "settings_updated",
+        f"School settings and profile updated by '{current_user.username}'.",
+        school_id=school_id,
+        actor_user=current_user,
+        target_type="school",
+        target_id=school.id,
+        commit=True,
+    )
+
+    return jsonify({
+        "message": "School settings saved successfully.",
+        "school": {
+            "id": school.id,
+            "name": school.name,
+            "subdomain": school.subdomain,
+            "email": school.email,
+            "phone": school.phone,
+            "address": school.address,
+            "logo_url": school.logo_url,
+            "currency": school.currency,
+        },
+    })
+
+
+@api.route("/teacher/timetable", methods=["GET"])
+@login_required
+def api_teacher_timetable():
+    err = _require_role("teacher", "admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+    if not teacher_rec and current_user.role == "teacher":
+        return jsonify({"timetable": []})
+
+    teacher_id = teacher_rec.id if teacher_rec else request.args.get("teacher_id", type=int)
+
+    query = Timetable.query.filter_by(school_id=school_id, is_active=True)
+    if teacher_id:
+        query = query.filter_by(teacher_id=teacher_id)
+    timetables = query.order_by(Timetable.start_time.asc()).all()
+
+    classes = SchoolClass.query.filter_by(school_id=school_id).all()
+    class_map = {c.id: c.name for c in classes}
+    subjects = Subject.query.filter_by(school_id=school_id).all()
+    subj_map = {s.id: s.name for s in subjects}
+
+    entries = [
+        {
+            "id": tt.id,
+            "day": tt.day,
+            "start_time": tt.start_time,
+            "end_time": tt.end_time,
+            "class_id": tt.class_id,
+            "class_name": class_map.get(tt.class_id, "—"),
+            "subject_id": tt.subject_id,
+            "subject_name": subj_map.get(tt.subject_id, "—"),
+            "room": tt.room or "Main Classroom",
+        }
+        for tt in timetables
+    ]
+    by_day = {}
+    for entry in entries:
+        by_day.setdefault(entry["day"], []).append(entry)
+
+    return jsonify({
+        "timetable": entries,
+        "by_day": by_day,
+    })
+
+
+@api.route("/student/timetable", methods=["GET"])
+@login_required
+def api_student_timetable():
+    err = _require_role("student")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    stu = _resolve_current_student(school_id)
+    if not stu or not stu.class_id:
+        return jsonify({"timetable": []})
+
+    timetables = Timetable.query.filter_by(school_id=school_id, class_id=stu.class_id, is_active=True).order_by(Timetable.start_time.asc()).all()
+    teachers = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
+    subjects = Subject.query.filter_by(school_id=school_id).all()
+    subj_map = {s.id: s.name for s in subjects}
+
+    return jsonify({
+        "timetable": [
+            {
+                "id": tt.id,
+                "day": tt.day,
+                "start_time": tt.start_time,
+                "end_time": tt.end_time,
+                "subject_name": subj_map.get(tt.subject_id, "—"),
+                "teacher_name": teacher_map.get(tt.teacher_id, "—"),
+                "room": tt.room or "Main Classroom",
+            }
+            for tt in timetables
+        ]
+    })
+
+
+@api.route("/student/attendance", methods=["GET"])
+@login_required
+def api_student_attendance():
+    err = _require_role("student")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    stu = _resolve_current_student(school_id)
+    if not stu:
+        return jsonify({"error": "Student not found."}), 404
+
+    records = Attendance.query.filter_by(school_id=school_id, student_id=stu.id).order_by(Attendance.date.desc()).all()
+    present_c = sum(1 for a in records if a.status in ("Present", "Late"))
+    absent_c = sum(1 for a in records if a.status in ("Absent", "Sick", "Excused"))
+    late_c = sum(1 for a in records if a.status == "Late")
+    excused_c = sum(1 for a in records if a.status == "Excused")
+    sick_c = sum(1 for a in records if a.status == "Sick")
+    tot = len(records)
+    rate = round((present_c / tot) * 100, 1) if tot > 0 else 100.0
+
+    return jsonify({
+        "summary": {
+            "total_days": tot,
+            "present_days": present_c,
+            "absent_days": absent_c,
+            "late_days": late_c,
+            "excused_days": excused_c,
+            "sick_days": sick_c,
+            "attendance_rate": rate,
+        },
+        "records": [
+            {
+                "id": a.id,
+                "date": a.date.isoformat(),
+                "status": a.status,
+                "remarks": a.remarks or "",
+            }
+            for a in records[:60]
+        ],
+    })
+
+
+@api.route("/parent/child/<int:child_id>/timetable", methods=["GET"])
+@login_required
+def api_parent_child_timetable(child_id):
+    err = _require_role("parent")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    parent = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first_or_404()
+    link = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent.id, student_id=child_id).first()
+    if not link:
+        return jsonify({"error": "You are not authorized to view records for this child."}), 403
+
+    child = db.session.get(Student, child_id)
+    if not child or not child.class_id:
+        return jsonify({"timetable": []})
+
+    timetables = Timetable.query.filter_by(school_id=school_id, class_id=child.class_id, is_active=True).order_by(Timetable.start_time.asc()).all()
+    teachers = Teacher.query.filter_by(school_id=school_id).all()
+    teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
+    subjects = Subject.query.filter_by(school_id=school_id).all()
+    subj_map = {s.id: s.name for s in subjects}
+
+    return jsonify({
+        "child_id": child.id,
+        "child_name": f"{child.first_name} {child.last_name}",
+        "timetable": [
+            {
+                "id": tt.id,
+                "day": tt.day,
+                "start_time": tt.start_time,
+                "end_time": tt.end_time,
+                "subject_name": subj_map.get(tt.subject_id, "—"),
+                "teacher_name": teacher_map.get(tt.teacher_id, "—"),
+                "room": tt.room or "Main Classroom",
+            }
+            for tt in timetables
+        ]
+    })
+
+
+
+
+# -----------------------------------------------------------------------------
+# CLASS TEACHER ALLOCATION, SUBSTITUTE ALLOCATION & SUBJECT ATTENDANCE
+# -----------------------------------------------------------------------------
+
+@api.route("/teacher/subject-attendance/<int:class_id>/<int:subject_id>", methods=["GET", "POST"])
+@login_required
+def api_teacher_subject_attendance(class_id, subject_id):
+    err = _require_role("teacher", "admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
+    subject = Subject.query.filter_by(id=subject_id, school_id=school_id).first_or_404()
+
+    teacher_rec = None
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found."}), 403
+
+    students = Student.query.filter_by(school_id=school_id, class_id=class_id, status="active").order_by(Student.first_name.asc()).all()
+
+    if request.method == "GET":
+        date_str = request.args.get("date") or datetime.date.today().isoformat()
+        try:
+            date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            date_obj = datetime.date.today()
+
+        records = SubjectAttendance.query.filter_by(
+            school_id=school_id, class_id=class_id, subject_id=subject_id, date=date_obj
+        ).all()
+        rec_map = {r.student_id: r.status for r in records}
+        remarks_map = {r.student_id: r.remarks for r in records}
+
+        return jsonify({
+            "class_id": school_class.id,
+            "class_name": school_class.name,
+            "subject_id": subject.id,
+            "subject_name": subject.name,
+            "date": date_obj.isoformat(),
+            "already_recorded": len(records) > 0,
+            "students": [
+                {
+                    "id": s.id,
+                    "admission_no": s.admission_no,
+                    "first_name": s.first_name,
+                    "last_name": s.last_name,
+                    "status": rec_map.get(s.id, "Present"),
+                    "remarks": remarks_map.get(s.id, ""),
+                }
+                for s in students
+            ],
+        })
+
+    data = request.get_json(silent=True) or {}
+    date_str = data.get("date") or datetime.date.today().isoformat()
+    raw_records = data.get("records") or {}
+    remarks_dict = data.get("remarks") or {}
+    period_val = data.get("period")
+
+    try:
+        date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"error": "Invalid date format."}), 400
+
+    now_utc = utc_now()
+    for s in students:
+        st = raw_records.get(str(s.id)) or raw_records.get(s.id) or "Present"
+        if st not in ("Present", "Absent", "Late", "Excused", "Sick"):
+            st = "Present"
+        rem = remarks_dict.get(str(s.id)) or remarks_dict.get(s.id)
+
+        rec = SubjectAttendance.query.filter_by(
+            school_id=school_id, class_id=class_id, subject_id=subject_id, student_id=s.id, date=date_obj
+        ).first()
+
+        if rec:
+            rec.status = st
+            rec.remarks = rem
+            rec.period = period_val
+            rec.recorded_by_id = teacher_rec.id if teacher_rec else current_user.id
+            rec.updated_at = now_utc
+        else:
+            db.session.add(
+                SubjectAttendance(
+                    school_id=school_id,
+                    class_id=class_id,
+                    subject_id=subject_id,
+                    student_id=s.id,
+                    date=date_obj,
+                    period=period_val,
+                    status=st,
+                    remarks=rem,
+                    recorded_by_id=teacher_rec.id if teacher_rec else current_user.id,
+                    updated_at=now_utc,
+                )
+            )
+
+    db.session.commit()
+    return jsonify({"message": "Subject attendance saved successfully."}), 200
+
+
+@api.route("/admin/class-teachers", methods=["GET", "POST"])
+@login_required
+def api_admin_class_teachers():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    if request.method == "GET":
+        classes = SchoolClass.query.filter_by(school_id=school_id, is_active=True).order_by(SchoolClass.name.asc()).all()
+        teachers = Teacher.query.filter_by(school_id=school_id).order_by(Teacher.first_name.asc()).all()
+        teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
+        staff_no_map = {t.id: t.staff_no for t in teachers}
+
+        active_allocs = ClassTeacherAllocation.query.filter_by(school_id=school_id, status="active").all()
+        allocated_teacher_ids = {a.teacher_id for a in active_allocs}
+        allocated_class_ids = {a.class_id for a in active_allocs}
+
+        # Sync existing SchoolClass.class_teacher_id into active allocations if missing
+        synced = False
+        for c in classes:
+            if c.class_teacher_id and c.id not in allocated_class_ids:
+                alloc = ClassTeacherAllocation(
+                    school_id=school_id,
+                    class_id=c.id,
+                    teacher_id=c.class_teacher_id,
+                    academic_year="2025/2026",
+                    assignment_date=datetime.date.today(),
+                    status="active",
+                    created_by_id=current_user.id,
+                )
+                db.session.add(alloc)
+                allocated_teacher_ids.add(c.class_teacher_id)
+                allocated_class_ids.add(c.id)
+                synced = True
+        if synced:
+            db.session.commit()
+
+        active_allocs = ClassTeacherAllocation.query.filter_by(school_id=school_id, status="active").order_by(ClassTeacherAllocation.assignment_date.desc()).all()
+        class_map = {c.id: c.name for c in classes}
+        history_allocs = ClassTeacherAllocation.query.filter_by(school_id=school_id).order_by(ClassTeacherAllocation.created_at.desc()).limit(50).all()
+
+        unallocated_classes = [
+            {"id": c.id, "name": c.name}
+            for c in classes if c.id not in allocated_class_ids
+        ]
+        unallocated_teachers = [
+            {"id": t.id, "name": f"{t.first_name} {t.last_name}", "staff_no": t.staff_no, "specialization": t.subject_specialization}
+            for t in teachers if t.id not in allocated_teacher_ids
+        ]
+
+        return jsonify({
+            "allocations": [
+                {
+                    "id": a.id,
+                    "academic_year": a.academic_year,
+                    "class_id": a.class_id,
+                    "class_name": class_map.get(a.class_id, "—"),
+                    "teacher_id": a.teacher_id,
+                    "teacher_name": teacher_map.get(a.teacher_id, "—"),
+                    "staff_no": staff_no_map.get(a.teacher_id, "—"),
+                    "assignment_date": a.assignment_date.isoformat() if a.assignment_date else None,
+                    "status": a.status,
+                    "previous_teacher_id": a.previous_teacher_id,
+                    "previous_teacher_name": teacher_map.get(a.previous_teacher_id) if a.previous_teacher_id else None,
+                    "is_override": a.is_override,
+                    "override_reason": a.override_reason,
+                    "created_at": a.created_at.isoformat() if a.created_at else None,
+                }
+                for a in active_allocs
+            ],
+            "unallocated_classes": unallocated_classes,
+            "unallocated_teachers": unallocated_teachers,
+            "classes": [{"id": c.id, "name": c.name} for c in classes],
+            "teachers": [{"id": t.id, "name": f"{t.first_name} {t.last_name}", "staff_no": t.staff_no} for t in teachers],
+            "history": [
+                {
+                    "id": h.id,
+                    "academic_year": h.academic_year,
+                    "class_name": class_map.get(h.class_id, "—"),
+                    "teacher_name": teacher_map.get(h.teacher_id, "—"),
+                    "status": h.status,
+                    "assignment_date": h.assignment_date.isoformat() if h.assignment_date else None,
+                    "is_override": h.is_override,
+                    "override_reason": h.override_reason,
+                }
+                for h in history_allocs
+            ],
+        })
+
+    data = request.get_json(silent=True) or request.form
+    try:
+        class_id = int(data.get("class_id"))
+        teacher_id = int(data.get("teacher_id"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Class ID and Teacher ID are required."}), 400
+
+    school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
+    teacher = Teacher.query.filter_by(id=teacher_id, school_id=school_id).first_or_404()
+
+    academic_year = (data.get("academic_year") or "2025/2026").strip()
+    is_override = bool(data.get("is_override", False))
+    override_reason = (data.get("override_reason") or "").strip()
+
+    # 1-class-per-teacher rule enforcement
+    existing_teacher_alloc = ClassTeacherAllocation.query.filter_by(
+        school_id=school_id, teacher_id=teacher_id, academic_year=academic_year, status="active"
+    ).first()
+
+    if existing_teacher_alloc and existing_teacher_alloc.class_id != class_id:
+        other_class = db.session.get(SchoolClass, existing_teacher_alloc.class_id)
+        other_class_name = other_class.name if other_class else "another class"
+        if not is_override:
+            return jsonify({
+                "error": f"{teacher.first_name} {teacher.last_name} is already assigned as Class Teacher for {other_class_name}.",
+                "conflict_class": other_class_name,
+                "requires_override": True,
+            }), 409
+        if not override_reason:
+            return jsonify({
+                "error": "An administrative override reason is required when assigning a teacher to more than one class."
+            }), 400
+
+    # Deactivate existing active allocation for this class
+    current_class_alloc = ClassTeacherAllocation.query.filter_by(
+        school_id=school_id, class_id=class_id, status="active"
+    ).first()
+    previous_tid = None
+    if current_class_alloc:
+        previous_tid = current_class_alloc.teacher_id
+        current_class_alloc.status = "reassigned"
+
+    new_alloc = ClassTeacherAllocation(
+        school_id=school_id,
+        class_id=class_id,
+        teacher_id=teacher_id,
+        academic_year=academic_year,
+        assignment_date=datetime.date.today(),
+        status="active",
+        previous_teacher_id=previous_tid,
+        is_override=is_override,
+        override_reason=override_reason if is_override else None,
+        created_by_id=current_user.id,
+    )
+    db.session.add(new_alloc)
+    school_class.class_teacher_id = teacher_id
+
+    record_activity(
+        "class_teacher_allocation",
+        "assigned",
+        f"Class Teacher assigned to {school_class.name}",
+        school_id=school_id,
+        metadata={"class_id": class_id, "teacher_id": teacher_id, "is_override": is_override},
+    )
+    db.session.commit()
+
+    return jsonify({"message": f"Class Teacher successfully assigned to {school_class.name}."}), 201
+
+
+@api.route("/admin/class-teachers/<int:allocation_id>", methods=["DELETE"])
+@login_required
+def api_admin_class_teacher_revoke(allocation_id):
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    alloc = ClassTeacherAllocation.query.filter_by(id=allocation_id, school_id=school_id).first_or_404()
+    alloc.status = "revoked"
+
+    school_class = db.session.get(SchoolClass, alloc.class_id)
+    if school_class and school_class.class_teacher_id == alloc.teacher_id:
+        school_class.class_teacher_id = None
+
+    record_activity(
+        "class_teacher_allocation",
+        "revoked",
+        f"Class Teacher allocation revoked for class {alloc.class_id}",
+        school_id=school_id,
+        metadata={"class_id": alloc.class_id, "teacher_id": alloc.teacher_id},
+    )
+    db.session.commit()
+    return jsonify({"message": "Class Teacher allocation revoked successfully."}), 200
+
+
+@api.route("/admin/substitutes", methods=["GET", "POST"])
+@login_required
+def api_admin_substitutes():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    if request.method == "GET":
+        subs = SubstituteAllocation.query.filter_by(school_id=school_id).order_by(SubstituteAllocation.start_date.desc()).all()
+        teachers = Teacher.query.filter_by(school_id=school_id).all()
+        teacher_map = {t.id: f"{t.first_name} {t.last_name}" for t in teachers}
+        classes = SchoolClass.query.filter_by(school_id=school_id).all()
+        class_map = {c.id: c.name for c in classes}
+
+        return jsonify({
+            "substitutes": [
+                {
+                    "id": s.id,
+                    "class_id": s.class_id,
+                    "class_name": class_map.get(s.class_id, "—"),
+                    "original_teacher_id": s.original_teacher_id,
+                    "original_teacher_name": teacher_map.get(s.original_teacher_id, "—") if s.original_teacher_id else "None",
+                    "substitute_teacher_id": s.substitute_teacher_id,
+                    "substitute_teacher_name": teacher_map.get(s.substitute_teacher_id, "—"),
+                    "start_date": s.start_date.isoformat(),
+                    "end_date": s.end_date.isoformat(),
+                    "reason": s.reason,
+                    "is_active": s.is_active,
+                }
+                for s in subs
+            ]
+        })
+
+    data = request.get_json(silent=True) or request.form
+    try:
+        class_id = int(data.get("class_id"))
+        sub_teacher_id = int(data.get("substitute_teacher_id"))
+        start_date = datetime.datetime.strptime(data.get("start_date"), "%Y-%m-%d").date()
+        end_date = datetime.datetime.strptime(data.get("end_date"), "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return jsonify({"error": "Class ID, substitute teacher ID, start date and end date are required."}), 400
+
+    if start_date > end_date:
+        return jsonify({"error": "Start date must be before or equal to end date."}), 400
+
+    school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
+    sub_teacher = Teacher.query.filter_by(id=sub_teacher_id, school_id=school_id).first_or_404()
+    reason = (data.get("reason") or "Teacher temporary leave").strip()
+
+    sub = SubstituteAllocation(
+        school_id=school_id,
+        class_id=class_id,
+        original_teacher_id=school_class.class_teacher_id,
+        substitute_teacher_id=sub_teacher_id,
+        start_date=start_date,
+        end_date=end_date,
+        reason=reason,
+        authorized_by_id=current_user.id,
+        is_active=True,
+    )
+    db.session.add(sub)
+    db.session.commit()
+    return jsonify({"message": f"Substitute teacher assigned for {school_class.name}."}), 201
+
+
+@api.route("/admin/substitutes/<int:sub_id>", methods=["DELETE"])
+@login_required
+def api_admin_substitute_deactivate(sub_id):
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    sub = SubstituteAllocation.query.filter_by(id=sub_id, school_id=school_id).first_or_404()
+    sub.is_active = False
+    db.session.commit()
+    return jsonify({"message": "Substitute allocation deactivated."}), 200
+
+
+# -----------------------------------------------------------------------------
+# SMS & PARENT COMMUNICATION
+# -----------------------------------------------------------------------------
+
+@api.route("/admin/sms/settings", methods=["GET", "PUT"])
+@login_required
+def api_admin_sms_settings():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    if not settings:
+        settings = SMSSettings(school_id=school_id)
+        db.session.add(settings)
+        db.session.commit()
+
+    if request.method == "GET":
+        return jsonify({
+            "sms_enabled": settings.sms_enabled,
+            "sender_id": settings.sender_id or "SchoolStacks",
+            "fee_reminders_enabled": settings.fee_reminders_enabled,
+            "fee_reminder_intervals": settings.fee_reminder_intervals or [7, 0, -7],
+            "fee_reminder_template": settings.fee_reminder_template,
+            "absenteeism_alerts_enabled": settings.absenteeism_alerts_enabled,
+            "absenteeism_consecutive_days": settings.absenteeism_consecutive_days or 2,
+            "absenteeism_cumulative_days": settings.absenteeism_cumulative_days or 5,
+            "absenteeism_template": settings.absenteeism_template,
+            "enable_subject_attendance": settings.enable_subject_attendance,
+            "attendance_correction_window_hours": settings.attendance_correction_window_hours or 24,
+            "provider": "EasySendSMS",
+            "is_dry_run": os.getenv("EASYSENDSMS_DRY_RUN", os.getenv("SMS_TO_DRY_RUN", "true")).lower() in ("true", "1", "yes"),
+        })
+
+    data = request.get_json(silent=True) or request.form
+    if "sms_enabled" in data:
+        settings.sms_enabled = bool(data["sms_enabled"])
+    if "sender_id" in data:
+        settings.sender_id = (data["sender_id"] or "").strip()
+    if "fee_reminders_enabled" in data:
+        settings.fee_reminders_enabled = bool(data["fee_reminders_enabled"])
+    if "fee_reminder_intervals" in data:
+        settings.fee_reminder_intervals = data["fee_reminder_intervals"]
+    if "fee_reminder_template" in data:
+        settings.fee_reminder_template = data["fee_reminder_template"]
+    if "absenteeism_alerts_enabled" in data:
+        settings.absenteeism_alerts_enabled = bool(data["absenteeism_alerts_enabled"])
+    if "absenteeism_consecutive_days" in data:
+        settings.absenteeism_consecutive_days = int(data["absenteeism_consecutive_days"])
+    if "absenteeism_cumulative_days" in data:
+        settings.absenteeism_cumulative_days = int(data["absenteeism_cumulative_days"])
+    if "absenteeism_template" in data:
+        settings.absenteeism_template = data["absenteeism_template"]
+    if "enable_subject_attendance" in data:
+        settings.enable_subject_attendance = bool(data["enable_subject_attendance"])
+    if "attendance_correction_window_hours" in data:
+        settings.attendance_correction_window_hours = int(data["attendance_correction_window_hours"])
+
+    settings.updated_at = utc_now()
+    db.session.commit()
+    return jsonify({"message": "SMS settings saved successfully."}), 200
+
+
+@api.route("/admin/sms/balance", methods=["GET"])
+@login_required
+def api_admin_sms_balance():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    force = request.args.get("refresh", "").lower() in ("true", "1")
+    bal_data = get_sms_balance(force_refresh=force)
+    return jsonify(bal_data), 200
+
+
+@api.route("/admin/sms/send-test", methods=["POST"])
+@login_required
+def api_admin_sms_send_test():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or request.form
+    phone = (data.get("phone_number") or "").strip()
+    msg = (data.get("message") or "This is a test notification from SchoolStacks SMS integration.").strip()
+
+    if not phone:
+        return jsonify({"error": "Phone number is required."}), 400
+
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    sender_id = settings.sender_id if settings else "SchoolStacks"
+
+    result = send_school_sms(
+        school_id=school_id,
+        recipient_phone=phone,
+        message_text=msg,
+        message_type="test",
+        recipient_type="staff",
+        sender_id=sender_id,
+    )
+    return jsonify({
+        "success": result.get("success", False),
+        "status": result.get("status"),
+        "error": result.get("error"),
+        "provider_message_id": result.get("provider_message_id"),
+        "cost": result.get("cost"),
+        "dry_run": result.get("dry_run", False),
+    }), 200 if result.get("success") else 400
+
+
+@api.route("/admin/sms/history", methods=["GET"])
+@login_required
+def api_admin_sms_history():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    msg_type = request.args.get("message_type")
+    status_filter = request.args.get("status")
+
+    query = SMSMessage.query.filter_by(school_id=school_id)
+    if msg_type:
+        query = query.filter_by(message_type=msg_type)
+    if status_filter:
+        query = query.filter_by(status=status_filter)
+
+    all_msgs = query.order_by(SMSMessage.created_at.desc()).limit(100).all()
+
+    all_school_msgs = SMSMessage.query.filter_by(school_id=school_id).all()
+    total_sent = len(all_school_msgs)
+    delivered = sum(1 for m in all_school_msgs if m.status in ("delivered", "sent"))
+    failed = sum(1 for m in all_school_msgs if m.status in ("failed", "undelivered"))
+    pending = sum(1 for m in all_school_msgs if m.status in ("pending", "queued"))
+    total_cost = sum(m.cost or 0.0 for m in all_school_msgs)
+
+    return jsonify({
+        "metrics": {
+            "total_sent": total_sent,
+            "delivered": delivered,
+            "failed": failed,
+            "pending": pending,
+            "total_cost": round(total_cost, 4),
+        },
+        "messages": [
+            {
+                "id": m.id,
+                "recipient_phone": m.recipient_phone,
+                "recipient_name": m.recipient_name,
+                "recipient_type": m.recipient_type,
+                "message_type": m.message_type,
+                "message_body": m.message_body,
+                "status": m.status,
+                "cost": m.cost,
+                "provider_message_id": m.provider_message_id,
+                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+            }
+            for m in all_msgs
+        ],
+    })
+
+
+@api.route("/sms/easysendsms/dlr", methods=["GET", "POST", "HEAD"])
+@api.route("/api/sms/easysendsms/dlr", methods=["GET", "POST", "HEAD"])
+@api.route("/sms/webhook", methods=["GET", "POST", "HEAD"])
+@api.route("/api/sms/webhook", methods=["GET", "POST", "HEAD"])
+@api.route("/billing/webhook/sms-to", methods=["GET", "POST", "HEAD"])
+def api_easysendsms_dlr():
+    # EasySendSMS uses unauthenticated GET and HEAD to validate webhook URL
+    if request.method in ("GET", "HEAD"):
+        return "OK", 200, {"Content-Type": "text/plain"}
+
+    # Optional webhook secret verification if configured
+    expected_secret = os.getenv("EASYSENDSMS_WEBHOOK_SECRET", "").strip()
+    if expected_secret:
+        provided_secret = (
+            request.args.get("secret")
+            or request.headers.get("X-Webhook-Secret")
+            or request.headers.get("X-Easysendsms-Secret")
+            or ""
+        ).strip()
+        if provided_secret and provided_secret != expected_secret:
+            logger.warning("EasySendSMS DLR secret mismatch.")
+            return jsonify({"error": "Unauthorized webhook callback."}), 401
+
+    # Extract raw body (URL-encoded or JSON)
+    raw_text = request.get_data(as_text=True)
+    if raw_text and ("=" in raw_text or "&" in raw_text):
+        result = process_delivery_report(raw_text)
+    elif request.form:
+        result = process_delivery_report(request.form.to_dict())
+    else:
+        json_payload = request.get_json(silent=True) or {}
+        result = process_delivery_report(json_payload)
+
+    return jsonify({
+        "status": "received",
+        "provider": "EasySendSMS",
+        "result": result,
+    }), 200
+
+
+def _get_due_fee_reminders(school_id, filter_due_only=False):
+    school = db.session.get(School, school_id)
+    school_name = school.name if school else "SchoolStacks"
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    template = settings.fee_reminder_template if (settings and settings.fee_reminder_template) else (
+        "Dear Parent/Guardian, this is a reminder from {school_name} that the outstanding fee balance for {student_name} is ZMW {balance:.2f}. Due date: {due_date}. Please pay promptly."
+    )
+
+    today = datetime.date.today()
+    terms = Term.query.filter_by(school_id=school_id, is_active=True).all()
+    if not terms:
+        terms = Term.query.filter_by(school_id=school_id).order_by(Term.start_date.desc()).limit(1).all()
+
+    students = Student.query.filter_by(school_id=school_id, status="active").all()
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+
+    reminders = []
+    cooldown_cutoff = utc_now() - datetime.timedelta(days=3)
+
+    for stu in students:
+        if not stu.class_id:
+            continue
+
+        parent = None
+        if stu.parent_id:
+            parent = db.session.get(Parent, stu.parent_id)
+        if not parent:
+            psl = ParentStudent.query.filter_by(school_id=school_id, student_id=stu.id).first()
+            if psl:
+                parent = db.session.get(Parent, psl.parent_id)
+
+        phone = parent.phone if parent else None
+        if not phone:
+            continue
+
+        try:
+            norm_phone = normalize_phone_number(phone)
+        except ValueError:
+            continue
+
+        for t in terms:
+            fee_struct = FeeStructure.query.filter_by(
+                school_id=school_id, class_id=stu.class_id, term_id=t.id
+            ).first()
+            if not fee_struct:
+                continue
+
+            balance = calculate_balance(stu.id, t.id, school_id)
+            if balance <= 0:
+                continue  # Paid or zero balance strictly excluded
+
+            due_date = t.start_date or today
+            days_diff = (today - due_date).days
+
+            # Determine stage
+            if days_diff < 0:
+                stage = "Upcoming Reminder"
+            elif days_diff == 0:
+                stage = "Due Date Reminder"
+            else:
+                stage = "Overdue Notice"
+
+            if filter_due_only:
+                # 7 days before, due date (0), or 7 days after
+                if days_diff not in (-7, 0, 7):
+                    continue
+
+            # Check cooldown
+            recent = SMSMessage.query.filter(
+                SMSMessage.school_id == school_id,
+                SMSMessage.recipient_phone == norm_phone,
+                SMSMessage.message_type == "fee_reminder",
+                SMSMessage.created_at >= cooldown_cutoff,
+            ).first()
+
+            if recent:
+                continue
+
+            msg_text = template.format(
+                school_name=school_name,
+                student_name=f"{stu.first_name} {stu.last_name}",
+                balance=balance,
+                due_date=due_date.isoformat(),
+            )
+
+            reminders.append({
+                "student_id": stu.id,
+                "student_name": f"{stu.first_name} {stu.last_name}",
+                "class_name": class_map.get(stu.class_id, "—"),
+                "parent_id": parent.id if parent else None,
+                "parent_name": f"{parent.first_name} {parent.last_name}" if parent else "Parent",
+                "phone": norm_phone,
+                "total_fee": fee_struct.amount,
+                "balance": balance,
+                "due_date": due_date.isoformat(),
+                "stage": stage,
+                "message": msg_text,
+            })
+
+    return reminders
+
+
+@api.route("/admin/sms/fee-reminders/preview", methods=["GET"])
+@login_required
+def api_admin_fee_reminders_preview():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    reminders = _get_due_fee_reminders(school_id, filter_due_only=False)
+    return jsonify({
+        "count": len(reminders),
+        "due_reminders_count": len(reminders),
+        "total_outstanding": sum(r["balance"] for r in reminders),
+        "reminders": reminders,
+    })
+
+
+@api.route("/admin/sms/fee-reminders/run", methods=["POST"])
+@login_required
+def api_admin_fee_reminders_run():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    sender_id = settings.sender_id if settings else "SchoolStacks"
+
+    reminders = _get_due_fee_reminders(school_id, filter_due_only=False)
+    sent_count = 0
+    failed_count = 0
+
+    for r in reminders:
+        res = send_school_sms(
+            school_id=school_id,
+            recipient_phone=r["phone"],
+            message_text=r["message"],
+            message_type="fee_reminder",
+            recipient_name=r["parent_name"],
+            recipient_type="parent",
+            sender_id=sender_id,
+        )
+        if res.get("success"):
+            sent_count += 1
+        else:
+            failed_count += 1
+
+    return jsonify({
+        "message": f"Fee reminders executed: {sent_count} sent, {failed_count} failed/skipped.",
+        "sent_count": sent_count,
+        "failed_count": failed_count,
+    })
+
+
+def _analyze_absenteeism(school_id):
+    today = datetime.date.today()
+    thirty_days_ago = today - datetime.timedelta(days=30)
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    school = db.session.get(School, school_id)
+    school_name = school.name if school else "SchoolStacks"
+
+    template = settings.absenteeism_template if (settings and settings.absenteeism_template) else (
+        "Dear Parent/Guardian, {student_name} has {days} unexplained absences from {school_name}. Please contact the school."
+    )
+
+    students = Student.query.filter_by(school_id=school_id, status="active").all()
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    results = []
+
+    for stu in students:
+        records = (
+            Attendance.query.filter(
+                Attendance.school_id == school_id,
+                Attendance.student_id == stu.id,
+                Attendance.date >= thirty_days_ago,
+                Attendance.date <= today,
+            )
+            .order_by(Attendance.date.desc())
+            .all()
+        )
+
+        cumulative_absent = sum(1 for r in records if r.status == "Absent")
+
+        consecutive_absent = 0
+        for r in records:
+            if r.date.weekday() >= 5:  # skip weekend records if any
+                continue
+            if r.status == "Absent":
+                consecutive_absent += 1
+            elif r.status in ("Present", "Late", "Excused", "Sick"):
+                break
+
+        if consecutive_absent < 2 and cumulative_absent < 5:
+            continue
+
+        parent = None
+        if stu.parent_id:
+            parent = db.session.get(Parent, stu.parent_id)
+        if not parent:
+            psl = ParentStudent.query.filter_by(school_id=school_id, student_id=stu.id).first()
+            if psl:
+                parent = db.session.get(Parent, psl.parent_id)
+
+        phone = parent.phone if parent else None
+        norm_phone = None
+        if phone:
+            try:
+                norm_phone = normalize_phone_number(phone)
+            except ValueError:
+                norm_phone = None
+
+        level = "Notice"
+        if consecutive_absent >= 3:
+            level = "Urgent Follow-up"
+        elif cumulative_absent >= 5:
+            level = "Admin Intervention"
+
+        msg_text = template.format(
+            school_name=school_name,
+            student_name=f"{stu.first_name} {stu.last_name}",
+            days=f"{consecutive_absent} consecutive" if consecutive_absent >= 2 else f"{cumulative_absent} cumulative",
+        )
+
+        results.append({
+            "student_id": stu.id,
+            "student_name": f"{stu.first_name} {stu.last_name}",
+            "class_id": stu.class_id,
+            "class_name": class_map.get(stu.class_id, "—"),
+            "parent_id": parent.id if parent else None,
+            "parent_name": f"{parent.first_name} {parent.last_name}" if parent else "Parent",
+            "phone": norm_phone or phone,
+            "consecutive_absences": consecutive_absent,
+            "cumulative_absences": cumulative_absent,
+            "level": level,
+            "flagged_for_intervention": cumulative_absent >= 5,
+            "message": msg_text,
+        })
+
+    return results
+
+
+@api.route("/admin/sms/absenteeism/preview", methods=["GET"])
+@login_required
+def api_admin_absenteeism_preview():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = _analyze_absenteeism(school_id)
+    return jsonify({"count": len(data), "alerts": data})
+
+
+@api.route("/admin/sms/absenteeism/run", methods=["POST"])
+@login_required
+def api_admin_absenteeism_run():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    settings = SMSSettings.query.filter_by(school_id=school_id).first()
+    sender_id = settings.sender_id if settings else "SchoolStacks"
+
+    data = _analyze_absenteeism(school_id)
+    sent_count = 0
+    flagged_count = 0
+    seven_days_ago = utc_now() - datetime.timedelta(days=7)
+
+    for item in data:
+        if item.get("flagged_for_intervention"):
+            existing_int = AbsenteeismIntervention.query.filter_by(
+                school_id=school_id, student_id=item["student_id"], status="flagged"
+            ).first()
+            if not existing_int:
+                interv = AbsenteeismIntervention(
+                    school_id=school_id,
+                    student_id=item["student_id"],
+                    class_id=item.get("class_id"),
+                    trigger_type="cumulative_5",
+                    consecutive_absences=item["consecutive_absences"],
+                    cumulative_absences=item["cumulative_absences"],
+                    status="flagged",
+                    flagged_date=datetime.date.today(),
+                )
+                db.session.add(interv)
+                flagged_count += 1
+
+        if item.get("phone"):
+            recent = SMSMessage.query.filter(
+                SMSMessage.school_id == school_id,
+                SMSMessage.recipient_phone == item["phone"],
+                SMSMessage.message_type == "absenteeism",
+                SMSMessage.created_at >= seven_days_ago,
+            ).first()
+            if not recent:
+                res = send_school_sms(
+                    school_id=school_id,
+                    recipient_phone=item["phone"],
+                    message_text=item["message"],
+                    message_type="absenteeism",
+                    recipient_name=item["parent_name"],
+                    recipient_type="parent",
+                    sender_id=sender_id,
+                )
+                if res.get("success"):
+                    sent_count += 1
+
+    db.session.commit()
+    return jsonify({
+        "message": f"Absenteeism sweep complete: {sent_count} SMS alerts dispatched, {flagged_count} new intervention cases flagged.",
+        "sent_count": sent_count,
+        "flagged_count": flagged_count,
+    })
+
+
+@api.route("/admin/calls", methods=["GET", "POST"])
+@login_required
+def api_admin_calls():
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+
+    if request.method == "GET":
+        student_id = request.args.get("student_id", type=int)
+        query = ParentCommunicationLog.query.filter_by(school_id=school_id)
+        if student_id:
+            query = query.filter_by(student_id=student_id)
+
+        logs = query.order_by(ParentCommunicationLog.created_at.desc()).limit(100).all()
+        students_map = {s.id: f"{s.first_name} {s.last_name}" for s in Student.query.filter_by(school_id=school_id).all()}
+        parents_map = {p.id: f"{p.first_name} {p.last_name}" for p in Parent.query.filter_by(school_id=school_id).all()}
+
+        return jsonify({
+            "calls": [
+                {
+                    "id": c.id,
+                    "student_id": c.student_id,
+                    "student_name": students_map.get(c.student_id, "—"),
+                    "parent_id": c.parent_id,
+                    "parent_name": parents_map.get(c.parent_id, "Parent"),
+                    "phone_called": c.phone_called,
+                    "channel": c.channel,
+                    "reason": c.reason,
+                    "status": c.status,
+                    "remarks": c.remarks,
+                    "created_at": c.created_at.isoformat() if c.created_at else None,
+                }
+                for c in logs
+            ]
+        })
+
+    data = request.get_json(silent=True) or request.form
+    try:
+        student_id = int(data.get("student_id"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Student ID is required."}), 400
+
+    phone_called = (data.get("phone_called") or "").strip()
+    outcome = (data.get("outcome") or data.get("status") or "Answered").strip()
+    reason = (data.get("reason") or "Follow-up").strip()
+    remarks = (data.get("remarks") or "").strip()
+    parent_id = data.get("parent_id")
+
+    log_entry = ParentCommunicationLog(
+        school_id=school_id,
+        student_id=student_id,
+        parent_id=parent_id if parent_id else None,
+        staff_id=current_user.id,
+        channel="call",
+        direction="outbound",
+        phone_called=phone_called,
+        reason=reason,
+        status=outcome,
+        remarks=remarks,
+    )
+    db.session.add(log_entry)
+    db.session.commit()
+
+    return jsonify({"message": "Call logged successfully.", "id": log_entry.id}), 201
+
+
+def _verify_cron_request():
+    """
+    Fail-closed authentication for scheduled cron endpoints.
+    - Rejects with 503 when CRON_SECRET is missing or empty/whitespace.
+    - Requires a strict `Authorization: Bearer <secret>` header (no query params).
+    - Compares secrets in constant time using `hmac.compare_digest`.
+    - Never logs or exposes secret values.
+    """
+    raw_cfg = current_app.config.get("CRON_SECRET")
+    expected_secret = (str(raw_cfg) if raw_cfg is not None else "").strip()
+    if not expected_secret:
+        expected_secret = os.getenv("CRON_SECRET", "").strip()
+
+    if not expected_secret:
+        current_app.logger.warning("Rejected cron request: CRON_SECRET is not configured.")
+        return jsonify({"error": "Cron authentication is not configured."}), 503
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split(" ", 1)
+    if len(parts) != 2 or parts[0] != "Bearer":
+        return jsonify({"error": "Unauthorized"}), 401
+
+    provided_token = parts[1].strip()
+    if not provided_token or " " in provided_token:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    if not hmac.compare_digest(
+        provided_token.encode("utf-8"),
+        expected_secret.encode("utf-8"),
+    ):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    return None
+
+
+@api.route("/cron/daily-sms-tasks", methods=["GET", "POST"])
+def api_cron_daily_sms_tasks():
+    auth_err = _verify_cron_request()
+    if auth_err:
+        return auth_err
+
+    schools = School.query.all()
+    results = []
+
+    for s in schools:
+        settings = SMSSettings.query.filter_by(school_id=s.id).first()
+        if not settings or not settings.sms_enabled:
+            continue
+
+        fee_reminders_sent = 0
+        if settings.fee_reminders_enabled:
+            reminders = _get_due_fee_reminders(s.id, filter_due_only=True)
+            for r in reminders:
+                res = send_school_sms(
+                    school_id=s.id,
+                    recipient_phone=r["phone"],
+                    message_text=r["message"],
+                    message_type="fee_reminder",
+                    recipient_name=r["parent_name"],
+                    recipient_type="parent",
+                    sender_id=settings.sender_id or "SchoolStacks",
+                )
+                if res.get("success"):
+                    fee_reminders_sent += 1
+
+        absenteeism_sent = 0
+        if settings.absenteeism_alerts_enabled:
+            alerts = _analyze_absenteeism(s.id)
+            seven_days_ago = utc_now() - datetime.timedelta(days=7)
+            for a in alerts:
+                if a.get("phone"):
+                    recent = SMSMessage.query.filter(
+                        SMSMessage.school_id == s.id,
+                        SMSMessage.recipient_phone == a["phone"],
+                        SMSMessage.message_type == "absenteeism",
+                        SMSMessage.created_at >= seven_days_ago,
+                    ).first()
+                    if not recent:
+                        res = send_school_sms(
+                            school_id=s.id,
+                            recipient_phone=a["phone"],
+                            message_text=a["message"],
+                            message_type="absenteeism",
+                            recipient_name=a["parent_name"],
+                            recipient_type="parent",
+                            sender_id=settings.sender_id or "SchoolStacks",
+                        )
+                        if res.get("success"):
+                            absenteeism_sent += 1
+
+        results.append({
+            "school_id": s.id,
+            "school_name": s.name,
+            "fee_reminders_sent": fee_reminders_sent,
+            "absenteeism_sent": absenteeism_sent,
+        })
+
+    return jsonify({"status": "completed", "schools_processed": len(results), "summary": results}), 200
+
+
+# ══════════════════════════════════════════════════════════════════
+#  UNIFIED PROFILE MANAGEMENT & PROFILE PICTURES
+# ══════════════════════════════════════════════════════════════════
+
+def _get_linked_role_record(user: User):
+    """Return (role_type, record) for a teacher, student, or parent user within their school."""
+    if not user or not user.school_id:
+        return None, None
+    if user.role == "teacher":
+        return "teacher", Teacher.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+    if user.role == "student":
+        return "student", _resolve_current_student(user.school_id, user_obj=user)
+    if user.role == "parent":
+        return "parent", Parent.query.filter_by(school_id=user.school_id, user_id=user.id).first()
+    return None, None
+
+
+@api.route("/profile", methods=["GET"])
+@login_required
+def api_get_profile():
+    school_id = current_user.school_id
+    profile = _serialize_user(current_user)
+    role_details: dict = {}
+
+    if current_user.role == "teacher" and school_id:
+        t = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if t:
+            cids, _, _ = get_teacher_assigned_classes_and_subjects(t.id, school_id)
+            assigned_classes = [
+                {"id": c.id, "name": c.name}
+                for c in SchoolClass.query.filter(SchoolClass.school_id == school_id, SchoolClass.id.in_(cids)).all()
+            ] if cids else []
+            role_details = {
+                "staff_no": t.staff_no,
+                "subject_specialization": t.subject_specialization or "",
+                "hire_date": t.hire_date.isoformat() if t.hire_date else "",
+                "assigned_classes": assigned_classes,
+            }
+    elif current_user.role == "student" and school_id:
+        stu = _resolve_current_student(school_id)
+        if stu:
+            cls = SchoolClass.query.filter_by(id=stu.class_id, school_id=school_id).first()
+            role_details = {
+                "admission_no": stu.admission_no,
+                "class_id": stu.class_id,
+                "class_name": cls.name if cls else "Unassigned",
+                "status": stu.status or "active",
+                "guardians": _serialize_student_guardians(stu, school_id),
+            }
+    elif current_user.role == "parent" and school_id:
+        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if p:
+            class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+            links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
+            role_details = {
+                "linked_students": [
+                    {
+                        "id": lk.student.id,
+                        "full_name": lk.student.full_name,
+                        "admission_no": lk.student.admission_no,
+                        "class_name": class_map.get(lk.student.class_id, "—"),
+                        "relationship_type": lk.relationship_type or "Parent / Guardian",
+                        "avatar_url": _avatar_url_for(
+                            "student",
+                            lk.student.id,
+                            _record_avatar_path(lk.student),
+                        ),
+                    }
+                    for lk in links
+                    if lk.student and lk.student.school_id == school_id
+                ]
+            }
+    elif current_user.role == "admin" and school_id:
+        sch = db.session.get(School, school_id)
+        if sch:
+            role_details = {
+                "school_name": sch.name,
+                "subdomain": sch.subdomain,
+                "plan": sch.plan,
+            }
+
+    return jsonify({"profile": profile, "role_details": role_details})
+
+
+@api.route("/profile", methods=["PUT"])
+@login_required
+def api_update_profile():
+    data = request.get_json(silent=True) or request.form
+    school_id = current_user.school_id
+    role_type, rec = _get_linked_role_record(current_user)
+    target_existing = rec if rec is not None else current_user
+
+    max_g_len = 10 if current_user.role == "student" else 20
+    try:
+        personal = _extract_personal_fields(data, existing=target_existing, max_gender_len=max_g_len)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    # First & last name
+    first_name = (
+        (data.get("first_name") or "").strip()
+        if "first_name" in data
+        else (getattr(target_existing, "first_name", None) or current_user.first_name or "")
+    )
+    last_name = (
+        (data.get("last_name") or "").strip()
+        if "last_name" in data
+        else (getattr(target_existing, "last_name", None) or current_user.last_name or "")
+    )
+    if current_user.role in ("teacher", "student", "parent") and (not first_name or not last_name):
+        return jsonify({"error": "First name and last name are required."}), 400
+    if len(first_name) > 50 or len(last_name) > 50:
+        return jsonify({"error": "First name and last name must be 50 characters or fewer."}), 400
+
+    # Email validation
+    if "email" in data:
+        raw_email = (data.get("email") or "").strip().lower()
+        email = raw_email or None
+        if email and "@" not in email:
+            return jsonify({"error": "Please enter a valid email address."}), 400
+    else:
+        email = current_user.email
+
+    # Phone validation
+    if "phone" in data:
+        raw_phone = (data.get("phone") or "").strip()
+        try:
+            phone = validate_and_normalize_phone(raw_phone, required=(current_user.role == "teacher")) or None
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    else:
+        phone = getattr(target_existing, "phone", None) or current_user.phone
+
+    # Enforce uniqueness within school for teacher / parent
+    if role_type == "teacher" and rec and school_id:
+        if phone and Teacher.query.filter(
+            Teacher.school_id == school_id, Teacher.phone == phone, Teacher.id != rec.id
+        ).first():
+            return jsonify({"error": "Another teacher in your school already uses this phone number."}), 400
+        if email and Teacher.query.filter(
+            Teacher.school_id == school_id, func.lower(Teacher.email) == email, Teacher.id != rec.id
+        ).first():
+            return jsonify({"error": "Another teacher in your school already uses this email address."}), 400
+    elif role_type == "parent" and rec and school_id:
+        if phone and Parent.query.filter(
+            Parent.school_id == school_id, Parent.phone == phone, Parent.id != rec.id
+        ).first():
+            return jsonify({"error": "Another parent in your school already uses this phone number."}), 400
+        if email and Parent.query.filter(
+            Parent.school_id == school_id, func.lower(Parent.email) == email, Parent.id != rec.id
+        ).first():
+            return jsonify({"error": "Another parent in your school already uses this email address."}), 400
+
+    # Students cannot self-edit date_of_entry, admission_no, class_id, or status
+    effective_entry_date = (
+        getattr(rec, "date_of_entry", None)
+        if current_user.role == "student" and rec is not None
+        else personal["date_of_entry"]
+    )
+
+    current_user.first_name = first_name or None
+    current_user.middle_name = personal["middle_name"]
+    current_user.last_name = last_name or None
+    current_user.email = email
+    current_user.phone = phone
+    current_user.dob = personal["dob"]
+    current_user.gender = personal["gender"]
+    current_user.street_address = personal["street_address"]
+    current_user.city = personal["city"]
+    current_user.country = personal["country"]
+    current_user.date_of_entry = effective_entry_date
+
+    if rec is not None:
+        rec.first_name = first_name
+        rec.middle_name = personal["middle_name"]
+        rec.last_name = last_name
+        rec.dob = personal["dob"]
+        if personal["gender"] or current_user.role != "student":
+            rec.gender = personal["gender"] or rec.gender
+        rec.phone = phone
+        rec.street_address = personal["street_address"]
+        rec.city = personal["city"]
+        rec.country = personal["country"]
+        rec.date_of_entry = effective_entry_date
+        if hasattr(rec, "email"):
+            rec.email = email
+        if hasattr(rec, "address"):
+            rec.address = _compose_legacy_address(
+                personal["street_address"], personal["city"], personal["country"], getattr(rec, "address", None)
+            )
+        if role_type == "teacher" and "subject_specialization" in data:
+            rec.subject_specialization = (data.get("subject_specialization") or "").strip() or None
+
+    record_activity(
+        "profile",
+        "profile_updated",
+        f"User '{current_user.username}' updated personal profile details.",
+        school_id=school_id,
+        target_type="user",
+        target_id=str(current_user.id),
+        commit=False,
+    )
+    db.session.commit()
+    return jsonify({
+        "message": "Profile updated successfully.",
+        "profile": _serialize_user(current_user),
+    })
+
+
+@api.route("/profile/avatar", methods=["POST"])
+@login_required
+def api_upload_my_avatar():
+    file = request.files.get("file") or request.files.get("avatar")
+    if not file or not file.filename:
+        return jsonify({"error": "Please select an image file to upload."}), 400
+
+    school_id = current_user.school_id or 0
+    try:
+        stored = storage_service.upload_avatar_image(file, school_id=school_id)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+
+    new_ref = stored["stored_ref"]
+    role_type, rec = _get_linked_role_record(current_user)
+    old_refs = {ref for ref in (current_user.avatar_path, getattr(rec, "avatar_path", None)) if ref}
+
+    current_user.avatar_path = new_ref
+    if rec is not None:
+        rec.avatar_path = new_ref
+
+    try:
+        record_activity(
+            "profile",
+            "avatar_updated",
+            f"User '{current_user.username}' updated their profile picture.",
+            school_id=current_user.school_id,
+            target_type="user",
+            target_id=str(current_user.id),
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        storage_service.delete_file(
+            new_ref,
+            local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+        current_app.logger.exception("Failed to commit avatar update for user %s: %s", current_user.id, exc)
+        return jsonify({"error": "Failed to save profile picture."}), 500
+
+    for old_ref in old_refs:
+        if old_ref != new_ref:
+            storage_service.delete_file(
+                old_ref,
+                local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+
+    serialized = _serialize_user(current_user)
+    return jsonify({
+        "message": "Profile picture updated successfully.",
+        "avatar_url": serialized["avatar_url"],
+        "user": serialized,
+    })
+
+
+@api.route("/profile/avatar", methods=["DELETE"])
+@login_required
+def api_delete_my_avatar():
+    role_type, rec = _get_linked_role_record(current_user)
+    old_refs = {ref for ref in (current_user.avatar_path, getattr(rec, "avatar_path", None)) if ref}
+
+    current_user.avatar_path = None
+    if rec is not None:
+        rec.avatar_path = None
+
+    record_activity(
+        "profile",
+        "avatar_removed",
+        f"User '{current_user.username}' removed their profile picture.",
+        school_id=current_user.school_id,
+        target_type="user",
+        target_id=str(current_user.id),
+        commit=False,
+    )
+    db.session.commit()
+
+    for old_ref in old_refs:
+        storage_service.delete_file(
+            old_ref,
+            local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+
+    return jsonify({
+        "message": "Profile picture removed.",
+        "avatar_url": None,
+        "user": _serialize_user(current_user),
+    })
+
+
+@api.route("/admin/avatars/<string:target_type>/<int:target_id>", methods=["POST"])
+@login_required
+def api_admin_upload_member_avatar(target_type: str, target_id: int):
+    err = _require_role("admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    model_map = {"student": Student, "teacher": Teacher, "parent": Parent}
+    model_cls = model_map.get(target_type.lower())
+    if not model_cls:
+        return jsonify({"error": "Invalid target type. Must be student, teacher, or parent."}), 400
+
+    rec = model_cls.query.filter_by(id=target_id, school_id=school_id).first_or_404()
+    file = request.files.get("file") or request.files.get("avatar")
+    if not file or not file.filename:
+        return jsonify({"error": "Please select an image file to upload."}), 400
+
+    try:
+        stored = storage_service.upload_avatar_image(file, school_id=school_id)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+
+    new_ref = stored["stored_ref"]
+    linked_user = db.session.get(User, rec.user_id) if getattr(rec, "user_id", None) else None
+    old_refs = {ref for ref in (rec.avatar_path, getattr(linked_user, "avatar_path", None)) if ref}
+
+    rec.avatar_path = new_ref
+    if linked_user and linked_user.school_id == school_id:
+        linked_user.avatar_path = new_ref
+
+    try:
+        record_activity(
+            "profile",
+            "member_avatar_updated",
+            f"Admin updated profile picture for {target_type} ID {target_id}.",
+            school_id=school_id,
+            target_type=target_type,
+            target_id=str(target_id),
+            commit=False,
+        )
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        storage_service.delete_file(
+            new_ref,
+            local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+        current_app.logger.exception("Failed to commit admin avatar upload: %s", exc)
+        return jsonify({"error": "Failed to save profile picture."}), 500
+
+    for old_ref in old_refs:
+        if old_ref != new_ref:
+            storage_service.delete_file(
+                old_ref,
+                local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+            )
+
+    return jsonify({
+        "message": "Profile picture updated successfully.",
+        "avatar_url": _avatar_url_for(target_type.lower(), rec.id, new_ref),
+    })
+
+
+@api.route("/admin/avatars/<string:target_type>/<int:target_id>", methods=["DELETE"])
+@login_required
+def api_admin_delete_member_avatar(target_type: str, target_id: int):
+    err = _require_role("admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    model_map = {"student": Student, "teacher": Teacher, "parent": Parent}
+    model_cls = model_map.get(target_type.lower())
+    if not model_cls:
+        return jsonify({"error": "Invalid target type. Must be student, teacher, or parent."}), 400
+
+    rec = model_cls.query.filter_by(id=target_id, school_id=school_id).first_or_404()
+    linked_user = db.session.get(User, rec.user_id) if getattr(rec, "user_id", None) else None
+    old_refs = {ref for ref in (rec.avatar_path, getattr(linked_user, "avatar_path", None)) if ref}
+
+    rec.avatar_path = None
+    if linked_user and linked_user.school_id == school_id:
+        linked_user.avatar_path = None
+
+    record_activity(
+        "profile",
+        "member_avatar_removed",
+        f"Admin removed profile picture for {target_type} ID {target_id}.",
+        school_id=school_id,
+        target_type=target_type,
+        target_id=str(target_id),
+        commit=False,
+    )
+    db.session.commit()
+
+    for old_ref in old_refs:
+        storage_service.delete_file(
+            old_ref,
+            local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+
+    return jsonify({"message": "Profile picture removed.", "avatar_url": None})
+
+
+@api.route("/avatars/<string:target_type>/<int:target_id>", methods=["GET"])
+@login_required
+def api_serve_avatar(target_type: str, target_id: int):
+    """Authenticated, tenant-isolated profile picture streaming endpoint (never exposes raw Blob URLs)."""
+    t_type = target_type.lower()
+    avatar_ref = None
+
+    if t_type == "user":
+        target = db.session.get(User, target_id)
+        if not target:
+            return jsonify({"error": "User not found."}), 404
+        if not current_user.is_superadmin and target.id != current_user.id:
+            if not current_user.school_id or target.school_id != current_user.school_id:
+                return jsonify({"error": "Not authorized to access this profile picture."}), 403
+        avatar_ref = target.avatar_path
+    elif t_type in ("student", "teacher", "parent"):
+        model_cls = {"student": Student, "teacher": Teacher, "parent": Parent}[t_type]
+        target = db.session.get(model_cls, target_id)
+        if not target:
+            return jsonify({"error": "Profile not found."}), 404
+        if not current_user.is_superadmin:
+            cur_school = get_current_school_id()
+            if not cur_school or target.school_id != cur_school:
+                return jsonify({"error": "Not authorized to access this profile picture."}), 403
+        avatar_ref = _record_avatar_path(target)
+    else:
+        return jsonify({"error": "Invalid avatar resource type."}), 400
+
+    if not avatar_ref:
+        return jsonify({"error": "No profile picture set."}), 404
+
+    try:
+        file_buf, content_type = storage_service.download_file(
+            avatar_ref,
+            local_dirs=[current_app.config.get("AVATAR_UPLOAD"), current_app.config.get("UPLOAD_FOLDER")],
+        )
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Profile picture not found in storage."}), 404
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se)}), 502
+
+    resp = send_file(file_buf, mimetype=content_type, as_attachment=False)
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+# ══════════════════════════════════════════════════════════════════
+#  PHASE 0010 — ACADEMIC CALENDAR & REMINDERS
+# ══════════════════════════════════════════════════════════════════
+
+_CALENDAR_CATEGORIES = {"event", "holiday", "academic", "exam", "meeting", "sports", "other"}
+_CALENDAR_AUDIENCES = {"all", "teachers", "students", "parents", "class"}
+
+
+def _parse_calendar_datetime(raw, *, field_label: str = "Date", end_of_day: bool = False) -> datetime.datetime:
+    """
+    Parse ISO-8601 date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DDTHH:MM[:SS][Z|+02:00]`)
+    into a timezone-safe naive UTC datetime. Raises ValueError on invalid input.
+    """
+    if raw is None:
+        raise ValueError(f"{field_label} is required.")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError(f"{field_label} is required.")
+
+    if len(s) == 10:
+        try:
+            d = datetime.datetime.strptime(s, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_label} format (expected YYYY-MM-DD).") from exc
+        return datetime.datetime.combine(
+            d,
+            datetime.time(23, 59, 59) if end_of_day else datetime.time(0, 0, 0),
+        )
+
+    try:
+        normalized = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_label} format (expected ISO date or datetime).") from exc
+
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _serialize_calendar_event(
+    ev: CalendarEvent,
+    *,
+    class_map: dict[int, str],
+    editable: bool = False,
+) -> dict:
+    return {
+        "id": f"event-{ev.id}",
+        "raw_id": ev.id,
+        "source": "calendar_event",
+        "title": ev.title,
+        "description": ev.description or "",
+        "category": ev.category or "event",
+        "start": ev.start_datetime.isoformat() if ev.start_datetime else None,
+        "end": ev.end_datetime.isoformat() if ev.end_datetime else None,
+        "all_day": bool(ev.all_day),
+        "location": ev.location or "",
+        "audience": ev.audience or "all",
+        "class_id": ev.class_id,
+        "class_name": class_map.get(ev.class_id, "") if ev.class_id else "",
+        "reminder_hours_before": int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24),
+        "editable": editable,
+        "meta": {},
+    }
+
+
+def _overlaps_range(
+    ev_start: datetime.datetime | None,
+    ev_end: datetime.datetime | None,
+    range_start: datetime.datetime | None,
+    range_end: datetime.datetime | None,
+) -> bool:
+    if not ev_start:
+        return False
+    eff_end = ev_end or ev_start
+    if range_start and eff_end < range_start:
+        return False
+    if range_end and ev_start > range_end:
+        return False
+    return True
+
+
+def _get_parent_linked_children(parent_rec: Parent | None, school_id: int) -> list[Student]:
+    if not parent_rec:
+        return []
+    seen = set()
+    out: list[Student] = []
+    links = ParentStudent.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all()
+    for lk in links:
+        if lk.student and lk.student.school_id == school_id and lk.student.id not in seen:
+            seen.add(lk.student.id)
+            out.append(lk.student)
+    for legacy_s in Student.query.filter_by(school_id=school_id, parent_id=parent_rec.id).all():
+        if legacy_s.id not in seen:
+            seen.add(legacy_s.id)
+            out.append(legacy_s)
+    return out
+
+
+@api.route("/calendar/events", methods=["GET"])
+@login_required
+def api_calendar_feed():
+    """
+    Strictly read-only aggregated Academic Calendar feed scoped to the authenticated
+    user's school and role. Combines:
+      - CalendarEvent (school events, holidays, meetings, sports, academic dates)
+      - Term (academic term dates)
+      - Exam (examination schedules)
+      - Assignment (assignment deadlines integrated with Phase 0009)
+    """
+    school_id = get_current_school_id()
+    if not school_id:
+        return jsonify({"events": [], "classes": [], "permissions": {"can_create": False, "can_process_reminders": False}})
+
+    # Optional date range & category filters
+    range_start = None
+    range_end = None
+    if request.args.get("start"):
+        try:
+            range_start = _parse_calendar_datetime(request.args.get("start"), field_label="Start date", end_of_day=False)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    if request.args.get("end"):
+        try:
+            range_end = _parse_calendar_datetime(request.args.get("end"), field_label="End date", end_of_day=True)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    if range_start and range_end and range_end < range_start:
+        return jsonify({"error": "End date cannot be earlier than start date."}), 400
+
+    category_filter = (request.args.get("category") or "").strip().lower()
+
+    all_classes = SchoolClass.query.filter_by(school_id=school_id).order_by(SchoolClass.name.asc()).all()
+    class_map = {c.id: c.name for c in all_classes}
+    subj_map = {s.id: s.name for s in Subject.query.filter_by(school_id=school_id).all()}
+    teacher_map = {t.id: t.full_name for t in Teacher.query.filter_by(school_id=school_id).all()}
+
+    role = current_user.role
+    assigned_cids: set[int] = set()
+    teacher_rec = None
+    student_rec = None
+    parent_children: list[Student] = []
+
+    if role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if teacher_rec:
+            assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+    elif role == "student":
+        student_rec = _resolve_current_student(school_id)
+    elif role == "parent":
+        p_rec = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        parent_children = _get_parent_linked_children(p_rec, school_id)
+        raw_child_id = request.args.get("child_id")
+        if raw_child_id:
+            try:
+                cid = int(raw_child_id)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid child_id parameter."}), 400
+            matched = [ch for ch in parent_children if ch.id == cid]
+            if not matched:
+                return jsonify({"error": "You are not authorized to view calendar items for this student."}), 403
+            parent_children = matched
+
+    items: list[dict] = []
+
+    # 1. School Calendar Events
+    cal_events = (
+        CalendarEvent.query.filter_by(school_id=school_id)
+        .order_by(CalendarEvent.start_datetime.asc())
+        .all()
+    )
+    child_class_ids = {ch.class_id for ch in parent_children if ch.class_id}
+    for ev in cal_events:
+        if not _overlaps_range(ev.start_datetime, ev.end_datetime, range_start, range_end):
+            continue
+        aud = (ev.audience or "all").lower()
+        visible = False
+        editable = False
+        if role == "admin":
+            visible = True
+            editable = True
+        elif role == "teacher":
+            if aud in ("all", "teachers") or ev.created_by_user_id == current_user.id:
+                visible = True
+            elif aud == "class" and ev.class_id in assigned_cids:
+                visible = True
+            editable = bool(ev.created_by_user_id == current_user.id and ev.class_id in assigned_cids)
+        elif role == "student":
+            if aud in ("all", "students"):
+                visible = True
+            elif aud == "class" and student_rec and ev.class_id == student_rec.class_id:
+                visible = True
+        elif role == "parent":
+            if aud in ("all", "parents"):
+                visible = True
+            elif aud == "class" and ev.class_id in child_class_ids:
+                visible = True
+
+        if visible:
+            items.append(_serialize_calendar_event(ev, class_map=class_map, editable=editable))
+
+    # 2. Academic Terms
+    for term in Term.query.filter_by(school_id=school_id).order_by(Term.start_date.asc()).all():
+        t_start = datetime.datetime.combine(term.start_date, datetime.time(0, 0, 0))
+        t_end = datetime.datetime.combine(term.end_date, datetime.time(23, 59, 59))
+        if not _overlaps_range(t_start, t_end, range_start, range_end):
+            continue
+        items.append({
+            "id": f"term-{term.id}",
+            "raw_id": term.id,
+            "source": "term",
+            "title": f"Academic Term: {term.name}",
+            "description": f"Term runs from {term.start_date.isoformat()} to {term.end_date.isoformat()}.",
+            "category": "term",
+            "start": t_start.isoformat(),
+            "end": t_end.isoformat(),
+            "all_day": True,
+            "location": "",
+            "audience": "all",
+            "class_id": None,
+            "class_name": "All Classes",
+            "reminder_hours_before": 0,
+            "editable": False,
+            "meta": {"is_active": bool(term.is_active)},
+        })
+
+    # 3. Examination Schedules
+    for ex in Exam.query.filter_by(school_id=school_id).all():
+        if (ex.status or "scheduled").lower() == "cancelled":
+            continue
+        d_start = ex.start_date or ex.date
+        if not d_start:
+            continue
+        d_end = ex.end_date or d_start
+        ex_start = datetime.datetime.combine(d_start, datetime.time(8, 0, 0))
+        ex_end = datetime.datetime.combine(d_end, datetime.time(16, 0, 0))
+        if not _overlaps_range(ex_start, ex_end, range_start, range_end):
+            continue
+
+        visible = False
+        if role == "admin":
+            visible = True
+        elif role == "teacher":
+            visible = ex.class_id is None or ex.class_id in assigned_cids
+        elif role == "student":
+            visible = ex.class_id is None or (student_rec is not None and ex.class_id == student_rec.class_id)
+        elif role == "parent":
+            visible = ex.class_id is None or ex.class_id in child_class_ids
+
+        if visible:
+            subj_name = subj_map.get(ex.subject_id, "All Subjects") if ex.subject_id else "All Subjects"
+            cls_name = class_map.get(ex.class_id, "All Classes") if ex.class_id else "All Classes"
+            time_note = f"{ex.start_time}–{ex.end_time}" if ex.start_time and ex.end_time else ""
+            items.append({
+                "id": f"exam-{ex.id}",
+                "raw_id": ex.id,
+                "source": "exam",
+                "title": f"Exam: {ex.name}",
+                "description": f"{ex.exam_type or 'Main'} Examination • {subj_name} ({cls_name}){' • ' + time_note if time_note else ''}",
+                "category": "exam",
+                "start": ex_start.isoformat(),
+                "end": ex_end.isoformat(),
+                "all_day": not bool(ex.start_time),
+                "location": ex.venue or "",
+                "audience": "class" if ex.class_id else "all",
+                "class_id": ex.class_id,
+                "class_name": cls_name,
+                "reminder_hours_before": 48,
+                "editable": False,
+                "meta": {
+                    "subject_name": subj_name,
+                    "exam_type": ex.exam_type or "Main",
+                    "start_time": ex.start_time or "",
+                    "end_time": ex.end_time or "",
+                },
+            })
+
+    # 4. Assignment Deadlines (Phase 0009 integration)
+    assign_query = Assignment.query.filter_by(school_id=school_id)
+    if role == "teacher" and teacher_rec:
+        if assigned_cids:
+            assign_query = assign_query.filter(
+                db.or_(Assignment.teacher_id == teacher_rec.id, Assignment.class_id.in_(assigned_cids))
+            )
+        else:
+            assign_query = assign_query.filter_by(teacher_id=teacher_rec.id)
+    elif role == "student":
+        assign_query = assign_query.filter_by(class_id=student_rec.class_id) if student_rec else assign_query.filter(False)
+    elif role == "parent":
+        assign_query = assign_query.filter(Assignment.class_id.in_(child_class_ids)) if child_class_ids else assign_query.filter(False)
+
+    stu_sub_map: dict[int, Submission] = {}
+    if role == "student" and student_rec:
+        for sub in (
+            Submission.query.filter_by(school_id=school_id, student_id=student_rec.id)
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        ):
+            if sub.assignment_id not in stu_sub_map:
+                stu_sub_map[sub.assignment_id] = sub
+
+    child_subs_by_key: dict[tuple[int, int], Submission] = {}
+    if role == "parent" and parent_children:
+        cids_list = [ch.id for ch in parent_children]
+        for sub in (
+            Submission.query.filter(Submission.school_id == school_id, Submission.student_id.in_(cids_list))
+            .order_by(Submission.version_number.desc(), Submission.id.desc())
+            .all()
+        ):
+            key = (sub.student_id, sub.assignment_id)
+            if key not in child_subs_by_key:
+                child_subs_by_key[key] = sub
+
+    for a in assign_query.all():
+        dl_dt = _assignment_deadline_dt(a)
+        if not dl_dt or not _overlaps_range(dl_dt, dl_dt, range_start, range_end):
+            continue
+        subj_name = subj_map.get(a.subject_id, "General")
+        cls_name = class_map.get(a.class_id, "—")
+        t_name = teacher_map.get(a.teacher_id, "School Staff")
+
+        if role == "parent":
+            matching_children = [ch for ch in parent_children if ch.class_id == a.class_id]
+            for ch in matching_children:
+                csub = child_subs_by_key.get((ch.id, a.id))
+                items.append({
+                    "id": f"assignment-{a.id}-child-{ch.id}",
+                    "raw_id": a.id,
+                    "source": "assignment",
+                    "title": f"Due: {a.title} ({ch.first_name})",
+                    "description": a.description or "",
+                    "category": "assignment",
+                    "start": dl_dt.isoformat(),
+                    "end": dl_dt.isoformat(),
+                    "all_day": True,
+                    "location": "",
+                    "audience": "class",
+                    "class_id": a.class_id,
+                    "class_name": cls_name,
+                    "reminder_hours_before": 48,
+                    "editable": False,
+                    "meta": {
+                        "subject_name": subj_name,
+                        "teacher_name": t_name,
+                        "child_id": ch.id,
+                        "child_name": ch.full_name,
+                        "submission_status": (csub.status if csub else "not_submitted"),
+                        "is_late": bool(csub.is_late) if csub else False,
+                        "marks": csub.marks if csub else None,
+                    },
+                })
+        else:
+            latest_sub = stu_sub_map.get(a.id) if role == "student" else None
+            items.append({
+                "id": f"assignment-{a.id}",
+                "raw_id": a.id,
+                "source": "assignment",
+                "title": f"Due: {a.title}",
+                "description": a.description or "",
+                "category": "assignment",
+                "start": dl_dt.isoformat(),
+                "end": dl_dt.isoformat(),
+                "all_day": True,
+                "location": "",
+                "audience": "class",
+                "class_id": a.class_id,
+                "class_name": cls_name,
+                "reminder_hours_before": 48,
+                "editable": False,
+                "meta": {
+                    "subject_name": subj_name,
+                    "teacher_name": t_name,
+                    "submission_status": (latest_sub.status if latest_sub else "not_submitted") if role == "student" else None,
+                    "marks": latest_sub.marks if latest_sub else None,
+                },
+            })
+
+    if category_filter and category_filter != "all":
+        items = [it for it in items if (it.get("category") or "").lower() == category_filter]
+
+    items.sort(key=lambda it: it.get("start") or "")
+
+    visible_classes = (
+        [{"id": c.id, "name": c.name} for c in all_classes]
+        if role == "admin"
+        else [{"id": c.id, "name": c.name} for c in all_classes if c.id in assigned_cids]
+    )
+
+    return jsonify({
+        "events": items,
+        "classes": visible_classes,
+        "children": [{"id": ch.id, "name": ch.full_name, "class_name": class_map.get(ch.class_id, "—")} for ch in parent_children],
+        "permissions": {
+            "can_create": role == "admin" or (role == "teacher" and len(assigned_cids) > 0),
+            "can_create_schoolwide": role == "admin",
+            "can_process_reminders": role == "admin",
+        },
+    })
+
+
+@api.route("/calendar/events", methods=["POST"])
+@login_required
+def api_create_calendar_event():
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    data = request.get_json(silent=True) or request.form
+
+    title = (data.get("title") or "").strip()
+    description = (data.get("description") or "").strip()
+    category = (data.get("category") or "event").strip().lower()
+    location = (data.get("location") or "").strip()[:150]
+    audience = (data.get("audience") or ("class" if current_user.role == "teacher" else "all")).strip().lower()
+    all_day = _parse_bool_flag(data.get("all_day"), False)
+
+    if not title or len(title) > 150:
+        return jsonify({"error": "Event title is required and must be 150 characters or fewer."}), 400
+    if category not in _CALENDAR_CATEGORIES:
+        return jsonify({"error": f"Invalid category. Must be one of: {', '.join(sorted(_CALENDAR_CATEGORIES))}."}), 400
+    if audience not in _CALENDAR_AUDIENCES:
+        return jsonify({"error": f"Invalid audience. Must be one of: {', '.join(sorted(_CALENDAR_AUDIENCES))}."}), 400
+
+    try:
+        start_dt = _parse_calendar_datetime(data.get("start_datetime") or data.get("start"), field_label="Start date", end_of_day=False)
+        raw_end = data.get("end_datetime") or data.get("end") or data.get("start_datetime") or data.get("start")
+        end_dt = _parse_calendar_datetime(raw_end, field_label="End date", end_of_day=all_day)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if end_dt < start_dt:
+        return jsonify({"error": "Event end date/time cannot be earlier than the start date/time."}), 400
+
+    try:
+        reminder_hours = int(data.get("reminder_hours_before") if data.get("reminder_hours_before") not in (None, "") else 24)
+        if reminder_hours < 0 or reminder_hours > 720:
+            return jsonify({"error": "Reminder interval must be between 0 and 720 hours."}), 400
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid reminder interval."}), 400
+
+    raw_class_id = data.get("class_id")
+    class_id = None
+    if raw_class_id not in (None, ""):
+        try:
+            class_id = int(raw_class_id)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid class selected."}), 400
+        cls_obj = db.session.get(SchoolClass, class_id)
+        if not cls_obj:
+            return jsonify({"error": "Selected class was not found."}), 404
+        if cls_obj.school_id != school_id:
+            return jsonify({"error": "Selected class does not belong to your school."}), 403
+
+    if audience == "class" and class_id is None:
+        return jsonify({"error": "Please select a class when targeting a class audience."}), 400
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            return jsonify({"error": "No teacher profile found for your account."}), 403
+        assigned_cids, _, _ = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        if audience != "class" or class_id not in assigned_cids:
+            return jsonify({"error": "Teachers can only create class-scoped events for their assigned classes."}), 403
+
+    ev = CalendarEvent(
+        school_id=school_id,
+        title=title,
+        description=description or None,
+        category=category,
+        start_datetime=start_dt,
+        end_datetime=end_dt,
+        all_day=all_day,
+        location=location or None,
+        audience=audience,
+        class_id=class_id if audience == "class" else None,
+        reminder_hours_before=reminder_hours,
+        created_by_user_id=current_user.id,
+    )
+    db.session.add(ev)
+    record_activity(
+        "calendar",
+        "calendar_event_created",
+        f"Calendar event '{title}' ({category}) created for {start_dt.strftime('%Y-%m-%d')}.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=title,
+        commit=False,
+    )
+    db.session.commit()
+
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    return jsonify({
+        "message": f"Calendar event '{title}' created successfully.",
+        "event": _serialize_calendar_event(ev, class_map=class_map, editable=True),
+    }), 201
+
+
+@api.route("/calendar/events/<int:event_id>", methods=["PUT"])
+@login_required
+def api_update_calendar_event(event_id: int):
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    ev = CalendarEvent.query.filter_by(id=event_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if ev.created_by_user_id != current_user.id or ev.class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to edit this calendar event."}), 403
+
+    data = request.get_json(silent=True) or request.form
+    title = (data.get("title") if "title" in data else ev.title) or ""
+    title = title.strip()
+    if not title or len(title) > 150:
+        return jsonify({"error": "Event title is required and must be 150 characters or fewer."}), 400
+
+    category = (data.get("category") or ev.category or "event").strip().lower()
+    if category not in _CALENDAR_CATEGORIES:
+        return jsonify({"error": "Invalid event category."}), 400
+
+    audience = (data.get("audience") or ev.audience or "all").strip().lower()
+    if audience not in _CALENDAR_AUDIENCES:
+        return jsonify({"error": "Invalid event audience."}), 400
+
+    all_day = _parse_bool_flag(data.get("all_day"), bool(ev.all_day)) if "all_day" in data else bool(ev.all_day)
+
+    try:
+        start_dt = (
+            _parse_calendar_datetime(data.get("start_datetime") or data.get("start"), field_label="Start date", end_of_day=False)
+            if ("start_datetime" in data or "start" in data)
+            else ev.start_datetime
+        )
+        end_dt = (
+            _parse_calendar_datetime(data.get("end_datetime") or data.get("end"), field_label="End date", end_of_day=all_day)
+            if ("end_datetime" in data or "end" in data)
+            else ev.end_datetime
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if end_dt < start_dt:
+        return jsonify({"error": "Event end date/time cannot be earlier than the start date/time."}), 400
+
+    if "reminder_hours_before" in data and data.get("reminder_hours_before") not in (None, ""):
+        try:
+            reminder_hours = int(data.get("reminder_hours_before"))
+            if reminder_hours < 0 or reminder_hours > 720:
+                return jsonify({"error": "Reminder interval must be between 0 and 720 hours."}), 400
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid reminder interval."}), 400
+    else:
+        reminder_hours = int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24)
+
+    class_id = ev.class_id
+    if "class_id" in data:
+        raw_cid = data.get("class_id")
+        if raw_cid in (None, ""):
+            class_id = None
+        else:
+            try:
+                class_id = int(raw_cid)
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid class selected."}), 400
+            cls_obj = db.session.get(SchoolClass, class_id)
+            if not cls_obj:
+                return jsonify({"error": "Selected class was not found."}), 404
+            if cls_obj.school_id != school_id:
+                return jsonify({"error": "Selected class does not belong to your school."}), 403
+
+    if audience == "class" and class_id is None:
+        return jsonify({"error": "Please select a class when targeting a class audience."}), 400
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if audience != "class" or class_id not in assigned_cids:
+            return jsonify({"error": "Teachers can only target their own assigned classes."}), 403
+
+    ev.title = title
+    if "description" in data:
+        ev.description = (data.get("description") or "").strip() or None
+    if "location" in data:
+        ev.location = (data.get("location") or "").strip()[:150] or None
+    ev.category = category
+    ev.start_datetime = start_dt
+    ev.end_datetime = end_dt
+    ev.all_day = all_day
+    ev.audience = audience
+    ev.class_id = class_id if audience == "class" else None
+    ev.reminder_hours_before = reminder_hours
+    ev.updated_at = utc_now()
+
+    record_activity(
+        "calendar",
+        "calendar_event_updated",
+        f"Calendar event '{ev.title}' updated.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=str(ev.id),
+        commit=False,
+    )
+    db.session.commit()
+
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    return jsonify({
+        "message": f"Calendar event '{ev.title}' updated successfully.",
+        "event": _serialize_calendar_event(ev, class_map=class_map, editable=True),
+    })
+
+
+@api.route("/calendar/events/<int:event_id>", methods=["DELETE"])
+@login_required
+def api_delete_calendar_event(event_id: int):
+    err = _require_role("admin", "teacher")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    ev = CalendarEvent.query.filter_by(id=event_id, school_id=school_id).first_or_404()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        assigned_cids = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)[0] if teacher_rec else set()
+        if ev.created_by_user_id != current_user.id or ev.class_id not in assigned_cids:
+            return jsonify({"error": "You are not authorized to delete this calendar event."}), 403
+
+    title = ev.title
+    db.session.delete(ev)
+    record_activity(
+        "calendar",
+        "calendar_event_deleted",
+        f"Calendar event '{title}' deleted.",
+        school_id=school_id,
+        target_type="calendar_event",
+        target_id=str(event_id),
+        commit=False,
+    )
+    db.session.commit()
+    return jsonify({"message": f"Calendar event '{title}' deleted."})
+
+
+def _resolve_event_recipient_user_ids(ev: CalendarEvent, school_id: int) -> set[int]:
+    aud = (ev.audience or "all").lower()
+    recipients: set[int] = set()
+
+    if aud == "all":
+        for u in User.query.filter(User.school_id == school_id, User.role.in_(["admin", "teacher", "student", "parent"])).all():
+            recipients.add(u.id)
+    elif aud == "teachers":
+        for u in User.query.filter_by(school_id=school_id, role="teacher").all():
+            recipients.add(u.id)
+    elif aud == "students":
+        for u in User.query.filter_by(school_id=school_id, role="student").all():
+            recipients.add(u.id)
+    elif aud == "parents":
+        for u in User.query.filter_by(school_id=school_id, role="parent").all():
+            recipients.add(u.id)
+    elif aud == "class" and ev.class_id:
+        for stu in Student.query.filter_by(school_id=school_id, class_id=ev.class_id, status="active").all():
+            stu_uid, p_uids = _get_student_and_parent_user_ids(stu, school_id)
+            if stu_uid:
+                recipients.add(stu_uid)
+            recipients.update(p_uids)
+        for ta in TeacherAssignment.query.filter_by(school_id=school_id, class_id=ev.class_id).all():
+            if ta.teacher and ta.teacher.user_id:
+                recipients.add(ta.teacher.user_id)
+        for alloc in ClassTeacherAllocation.query.filter_by(school_id=school_id, class_id=ev.class_id, status="active").all():
+            t = db.session.get(Teacher, alloc.teacher_id)
+            if t and t.user_id:
+                recipients.add(t.user_id)
+    return recipients
+
+
+@api.route("/calendar/reminders/process", methods=["POST"])
+def api_process_calendar_reminders():
+    """
+    Idempotent reminder processor for upcoming calendar events, exams, and assignment deadlines.
+    Authorization:
+      - Valid `CRON_SECRET` Bearer token (processes all active schools), OR
+      - Authenticated School Admin (processes their own school only).
+    Students, teachers, parents, and unauthenticated callers are rejected.
+    """
+    has_auth_header = bool((request.headers.get("Authorization") or "").strip())
+    is_cron = False
+    if has_auth_header:
+        cron_err = _verify_cron_request()
+        if cron_err is None:
+            is_cron = True
+        elif not current_user.is_authenticated:
+            return cron_err
+
+    target_schools: list[School] = []
+    if is_cron:
+        target_schools = School.query.filter_by(is_active=True).all()
+    else:
+        if not current_user.is_authenticated:
+            return jsonify({"error": "Authentication required."}), 401
+        if current_user.role != "admin":
+            return jsonify({"error": "Only school administrators or authorized scheduled jobs can process reminders."}), 403
+        sid = get_current_school_id()
+        sch = db.session.get(School, sid) if sid else None
+        if sch:
+            target_schools = [sch]
+
+    data = request.get_json(silent=True) or {}
+    try:
+        exam_reminder_hours = int(data.get("exam_reminder_hours") or 48)
+        exam_reminder_hours = max(1, min(720, exam_reminder_hours))
+    except (ValueError, TypeError):
+        exam_reminder_hours = 48
+
+    now = _now_naive_utc()
+    event_reminders_created = 0
+    exam_reminders_created = 0
+    assignment_students_notified = 0
+
+    for sch in target_schools:
+        sid = sch.id
+
+        # 1. Upcoming CalendarEvent reminders
+        events = CalendarEvent.query.filter_by(school_id=sid).all()
+        for ev in events:
+            rem_h = int(ev.reminder_hours_before if ev.reminder_hours_before is not None else 24)
+            if rem_h <= 0 or not ev.start_datetime:
+                continue
+            delta = ev.start_datetime - now
+            if datetime.timedelta(0) < delta <= datetime.timedelta(hours=rem_h):
+                date_label = ev.start_datetime.strftime("%Y-%m-%d" if ev.all_day else "%Y-%m-%d %H:%M UTC")
+                msg = f"Upcoming {ev.category}: '{ev.title}' on {date_label}."
+                for uid in _resolve_event_recipient_user_ids(ev, sid):
+                    if _send_notification_dedup(uid, sid, msg, "calendar_reminder"):
+                        event_reminders_created += 1
+
+        # 2. Upcoming Exam reminders
+        exams = Exam.query.filter_by(school_id=sid).all()
+        for ex in exams:
+            if (ex.status or "scheduled").lower() == "cancelled":
+                continue
+            ex_date = ex.start_date or ex.date
+            if not ex_date:
+                continue
+            ex_dt = datetime.datetime.combine(ex_date, datetime.time(8, 0, 0))
+            delta = ex_dt - now
+            if datetime.timedelta(0) <= delta <= datetime.timedelta(hours=exam_reminder_hours):
+                msg = f"Upcoming Examination: '{ex.name}' starts on {ex_date.isoformat()}."
+                stu_q = Student.query.filter_by(school_id=sid, status="active")
+                if ex.class_id:
+                    stu_q = stu_q.filter_by(class_id=ex.class_id)
+                recipients: set[int] = set()
+                for stu in stu_q.all():
+                    stu_uid, p_uids = _get_student_and_parent_user_ids(stu, sid)
+                    if stu_uid:
+                        recipients.add(stu_uid)
+                    recipients.update(p_uids)
+                for uid in recipients:
+                    if _send_notification_dedup(uid, sid, msg, "exam_reminder"):
+                        exam_reminders_created += 1
+
+        # 3. Assignment deadline & overdue reminders (Phase 0009 integration)
+        active_students = Student.query.filter_by(school_id=sid, status="active").all()
+        for stu in active_students:
+            if not stu.class_id:
+                continue
+            assigns = Assignment.query.filter_by(school_id=sid, class_id=stu.class_id).all()
+            if not assigns:
+                continue
+            subs = (
+                Submission.query.filter_by(school_id=sid, student_id=stu.id)
+                .order_by(Submission.version_number.desc(), Submission.id.desc())
+                .all()
+            )
+            latest_map: dict[int, Submission] = {}
+            for s in subs:
+                if s.assignment_id not in latest_map:
+                    latest_map[s.assignment_id] = s
+            if _emit_deadline_notifications_for_student(stu, assigns, latest_map, sid):
+                assignment_students_notified += 1
+
+    if event_reminders_created > 0 or exam_reminders_created > 0 or assignment_students_notified > 0:
+        db.session.commit()
+
+    return jsonify({
+        "status": "completed",
+        "schools_processed": len(target_schools),
+        "event_reminders_created": event_reminders_created,
+        "exam_reminders_created": exam_reminders_created,
+        "assignment_students_notified": assignment_students_notified,
+    }), 200
+

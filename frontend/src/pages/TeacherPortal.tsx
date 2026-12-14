@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
+import { useAuth } from '../hooks/useAuth';
 import {
   AlertBanner,
   Badge,
@@ -12,17 +13,33 @@ import {
   Modal,
   StatCard,
 } from '../components/ui';
+import {
+  DashboardHeader,
+  StatisticCard as ModernStatCard,
+  DonutChart,
+  QuickActionGrid,
+} from '../components/dashboard';
+import { getDeadlineStatus } from '../utils/deadlines';
+import { preparePrivateFileUpload, formatFileSize } from '../utils/fileUpload';
+import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import { TeacherSubmissionsModal } from '../components/TeacherSubmissionsModal';
+import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 
 const TEACHER_NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2' },
-  { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill' },
-  { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check' },
-  { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill' },
-  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill' },
-  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill' },
+  { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
+  { id: 'attendance', label: 'Mark Attendance', icon: 'bi-calendar2-check-fill', section: 'CLASSROOM' },
+  { id: 'results', label: 'Enter Exam Marks', icon: 'bi-journal-check', section: 'CLASSROOM' },
+  { id: 'timetable', label: 'My Timetable', icon: 'bi-calendar3-week', section: 'ACADEMICS' },
+  { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMICS' },
+  { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'ACADEMICS' },
+  { id: 'assignments', label: 'Assignments & Grading', icon: 'bi-clipboard2-check-fill', section: 'ACADEMICS' },
+  { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'ACADEMICS' },
+  { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
+  { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'ACCOUNT' },
 ];
 
 export const TeacherPortal: React.FC = () => {
+  const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -42,6 +59,26 @@ export const TeacherPortal: React.FC = () => {
     updated_at: string | null;
   } | null>(null);
   const [attIsEditing, setAttIsEditing] = useState(false);
+  const [savingAtt, setSavingAtt] = useState(false);
+  const [attRemarksMap, setAttRemarksMap] = useState<Record<number, string>>({});
+
+  // Classroom Notes form & edit modal
+  const [noteForm, setNoteForm] = useState({
+    title: '',
+    description: '',
+    topic: '',
+    class_id: '',
+    subject_id: '',
+    publication_date: new Date().toISOString().slice(0, 10),
+    is_published: true,
+  });
+  const [noteFile, setNoteFile] = useState<File | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
+  const [savingAssign, setSavingAssign] = useState(false);
+  const [savingMat, setSavingMat] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [editingNote, setEditingNote] = useState<any | null>(null);
+  const [editNoteFile, setEditNoteFile] = useState<File | null>(null);
 
   // Results state
   const [resClassId, setResClassId] = useState('');
@@ -49,6 +86,12 @@ export const TeacherPortal: React.FC = () => {
   const [resExamId, setResExamId] = useState('');
   const [resStudents, setResStudents] = useState<any[]>([]);
   const [marksMap, setMarksMap] = useState<Record<number, string>>({});
+  const [resRemarksMap, setResRemarksMap] = useState<Record<number, string>>({});
+  const [resOverallStatus, setResOverallStatus] = useState<string>('unrecorded');
+
+  // Timetable state
+  const [timetableData, setTimetableData] = useState<any[]>([]);
+  const [timetableLoading, setTimetableLoading] = useState(false);
 
   // Assignment form & submissions modal
   const [assignForm, setAssignForm] = useState({
@@ -58,6 +101,11 @@ export const TeacherPortal: React.FC = () => {
     subject_id: '',
     assignment_date: new Date().toISOString().slice(0, 10),
     due_date: '',
+    max_marks: '100',
+    max_file_size_mb: '15',
+    allow_resubmission: true,
+    allow_late_submission: true,
+    allow_zip: false,
   });
   const [assignFile, setAssignFile] = useState<File | null>(null);
   const [subsModal, setSubsModal] = useState<any>(null);
@@ -74,7 +122,9 @@ export const TeacherPortal: React.FC = () => {
     try {
       const res = await apiFetch('/api/teacher/overview');
       setData(res);
-      if (res.classes?.[0] && !attClassId) {
+      if (res.assigned_class?.id && !attClassId) {
+        setAttClassId(String(res.assigned_class.id));
+      } else if (res.classes?.[0] && !attClassId) {
         setAttClassId(String(res.classes[0].id));
       }
     } catch (err: any) {
@@ -94,10 +144,13 @@ export const TeacherPortal: React.FC = () => {
       const res = await apiFetch(`/api/teacher/attendance/${classId}?date=${date}`);
       setAttStudents(res.students || []);
       const nextMap: Record<number, string> = {};
+      const nextRemarks: Record<number, string> = {};
       (res.students || []).forEach((s: any) => {
         nextMap[s.id] = s.status || 'Present';
+        nextRemarks[s.id] = s.remarks || '';
       });
       setAttMap(nextMap);
+      setAttRemarksMap(nextRemarks);
       setAttInfo({
         already_recorded: Boolean(res.already_recorded),
         present_count: res.present_count || 0,
@@ -112,23 +165,41 @@ export const TeacherPortal: React.FC = () => {
   };
 
   const saveAttendance = async () => {
+    if (savingAtt || !attClassId) return;
+    setSavingAtt(true);
+    setError(null);
+    setMessage(null);
     try {
+      // Initial submission ALWAYS sends allow_edit: false so server & DB enforce one-time submission
+      const isCorrectionUpdate = Boolean(attInfo?.already_recorded && attIsEditing);
       const res = await apiFetch(`/api/teacher/attendance/${attClassId}`, {
         method: 'POST',
         body: JSON.stringify({
           date: attDate,
           records: attMap,
-          allow_edit: attIsEditing,
+          remarks: attRemarksMap,
+          allow_edit: isCorrectionUpdate,
         }),
       });
-      setMessage(res.message);
+      setAttIsEditing(false);
+      setMessage(res.message || 'Daily attendance register successfully saved.');
       await loadAttendanceSheet(attClassId, attDate);
+      await loadOverview();
     } catch (err: any) {
-      setError(err.message);
+      if (err.code === 'ATTENDANCE_ALREADY_SAVED' || err.status === 409) {
+        setMessage(null);
+        setError(err.message || 'Daily attendance for this class and date has already been saved.');
+        setAttIsEditing(false);
+        await loadAttendanceSheet(attClassId, attDate);
+      } else {
+        setError(err.message);
+      }
+    } finally {
+      setSavingAtt(false);
     }
   };
 
-  const markAllStatus = (status: 'Present' | 'Absent') => {
+  const markAllStatus = (status: 'Present' | 'Absent' | 'Late' | 'Excused' | 'Sick') => {
     const updated: Record<number, string> = {};
     attStudents.forEach((s) => {
       updated[s.id] = status;
@@ -143,23 +214,31 @@ export const TeacherPortal: React.FC = () => {
         `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`
       );
       setResStudents(res.students || []);
+      setResOverallStatus(res.overall_status || 'unrecorded');
       const m: Record<number, string> = {};
+      const rem: Record<number, string> = {};
       (res.students || []).forEach((s: any) => {
         m[s.id] = s.marks !== '' && s.marks !== undefined ? String(s.marks) : '';
+        rem[s.id] = s.remarks || '';
       });
       setMarksMap(m);
+      setResRemarksMap(rem);
     } catch (err: any) {
       setError(err.message);
     }
   };
 
-  const saveResults = async () => {
+  const saveResults = async (action: 'save_draft' | 'submit_for_approval' = 'submit_for_approval') => {
     try {
       const res = await apiFetch(
         `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`,
         {
           method: 'POST',
-          body: JSON.stringify({ marks: marksMap }),
+          body: JSON.stringify({
+            marks: marksMap,
+            remarks: resRemarksMap,
+            action,
+          }),
         }
       );
       setMessage(res.message);
@@ -169,8 +248,30 @@ export const TeacherPortal: React.FC = () => {
     }
   };
 
+  const loadTimetable = useCallback(async () => {
+    setTimetableLoading(true);
+    try {
+      const res = await apiFetch('/api/teacher/timetable');
+      setTimetableData(res.timetable || []);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setTimetableLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'timetable') {
+      loadTimetable();
+    }
+  }, [activeTab, loadTimetable]);
+
   const handleCreateAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setSavingAssign(true);
+    setUploadProgress(null);
     try {
       const fd = new FormData();
       fd.append('title', assignForm.title);
@@ -179,13 +280,31 @@ export const TeacherPortal: React.FC = () => {
       fd.append('subject_id', assignForm.subject_id);
       fd.append('assignment_date', assignForm.assignment_date);
       fd.append('due_date', assignForm.due_date);
+      fd.append('max_marks', assignForm.max_marks || '100');
+      fd.append('max_file_size_mb', assignForm.max_file_size_mb || '15');
+      fd.append('allow_resubmission', String(assignForm.allow_resubmission));
+      fd.append('allow_late_submission', String(assignForm.allow_late_submission));
+      fd.append('allow_zip', String(assignForm.allow_zip));
       if (assignFile) {
-        fd.append('file', assignFile);
+        const prep = await preparePrivateFileUpload(assignFile, {
+          category: 'assignments',
+          classId: assignForm.class_id,
+          subjectId: assignForm.subject_id,
+          maxBytes: 10 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || assignFile.name);
+        } else {
+          fd.append('file', assignFile);
+        }
       }
       const res = await apiFetch('/api/teacher/assignments', {
         method: 'POST',
         body: fd,
       });
+      setUploadProgress(100);
       setMessage(res.message);
       setAssignForm({
         title: '',
@@ -194,43 +313,209 @@ export const TeacherPortal: React.FC = () => {
         subject_id: '',
         assignment_date: new Date().toISOString().slice(0, 10),
         due_date: '',
+        max_marks: '100',
+        max_file_size_mb: '15',
+        allow_resubmission: true,
+        allow_late_submission: true,
+        allow_zip: false,
       });
       setAssignFile(null);
       await loadOverview();
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setSavingAssign(false);
+      setUploadProgress(null);
     }
   };
 
   const handleMaterialUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matFile) return;
-    const fd = new FormData();
-    fd.append('title', matTitle);
-    fd.append('description', matDesc);
-    fd.append('class_id', matClassId);
-    fd.append('subject_id', matSubjId);
-    fd.append('file', matFile);
+    setError(null);
+    setMessage(null);
+    setSavingMat(true);
+    setUploadProgress(null);
     try {
+      const fd = new FormData();
+      fd.append('title', matTitle);
+      fd.append('description', matDesc);
+      fd.append('class_id', matClassId);
+      fd.append('subject_id', matSubjId);
+
+      const prep = await preparePrivateFileUpload(matFile, {
+        category: 'materials',
+        classId: matClassId,
+        subjectId: matSubjId,
+        maxBytes: 15 * 1024 * 1024,
+        onProgress: setUploadProgress,
+      });
+      if (prep.mode === 'client' && prep.uploaded_blob_url) {
+        fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+        fd.append('uploaded_file_name', prep.uploaded_file_name || matFile.name);
+      } else {
+        fd.append('file', matFile);
+      }
+
       const res = await apiFetch('/api/teacher/materials', {
         method: 'POST',
         body: fd,
       });
-      setMessage(res.message);
+      setUploadProgress(100);
+      setMessage(res.message || 'Study material uploaded successfully.');
       setMatTitle('');
       setMatDesc('');
       setMatFile(null);
       await loadOverview();
     } catch (err: any) {
       setError(err.message);
+    } finally {
+      setSavingMat(false);
+      setUploadProgress(null);
     }
   };
 
   const handleArchiveMaterial = async (materialId: number, currentStatus: boolean) => {
+    setError(null);
+    setMessage(null);
     try {
       const res = await apiFetch(`/api/materials/${materialId}/archive`, {
         method: 'POST',
         body: JSON.stringify({ is_archived: !currentStatus }),
+      });
+      setMessage(res.message);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleCreateNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    setSavingNote(true);
+    setUploadProgress(null);
+    try {
+      const fd = new FormData();
+      fd.append('title', noteForm.title);
+      fd.append('description', noteForm.description);
+      fd.append('topic', noteForm.topic);
+      fd.append('class_id', noteForm.class_id);
+      fd.append('subject_id', noteForm.subject_id);
+      fd.append('publication_date', noteForm.publication_date);
+      fd.append('is_published', String(noteForm.is_published));
+      if (noteFile) {
+        const prep = await preparePrivateFileUpload(noteFile, {
+          category: 'classroom_notes',
+          classId: noteForm.class_id,
+          subjectId: noteForm.subject_id,
+          maxBytes: 15 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || noteFile.name);
+        } else {
+          fd.append('file', noteFile);
+        }
+      }
+
+      const res = await apiFetch('/api/teacher/notes', {
+        method: 'POST',
+        body: fd,
+      });
+      setUploadProgress(100);
+      setMessage(res.message || 'Classroom note uploaded successfully.');
+      setNoteForm({
+        title: '',
+        description: '',
+        topic: '',
+        class_id: '',
+        subject_id: '',
+        publication_date: new Date().toISOString().slice(0, 10),
+        is_published: true,
+      });
+      setNoteFile(null);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingNote(false);
+      setUploadProgress(null);
+    }
+  };
+
+  const handleUpdateNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingNote) return;
+    setError(null);
+    setMessage(null);
+    setSavingNote(true);
+    setUploadProgress(null);
+    try {
+      const fd = new FormData();
+      fd.append('title', editingNote.title || '');
+      fd.append('description', editingNote.description || '');
+      fd.append('topic', editingNote.topic || '');
+      fd.append('is_published', String(Boolean(editingNote.is_published)));
+      if (editingNote.publication_date) {
+        fd.append('publication_date', editingNote.publication_date);
+      }
+      if (editNoteFile) {
+        const prep = await preparePrivateFileUpload(editNoteFile, {
+          category: 'classroom_notes',
+          classId: editingNote.class_id,
+          subjectId: editingNote.subject_id,
+          maxBytes: 15 * 1024 * 1024,
+          onProgress: setUploadProgress,
+        });
+        if (prep.mode === 'client' && prep.uploaded_blob_url) {
+          fd.append('uploaded_blob_url', prep.uploaded_blob_url);
+          fd.append('uploaded_file_name', prep.uploaded_file_name || editNoteFile.name);
+        } else {
+          fd.append('file', editNoteFile);
+        }
+      }
+
+      const res = await apiFetch(`/api/teacher/notes/${editingNote.id}`, {
+        method: 'PUT',
+        body: fd,
+      });
+      setUploadProgress(100);
+      setMessage(res.message || 'Classroom note updated.');
+      setEditingNote(null);
+      setEditNoteFile(null);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingNote(false);
+      setUploadProgress(null);
+    }
+  };
+
+  const handleArchiveNote = async (noteId: number, currentStatus: boolean) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch(`/api/teacher/notes/${noteId}/archive`, {
+        method: 'POST',
+        body: JSON.stringify({ is_archived: !currentStatus }),
+      });
+      setMessage(res.message);
+      await loadOverview();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleDeleteNote = async (noteId: number) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiFetch(`/api/teacher/notes/${noteId}`, {
+        method: 'DELETE',
       });
       setMessage(res.message);
       await loadOverview();
@@ -246,6 +531,7 @@ export const TeacherPortal: React.FC = () => {
   const exams = data?.exams || [];
   const assignments = data?.assignments || [];
   const materials = data?.materials || [];
+  const classroomNotes = data?.classroom_notes || [];
   const announcements = data?.announcements || [];
   const classSubjectMap: Record<number, number[]> = data?.class_subject_map || {};
 
@@ -265,14 +551,19 @@ export const TeacherPortal: React.FC = () => {
       ? subjects.filter((s: any) => classSubjectMap[Number(matClassId)].includes(s.id))
       : subjects;
 
+  const availableNoteSubjects =
+    noteForm.class_id && classSubjectMap[Number(noteForm.class_id)]
+      ? subjects.filter((s: any) => classSubjectMap[Number(noteForm.class_id)].includes(s.id))
+      : subjects;
+
   // Live attendance counts
   const presentCount = Object.values(attMap).filter((v) => v === 'Present').length;
   const absentCount = Object.values(attMap).filter((v) => v === 'Absent').length;
 
   return (
     <AppLayout
-      title={`Teacher Portal — ${data?.teacher?.first_name || ''} ${data?.teacher?.last_name || ''}`}
-      subtitle={`Staff No: ${data?.teacher?.staff_no || '—'} • Specialization: ${data?.teacher?.specialization || 'General'}`}
+      title="Teacher Portal"
+      subtitle={`Specialization: ${data?.teacher?.specialization || 'General'} • Assigned Classes: ${classes.length}`}
       navItems={TEACHER_NAV}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
@@ -291,40 +582,257 @@ export const TeacherPortal: React.FC = () => {
 
       {activeTab === 'dashboard' && (
         <>
+          <DashboardHeader
+            title="Teacher Academic Workspace"
+            userName={user?.username || 'Teacher'}
+            userRole={
+              data?.assigned_class
+                ? data.assigned_class.is_substitute
+                  ? 'Active Substitute Class Teacher'
+                  : 'Designated Class Teacher'
+                : 'Teaching Faculty'
+            }
+            schoolName={school?.name || 'SchoolStacks Academy'}
+            academicTerm={data?.active_term?.name || 'Term 1'}
+            academicYear={data?.active_term?.academic_year || '2026'}
+            badgeText={data?.assigned_class ? `Class Teacher: ${data.assigned_class.name}` : 'Faculty Member'}
+            badgeVariant="gold"
+            quickStats={[
+              {
+                label: 'Assigned Roll',
+                value: data?.assigned_class?.total_students || 0,
+                icon: 'bi-people-fill',
+              },
+              {
+                label: "Today's Roll Call",
+                value: data?.assigned_class?.attendance_status === 'submitted' ? 'Submitted' : 'Pending',
+                icon: 'bi-calendar-check',
+              },
+            ]}
+            actions={
+              data?.assigned_class && (
+                <Button
+                  size="sm"
+                  variant="accent"
+                  icon="bi-clipboard2-check-fill"
+                  onClick={() => {
+                    setAttClassId(String(data.assigned_class.id));
+                    setActiveTab('attendance');
+                    loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                  }}
+                >
+                  Take Roll Call
+                </Button>
+              )
+            }
+          />
+
+          {/* Quick Actions Grid */}
+          <div className="mb-4">
+            <QuickActionGrid
+              columns={4}
+              actions={[
+                {
+                  icon: 'bi-clipboard2-check-fill',
+                  label: 'Mark Attendance',
+                  description: 'Daily classroom register',
+                  color: '#002583',
+                  badge: data?.assigned_class?.attendance_status !== 'submitted' ? 'Due' : undefined,
+                  onClick: () => {
+                    if (data?.assigned_class?.id) {
+                      setAttClassId(String(data.assigned_class.id));
+                      loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                    }
+                    setActiveTab('attendance');
+                  },
+                },
+                {
+                  icon: 'bi-journal-plus',
+                  label: 'Record Exam Marks',
+                  description: 'Enter term test scores',
+                  color: '#059669',
+                  onClick: () => setActiveTab('results'),
+                },
+                {
+                  icon: 'bi-calendar3-week',
+                  label: 'View Timetable',
+                  description: 'Weekly schedule & periods',
+                  color: '#7C3AED',
+                  onClick: () => setActiveTab('timetable'),
+                },
+                {
+                  icon: 'bi-file-earmark-plus',
+                  label: 'New Assignment',
+                  description: 'Post student coursework',
+                  color: '#D97706',
+                  onClick: () => setActiveTab('assignments'),
+                },
+              ]}
+            />
+          </div>
+
+          {/* Modern Statistic Cards */}
           <div className="row g-3 mb-4">
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-door-open-fill"
                 label="Assigned Classes"
                 value={classes.length}
                 variant="blue"
+                trend={{
+                  text: data?.assigned_class ? `Class Teacher: ${data.assigned_class.name}` : `${classes.length} Teaching Groups`,
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('timetable')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
                 icon="bi-book-fill"
-                label="Assigned Subjects"
+                label="Teaching Subjects"
                 value={subjects.length}
+                variant="purple"
+                trend={{
+                  text: 'Curriculum Subjects',
+                  positive: null,
+                }}
+                onClick={() => setActiveTab('results')}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
-              <StatCard
+              <ModernStatCard
+                icon="bi-calendar2-check-fill"
+                label="Class Attendance"
+                value={
+                  data?.assigned_class?.attendance_status === 'submitted'
+                    ? 'Marked'
+                    : 'Pending'
+                }
+                variant={data?.assigned_class?.attendance_status === 'submitted' ? 'emerald' : 'amber'}
+                trend={{
+                  text: data?.assigned_class
+                    ? `${data.assigned_class.present_count || 0} Present / ${data.assigned_class.absent_count || 0} Absent`
+                    : 'No Classroom Assigned',
+                  positive: data?.assigned_class?.attendance_status === 'submitted',
+                }}
+                onClick={() => setActiveTab('attendance')}
+              />
+            </div>
+            <div className="col-sm-6 col-xl-3">
+              <ModernStatCard
                 icon="bi-clipboard2-check-fill"
                 label="Active Assignments"
                 value={assignments.length}
-                variant="mustard"
-                accentTop
-              />
-            </div>
-            <div className="col-sm-6 col-xl-3">
-              <StatCard
-                icon="bi-folder2-open"
-                label="Study Materials"
-                value={materials.length}
+                variant="amber"
+                trend={{
+                  text: `${assignments.reduce((sum: number, a: any) => sum + (a.submissions_count || 0), 0)} Submissions`,
+                  positive: true,
+                }}
+                onClick={() => setActiveTab('assignments')}
               />
             </div>
           </div>
 
+          {/* Assigned Classroom Card & Gender/Attendance Donut */}
+          {data?.assigned_class && (
+            <div className="row g-4 mb-4">
+              <div className="col-lg-7">
+                <Card
+                  title={`Assigned Class: ${data.assigned_class.name}`}
+                  subtitle={`Designated classroom overview & timetable schedule`}
+                  actions={
+                    <Button
+                      size="sm"
+                      variant="accent"
+                      icon="bi-calendar-check"
+                      onClick={() => {
+                        setAttClassId(String(data.assigned_class.id));
+                        setActiveTab('attendance');
+                        loadAttendanceSheet(String(data.assigned_class.id), attDate);
+                      }}
+                    >
+                      Take Roll Call
+                    </Button>
+                  }
+                >
+                  <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 pb-3 border-bottom mb-3">
+                    <div>
+                      <span className="badge bg-primary-subtle text-primary border border-primary-subtle me-2">
+                        {data.assigned_class.is_substitute ? 'Substitute Teacher' : 'Class Teacher'}
+                      </span>
+                      <span className="fw-semibold text-dark">
+                        Total Roll: {data.assigned_class.total_students} Students
+                      </span>
+                    </div>
+                    {data.assigned_class.attendance_status === 'submitted' ? (
+                      <span className="badge bg-success-subtle text-success border border-success-subtle px-2 py-1">
+                        <i className="bi bi-check-circle-fill me-1" />
+                        Today Marked ({data.assigned_class.present_count} Present, {data.assigned_class.absent_count} Absent)
+                      </span>
+                    ) : (
+                      <span className="badge bg-warning-subtle text-warning-emphasis border border-warning px-2 py-1">
+                        <i className="bi bi-exclamation-triangle-fill me-1" />
+                        Today's Attendance Pending
+                      </span>
+                    )}
+                  </div>
+
+                  {data.assigned_class.timetable && data.assigned_class.timetable.length > 0 ? (
+                    <div>
+                      <div className="text-uppercase text-muted fw-bold small mb-2" style={{ fontSize: '11px', letterSpacing: '0.05em' }}>
+                        <i className="bi bi-calendar3-week me-1" /> Daily Schedule & Periods
+                      </div>
+                      <div className="d-flex gap-2 flex-wrap">
+                        {data.assigned_class.timetable.slice(0, 6).map((tt: any) => (
+                          <div key={tt.id} className="p-2.5 border rounded-3 bg-light small flex-grow-1" style={{ minWidth: 140 }}>
+                            <div className="fw-semibold text-dark text-truncate">{tt.subject_name}</div>
+                            <div className="text-muted" style={{ fontSize: '11px' }}>
+                              {tt.day} &bull; {tt.start_time} - {tt.end_time}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-muted small py-2">No timetable entries registered for this class.</div>
+                  )}
+                </Card>
+              </div>
+
+              <div className="col-lg-5">
+                <Card title="Student Demographics & Attendance" subtitle="Class composition">
+                  <DonutChart
+                    data={[
+                      {
+                        label: 'Boys',
+                        value: data.assigned_class.boys_count || 0,
+                        color: '#3B82F6',
+                      },
+                      {
+                        label: 'Girls',
+                        value: data.assigned_class.girls_count || 0,
+                        color: '#EC4899',
+                      },
+                      {
+                        label: 'Present Today',
+                        value: data.assigned_class.present_count || 0,
+                        color: '#10B981',
+                      },
+                      {
+                        label: 'Absent Today',
+                        value: data.assigned_class.absent_count || 0,
+                        color: '#EF4444',
+                      },
+                    ]}
+                    centerValue={data.assigned_class.total_students}
+                    centerLabel="Total Roll"
+                  />
+                </Card>
+              </div>
+            </div>
+          )}
+
+          {/* Assignments & Announcements Row */}
           <div className="row g-4 mb-4">
             <div className="col-lg-7">
               <Card
@@ -348,7 +856,7 @@ export const TeacherPortal: React.FC = () => {
                           <a
                             href={`/api/assignments/${a.id}/attachment`}
                             download
-                            className="edu-btn edu-btn-outline edu-btn-sm"
+                            className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
                           >
                             <i className="bi bi-paperclip" /> File
                           </a>
@@ -375,20 +883,20 @@ export const TeacherPortal: React.FC = () => {
                 }
               >
                 {announcements.length === 0 ? (
-                  <div className="text-muted small">No announcements posted yet.</div>
+                  <div className="text-muted small py-3 text-center">No announcements posted yet.</div>
                 ) : (
-                  <div className="d-flex flex-column gap-3">
+                  <div className="d-flex flex-column gap-2.5">
                     {announcements.slice(0, 3).map((ann: any) => (
                       <div
                         key={ann.id}
-                        className="p-3 rounded-2 border"
-                        style={{ background: 'var(--color-surface)' }}
+                        className="p-3 rounded-3 border"
+                        style={{ background: '#FFFFFF' }}
                       >
                         <div className="d-flex justify-content-between align-items-center mb-1">
-                          <span className="fw-bold text-primary">{ann.title}</span>
-                          <span className="text-muted small">{ann.created_at?.slice(0, 10)}</span>
+                          <span className="fw-bold text-dark small">{ann.title}</span>
+                          <span className="text-muted" style={{ fontSize: '11px' }}>{ann.created_at?.slice(0, 10)}</span>
                         </div>
-                        <div className="small text-muted">{ann.message}</div>
+                        <div className="small text-secondary">{ann.message}</div>
                       </div>
                     ))}
                   </div>
@@ -397,6 +905,69 @@ export const TeacherPortal: React.FC = () => {
             </div>
           </div>
         </>
+      )}
+
+      {/* ── TIMETABLE TAB ── */}
+      {activeTab === 'timetable' && (
+        <Card
+          title="My Weekly Teaching Timetable"
+          subtitle="Assigned lesson periods, classes, subjects and room allocations"
+          actions={
+            <Button size="sm" variant="outline" onClick={loadTimetable}>
+              <i className="bi bi-arrow-clockwise me-1" /> Refresh
+            </Button>
+          }
+        >
+          {timetableLoading ? (
+            <LoadingState message="Loading weekly timetable schedule..." />
+          ) : timetableData.length === 0 ? (
+            <div className="text-center py-4 text-muted">
+              <i className="bi bi-calendar3-week fs-1 mb-2 d-block" />
+              <div className="fw-bold">No Timetable Periods Assigned</div>
+              <div className="small">Your school administrator has not scheduled lesson periods for your profile yet.</div>
+            </div>
+          ) : (
+            <div className="d-flex flex-column gap-4">
+              {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'].map((day) => {
+                const daySlots = timetableData.filter((t) => t.day.toLowerCase() === day.toLowerCase());
+                return (
+                  <div key={day} className="border rounded p-3 bg-light">
+                    <div className="d-flex justify-content-between align-items-center mb-2">
+                      <h6 className="fw-bold text-primary mb-0">{day}</h6>
+                      <Badge variant={daySlots.length > 0 ? 'blue' : 'neutral'}>
+                        {daySlots.length} Lesson{daySlots.length === 1 ? '' : 's'}
+                      </Badge>
+                    </div>
+                    {daySlots.length === 0 ? (
+                      <div className="text-muted small fst-italic">No classes scheduled on {day}.</div>
+                    ) : (
+                      <div className="row g-2">
+                        {daySlots.map((slot) => (
+                          <div key={slot.id} className="col-md-6 col-lg-4">
+                            <div className="card p-2 shadow-sm border h-100 bg-white">
+                              <div className="d-flex justify-content-between align-items-center mb-1">
+                                <span className="badge bg-primary-subtle text-primary fw-bold">
+                                  {slot.start_time} - {slot.end_time}
+                                </span>
+                                <span className="small text-muted">
+                                  <i className="bi bi-geo-alt me-1" /> {slot.room}
+                                </span>
+                              </div>
+                              <div className="fw-bold fs-6 text-dark">{slot.subject_name}</div>
+                              <div className="small text-secondary">
+                                <i className="bi bi-door-closed me-1" /> Class: <strong>{slot.class_name}</strong>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
       )}
 
       {/* ── ATTENDANCE TAB ── */}
@@ -420,7 +991,7 @@ export const TeacherPortal: React.FC = () => {
                 <option value="">-- Select Your Class --</option>
                 {classes.map((c: any) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {c.name} {data?.assigned_class?.id === c.id ? '★ (My Assigned Class)' : ''}
                   </option>
                 ))}
               </select>
@@ -518,14 +1089,14 @@ export const TeacherPortal: React.FC = () => {
                 <table className="edu-table">
                   <thead>
                     <tr>
-                      <th style={{ width: '20%' }}>Admission No</th>
-                      <th style={{ width: '45%' }}>Student Name</th>
-                      <th style={{ width: '35%' }}>Status</th>
+                      <th style={{ width: '15%' }}>Admission No</th>
+                      <th style={{ width: '30%' }}>Student Name</th>
+                      <th style={{ width: '25%' }}>Status</th>
+                      <th style={{ width: '30%' }}>Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
                     {attStudents.map((s) => {
-                      const isPresent = attMap[s.id] === 'Present';
                       return (
                         <tr key={s.id}>
                           <td>
@@ -535,26 +1106,29 @@ export const TeacherPortal: React.FC = () => {
                             {s.first_name} {s.last_name}
                           </td>
                           <td>
-                            <div className="d-flex gap-2">
-                              <Button
-                                size="sm"
-                                variant={isPresent ? 'accent' : 'outline'}
-                                disabled={!attIsEditing}
-                                icon="bi-check-lg"
-                                onClick={() => setAttMap({ ...attMap, [s.id]: 'Present' })}
-                              >
-                                Present
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant={!isPresent ? 'danger' : 'outline'}
-                                disabled={!attIsEditing}
-                                icon="bi-x-lg"
-                                onClick={() => setAttMap({ ...attMap, [s.id]: 'Absent' })}
-                              >
-                                Absent
-                              </Button>
-                            </div>
+                            <select
+                              className="edu-select py-1"
+                              disabled={!attIsEditing}
+                              value={attMap[s.id] || 'Present'}
+                              onChange={(e) => setAttMap({ ...attMap, [s.id]: e.target.value })}
+                            >
+                              <option value="Present">Present</option>
+                              <option value="Late">Late</option>
+                              <option value="Absent">Absent</option>
+                              <option value="Excused">Excused</option>
+                              <option value="Sick">Sick</option>
+                            </select>
+                          </td>
+                          <td>
+                            <input
+                              className="edu-input py-1"
+                              placeholder="Optional note"
+                              disabled={!attIsEditing}
+                              value={attRemarksMap[s.id] || ''}
+                              onChange={(e) =>
+                                setAttRemarksMap({ ...attRemarksMap, [s.id]: e.target.value })
+                              }
+                            />
                           </td>
                         </tr>
                       );
@@ -565,12 +1139,18 @@ export const TeacherPortal: React.FC = () => {
 
               <div className="d-flex justify-content-end gap-2">
                 <Button
-                  variant="accent"
-                  icon="bi-check2-circle"
-                  disabled={!attIsEditing}
+                  variant={attInfo?.already_recorded && !attIsEditing ? 'outline' : 'accent'}
+                  icon={attInfo?.already_recorded && !attIsEditing ? 'bi-lock-fill' : 'bi-check2-circle'}
+                  disabled={!attIsEditing || savingAtt}
                   onClick={saveAttendance}
                 >
-                  {attInfo?.already_recorded ? 'Update Register Changes' : 'Save Daily Attendance'}
+                  {savingAtt
+                    ? 'Saving Attendance...'
+                    : attInfo?.already_recorded
+                    ? attIsEditing
+                      ? 'Update Register Changes'
+                      : 'Attendance Already Saved'
+                    : 'Save Daily Attendance'}
                 </Button>
               </div>
             </>
@@ -646,14 +1226,58 @@ export const TeacherPortal: React.FC = () => {
 
           {resStudents.length > 0 && (
             <>
+              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-2 bg-light border rounded">
+                <div className="d-flex align-items-center gap-2">
+                  <span className="small fw-bold">Submission Status:</span>
+                  <Badge
+                    variant={
+                      resOverallStatus === 'published'
+                        ? 'success'
+                        : resOverallStatus === 'submitted'
+                        ? 'mustard'
+                        : 'neutral'
+                    }
+                  >
+                    {resOverallStatus.toUpperCase()}
+                  </Badge>
+                  {resOverallStatus === 'submitted' && (
+                    <span className="small text-muted fst-italic">
+                      Submitted for Administrator Approval
+                    </span>
+                  )}
+                  {resOverallStatus === 'published' && (
+                    <span className="small text-success fst-italic">
+                      Approved & Published to Students / Parents
+                    </span>
+                  )}
+                </div>
+                <div className="d-flex gap-2">
+                  <Button
+                    variant="outline"
+                    icon="bi-save"
+                    onClick={() => saveResults('save_draft')}
+                  >
+                    Save as Draft
+                  </Button>
+                  <Button
+                    variant="accent"
+                    icon="bi-send-check-fill"
+                    onClick={() => saveResults('submit_for_approval')}
+                  >
+                    Submit for Approval
+                  </Button>
+                </div>
+              </div>
+
               <div className="edu-table-wrap mb-3">
                 <table className="edu-table">
                   <thead>
                     <tr>
-                      <th>Admission No</th>
-                      <th>Student Name</th>
-                      <th>Exam Score (0 - 100%)</th>
-                      <th>Calculated ECZ Grade</th>
+                      <th style={{ width: '15%' }}>Admission No</th>
+                      <th style={{ width: '25%' }}>Student Name</th>
+                      <th style={{ width: '18%' }}>Score (0 - 100%)</th>
+                      <th style={{ width: '12%' }}>Grade</th>
+                      <th style={{ width: '30%' }}>Performance Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -663,7 +1287,7 @@ export const TeacherPortal: React.FC = () => {
                         <td className="fw-bold">
                           {s.first_name} {s.last_name}
                         </td>
-                        <td style={{ maxWidth: 160 }}>
+                        <td style={{ maxWidth: 140 }}>
                           <input
                             type="number"
                             min={0}
@@ -678,14 +1302,21 @@ export const TeacherPortal: React.FC = () => {
                         <td>
                           <Badge variant="mustard">{s.grade}</Badge>
                         </td>
+                        <td>
+                          <input
+                            className="edu-input py-1"
+                            placeholder="Student remarks"
+                            value={resRemarksMap[s.id] ?? ''}
+                            onChange={(e) =>
+                              setResRemarksMap({ ...resRemarksMap, [s.id]: e.target.value })
+                            }
+                          />
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <Button variant="accent" icon="bi-save" onClick={saveResults}>
-                Save Exam Marks
-              </Button>
             </>
           )}
         </Card>
@@ -783,6 +1414,58 @@ export const TeacherPortal: React.FC = () => {
                     required
                   />
                 </FormField>
+                <div className="row g-2 mb-2">
+                  <div className="col-6">
+                    <FormField label="Max Marks">
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        className="edu-input"
+                        value={assignForm.max_marks}
+                        onChange={(e) => setAssignForm({ ...assignForm, max_marks: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Max File Size (MB)">
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        className="edu-input"
+                        value={assignForm.max_file_size_mb}
+                        onChange={(e) => setAssignForm({ ...assignForm, max_file_size_mb: e.target.value })}
+                      />
+                    </FormField>
+                  </div>
+                </div>
+                <div className="d-flex flex-wrap gap-3 mb-3 small">
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_resubmission}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_resubmission: e.target.checked })}
+                    />
+                    <span>Allow Resubmission</span>
+                  </label>
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_late_submission}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_late_submission: e.target.checked })}
+                    />
+                    <span>Allow Late</span>
+                  </label>
+                  <label className="d-inline-flex align-items-center gap-1.5" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={assignForm.allow_zip}
+                      onChange={(e) => setAssignForm({ ...assignForm, allow_zip: e.target.checked })}
+                    />
+                    <span>Allow ZIP</span>
+                  </label>
+                </div>
                 <FormField label="Attachment (PDF, DOCX, DOC, PNG, JPG — max 10MB)">
                   <input
                     type="file"
@@ -806,22 +1489,55 @@ export const TeacherPortal: React.FC = () => {
                     </div>
                   )}
                 </FormField>
-                <Button type="submit" variant="accent" className="w-100" icon="bi-send-fill">
-                  Publish Assignment
+                {savingAssign && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading attachment to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
+                <Button type="submit" variant="accent" className="w-100" icon="bi-send-fill" disabled={savingAssign}>
+                  {savingAssign ? 'Publishing Assignment...' : 'Publish Assignment'}
                 </Button>
               </form>
             </Card>
           </div>
           <div className="col-lg-7">
-            <Card title="Published Assignments & Submissions">
+            <Card title="My Published Assignments & Submissions" subtitle="Only assignments authored by you appear here">
               <DataTable
                 rows={assignments}
                 columns={[
-                  { header: 'Title', render: (a) => <span className="fw-bold">{a.title}</span> },
+                  {
+                    header: 'Title & Description',
+                    render: (a) => (
+                      <div>
+                        <div className="fw-bold text-dark">{a.title}</div>
+                        {a.description && <div className="small text-muted">{a.description}</div>}
+                        <div className="small text-secondary mt-1">
+                          <i className="bi bi-person me-1" />
+                          {a.teacher_name || `${data?.teacher?.first_name || ''} ${data?.teacher?.last_name || ''}`.trim() || 'You'}
+                        </div>
+                      </div>
+                    ),
+                  },
                   { header: 'Class / Subject', render: (a) => `${a.class_name} • ${a.subject_name}` },
                   {
                     header: 'Deadline',
-                    render: (a) => a.deadline?.slice(0, 10) || '—',
+                    render: (a) => {
+                      const dl = getDeadlineStatus(a.deadline);
+                      return <Badge variant={dl.variant}>{dl.label}</Badge>;
+                    },
                   },
                   {
                     header: 'Attachment',
@@ -842,20 +1558,287 @@ export const TeacherPortal: React.FC = () => {
                   {
                     header: 'Submissions',
                     render: (a) => (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={async () => {
-                          const res = await apiFetch(`/api/teacher/submissions/${a.id}`);
-                          setSubsModal(res);
-                        }}
-                      >
-                        View ({a.submissions_count})
-                      </Button>
+                      <div className="d-flex flex-column gap-1">
+                        <div className="d-flex flex-wrap gap-1" style={{ fontSize: '0.72rem' }}>
+                          <Badge variant="blue">
+                            {a.submissions_count ?? 0}/{a.total_students ?? 0} Sent
+                          </Badge>
+                          {(a.pending_count ?? 0) > 0 && (
+                            <Badge variant="mustard">{a.pending_count} Pending</Badge>
+                          )}
+                          {(a.graded_count ?? 0) > 0 && (
+                            <Badge variant="success">{a.graded_count} Graded</Badge>
+                          )}
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            const res = await apiFetch(`/api/teacher/submissions/${a.id}`);
+                            setSubsModal(res);
+                          }}
+                        >
+                          Manage &amp; Grade
+                        </Button>
+                      </div>
                     ),
                   },
                 ]}
               />
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* ── CLASSROOM NOTES TAB ── */}
+      {activeTab === 'notes' && (
+        <div className="row g-4">
+          <div className="col-lg-5">
+            <Card
+              title="Upload Classroom Notes"
+              subtitle="Share lesson notes with your assigned classes (PDF, DOC/DOCX, PPT/PPTX, JPG, PNG)"
+            >
+              <form onSubmit={handleCreateNote}>
+                <FormField label="Note Title" required>
+                  <input
+                    className="edu-input"
+                    value={noteForm.title}
+                    onChange={(e) => setNoteForm({ ...noteForm, title: e.target.value })}
+                    placeholder="e.g. Week 4 — Quadratic Equations Summary"
+                    required
+                  />
+                </FormField>
+                <FormField label="Topic / Chapter (Optional)">
+                  <input
+                    className="edu-input"
+                    value={noteForm.topic}
+                    onChange={(e) => setNoteForm({ ...noteForm, topic: e.target.value })}
+                    placeholder="e.g. Chapter 3: Algebra"
+                  />
+                </FormField>
+                <div className="row g-2">
+                  <div className="col-6">
+                    <FormField label="Assigned Class" required>
+                      <select
+                        className="edu-select"
+                        value={noteForm.class_id}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, class_id: e.target.value, subject_id: '' })
+                        }
+                        required
+                      >
+                        <option value="">-- Class --</option>
+                        {classes.map((c: any) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Assigned Subject" required>
+                      <select
+                        className="edu-select"
+                        value={noteForm.subject_id}
+                        onChange={(e) => setNoteForm({ ...noteForm, subject_id: e.target.value })}
+                        disabled={!noteForm.class_id}
+                        required
+                      >
+                        <option value="">-- Subject --</option>
+                        {availableNoteSubjects.map((s: any) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+                <div className="row g-2">
+                  <div className="col-6">
+                    <FormField label="Publication Date">
+                      <input
+                        type="date"
+                        className="edu-input"
+                        value={noteForm.publication_date}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, publication_date: e.target.value })
+                        }
+                      />
+                    </FormField>
+                  </div>
+                  <div className="col-6">
+                    <FormField label="Visibility">
+                      <select
+                        className="edu-select"
+                        value={noteForm.is_published ? 'published' : 'draft'}
+                        onChange={(e) =>
+                          setNoteForm({ ...noteForm, is_published: e.target.value === 'published' })
+                        }
+                      >
+                        <option value="published">Published (Visible to Class)</option>
+                        <option value="draft">Draft (Private)</option>
+                      </select>
+                    </FormField>
+                  </div>
+                </div>
+                <FormField label="Lesson Description / Notes Summary">
+                  <textarea
+                    rows={3}
+                    className="edu-textarea"
+                    value={noteForm.description}
+                    onChange={(e) => setNoteForm({ ...noteForm, description: e.target.value })}
+                    placeholder="Key takeaways, board summary, or reading instructions..."
+                  />
+                </FormField>
+                <FormField label="Attachment (PDF, DOC, DOCX, PPT, PPTX, JPG, PNG — max 15MB)">
+                  <input
+                    type="file"
+                    className="edu-input"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png"
+                    onChange={(e) => setNoteFile(e.target.files?.[0] || null)}
+                  />
+                  {noteFile && (
+                    <div className="d-flex align-items-center justify-content-between mt-1 p-2 bg-light rounded border small">
+                      <span className="text-truncate me-2">
+                        <i className="bi bi-paperclip me-1" />
+                        {noteFile.name} ({formatFileSize(noteFile.size)})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-link text-danger p-0 text-decoration-none"
+                        onClick={() => setNoteFile(null)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </FormField>
+                {savingNote && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
+                <Button
+                  type="submit"
+                  variant="accent"
+                  className="w-100"
+                  icon="bi-journal-plus"
+                  disabled={savingNote}
+                >
+                  {savingNote ? 'Uploading Note...' : 'Upload Classroom Note'}
+                </Button>
+              </form>
+            </Card>
+          </div>
+
+          <div className="col-lg-7">
+            <Card
+              title="My Uploaded Classroom Notes"
+              subtitle="Only classroom notes authored by you appear here"
+            >
+              {classroomNotes.length === 0 ? (
+                <div className="text-center py-5 text-muted">
+                  <i className="bi bi-journal-bookmark fs-1 d-block mb-2 opacity-50" />
+                  <div className="fw-semibold">No Classroom Notes Uploaded Yet</div>
+                  <div className="small">
+                    Upload your first classroom note using the form to share lesson notes with your students.
+                  </div>
+                </div>
+              ) : (
+                <DataTable
+                  rows={classroomNotes}
+                  columns={[
+                    {
+                      header: 'Note Details',
+                      render: (n) => (
+                        <div>
+                          <div className="fw-bold text-dark">
+                            {n.title}{' '}
+                            {!n.is_published && <Badge variant="mustard">Draft</Badge>}
+                            {n.is_archived && <Badge variant="neutral">Archived</Badge>}
+                          </div>
+                          {n.topic && <div className="small text-primary">Topic: {n.topic}</div>}
+                          {n.description && <div className="small text-muted">{n.description}</div>}
+                          <div className="small text-secondary mt-1">
+                            <i className="bi bi-person me-1" />
+                            {n.teacher_name || 'You'}
+                          </div>
+                        </div>
+                      ),
+                    },
+                    { header: 'Class / Subject', render: (n) => `${n.class_name} • ${n.subject_name}` },
+                    {
+                      header: 'Date',
+                      render: (n) =>
+                        n.publication_date
+                          ? new Date(n.publication_date).toLocaleDateString('en-GB', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            })
+                          : '—',
+                    },
+                    {
+                      header: 'Actions',
+                      render: (n) => (
+                        <div className="d-flex flex-wrap gap-1">
+                          {n.has_attachment && (
+                            <a
+                              href={`/api/notes/${n.id}/download`}
+                              className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                              title="Download attachment"
+                            >
+                              <i className="bi bi-download" />
+                            </a>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="Edit note"
+                            onClick={() => {
+                              setEditingNote({ ...n });
+                              setEditNoteFile(null);
+                            }}
+                          >
+                            <i className="bi bi-pencil" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={n.is_archived ? 'primary' : 'outline'}
+                            title={n.is_archived ? 'Restore note' : 'Archive note'}
+                            onClick={() => handleArchiveNote(n.id, n.is_archived)}
+                          >
+                            <i className={`bi ${n.is_archived ? 'bi-arrow-clockwise' : 'bi-archive'}`} />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            title="Delete note"
+                            onClick={() => handleDeleteNote(n.id)}
+                          >
+                            <i className="bi bi-trash text-danger" />
+                          </Button>
+                        </div>
+                      ),
+                    },
+                  ]}
+                />
+              )}
             </Card>
           </div>
         </div>
@@ -930,33 +1913,74 @@ export const TeacherPortal: React.FC = () => {
                   <input
                     type="file"
                     className="edu-input"
+                    accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png,.txt"
                     onChange={(e) => setMatFile(e.target.files?.[0] || null)}
                     required
                   />
+                  {matFile && (
+                    <div className="d-flex align-items-center justify-content-between mt-1 p-2 bg-light rounded border small">
+                      <span className="text-truncate me-2">
+                        <i className="bi bi-paperclip me-1" />
+                        {matFile.name} ({formatFileSize(matFile.size)})
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-link text-danger p-0 text-decoration-none"
+                        onClick={() => setMatFile(null)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
                 </FormField>
-                <Button type="submit" variant="accent" className="w-100" icon="bi-upload">
-                  Upload Material
+                {savingMat && uploadProgress !== null && (
+                  <div className="mb-3">
+                    <div className="d-flex justify-content-between small text-muted mb-1">
+                      <span>Uploading to private storage...</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div className="progress" style={{ height: 6 }}>
+                      <div
+                        className="progress-bar bg-primary"
+                        role="progressbar"
+                        style={{ width: `${uploadProgress}%` }}
+                        aria-valuenow={uploadProgress}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      />
+                    </div>
+                  </div>
+                )}
+                <Button type="submit" variant="accent" className="w-100" icon="bi-upload" disabled={savingMat}>
+                  {savingMat ? 'Uploading Material...' : 'Upload Material'}
                 </Button>
               </form>
             </Card>
           </div>
           <div className="col-lg-7">
-            <Card title="Study Materials Archive">
+            <Card title="My Study Materials" subtitle="Only study materials uploaded by you appear here">
               <DataTable
                 rows={materials}
                 columns={[
                   {
-                    header: 'Title',
+                    header: 'Title & Description',
                     render: (m) => (
                       <div>
                         <span className="fw-bold">{m.title}</span>
                         {m.is_archived && <span className="badge bg-secondary ms-1">Archived</span>}
                         <div className="small text-muted">{m.description}</div>
+                        <div className="small text-secondary mt-1">
+                          <i className="bi bi-person me-1" />
+                          {m.teacher_name || 'You'}
+                        </div>
                       </div>
                     ),
                   },
-                  { header: 'Class', render: (m) => m.class_name },
-                  { header: 'Subject', render: (m) => m.subject_name },
+                  { header: 'Class / Subject', render: (m) => `${m.class_name} • ${m.subject_name}` },
+                  {
+                    header: 'Deadline',
+                    render: () => <Badge variant="neutral">No deadline</Badge>,
+                  },
                   {
                     header: 'Actions',
                     render: (m) => (
@@ -985,6 +2009,98 @@ export const TeacherPortal: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Edit Classroom Note Modal */}
+      <Modal
+        open={Boolean(editingNote)}
+        title="Edit Classroom Note"
+        onClose={() => {
+          setEditingNote(null);
+          setEditNoteFile(null);
+        }}
+      >
+        {editingNote && (
+          <form onSubmit={handleUpdateNote}>
+            <FormField label="Note Title" required>
+              <input
+                className="edu-input"
+                value={editingNote.title || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, title: e.target.value })}
+                required
+              />
+            </FormField>
+            <FormField label="Topic / Chapter">
+              <input
+                className="edu-input"
+                value={editingNote.topic || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, topic: e.target.value })}
+              />
+            </FormField>
+            <FormField label="Description">
+              <textarea
+                rows={3}
+                className="edu-textarea"
+                value={editingNote.description || ''}
+                onChange={(e) => setEditingNote({ ...editingNote, description: e.target.value })}
+              />
+            </FormField>
+            <div className="row g-2">
+              <div className="col-6">
+                <FormField label="Publication Date">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={editingNote.publication_date || ''}
+                    onChange={(e) =>
+                      setEditingNote({ ...editingNote, publication_date: e.target.value })
+                    }
+                  />
+                </FormField>
+              </div>
+              <div className="col-6">
+                <FormField label="Visibility">
+                  <select
+                    className="edu-select"
+                    value={editingNote.is_published ? 'published' : 'draft'}
+                    onChange={(e) =>
+                      setEditingNote({
+                        ...editingNote,
+                        is_published: e.target.value === 'published',
+                      })
+                    }
+                  >
+                    <option value="published">Published</option>
+                    <option value="draft">Draft</option>
+                  </select>
+                </FormField>
+              </div>
+            </div>
+            <FormField label="Replace Attachment (Optional)">
+              <input
+                type="file"
+                className="edu-input"
+                accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png"
+                onChange={(e) => setEditNoteFile(e.target.files?.[0] || null)}
+              />
+            </FormField>
+            <div className="d-flex justify-content-end gap-2 mt-3">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setEditingNote(null);
+                  setEditNoteFile(null);
+                }}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" variant="accent" disabled={savingNote}>
+                {savingNote ? 'Saving...' : 'Save Changes'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       {/* ── ANNOUNCEMENTS TAB ── */}
       {activeTab === 'announcements' && (
@@ -1023,40 +2139,26 @@ export const TeacherPortal: React.FC = () => {
         </Card>
       )}
 
-      {/* ── Submissions Review Modal ── */}
-      <Modal
-        open={Boolean(subsModal)}
-        title={`Submissions — ${subsModal?.assignment?.title || ''}`}
+      {/* ── Academic Calendar Tab ── */}
+      {!loading && activeTab === 'calendar' && (
+        <AcademicCalendarPanel
+          title="Academic Calendar"
+          subtitle="School events, class activities, exams, and assignment deadlines"
+        />
+      )}
+
+      {/* ── My Profile Tab ── */}
+      {!loading && activeTab === 'profile' && (
+        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+      )}
+
+      {/* ── Submissions & Grading Modal ── */}
+      <TeacherSubmissionsModal
+        subsModal={subsModal}
         onClose={() => setSubsModal(null)}
-      >
-        {!subsModal?.submissions?.length ? (
-          <div className="text-muted small">No student submissions recorded yet.</div>
-        ) : (
-          <div className="d-flex flex-column gap-3">
-            {subsModal.submissions.map((sub: any) => (
-              <div
-                key={sub.id}
-                className="p-3 rounded-3"
-                style={{ background: 'var(--color-cool-gray)' }}
-              >
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <span className="fw-bold">{sub.student_name}</span>
-                  <a
-                    href={`/admin/download/${sub.file_path}`}
-                    className="edu-btn edu-btn-outline edu-btn-sm"
-                  >
-                    Download File
-                  </a>
-                </div>
-                <div className="small text-muted">
-                  Marks: <strong>{sub.marks ?? 'Not graded'}</strong> &bull; Feedback:{' '}
-                  {sub.feedback || '—'}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Modal>
+        onUpdated={(fresh) => setSubsModal(fresh)}
+        onRefreshOverview={loadOverview}
+      />
     </AppLayout>
   );
 };

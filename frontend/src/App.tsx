@@ -109,7 +109,7 @@ export const App: React.FC = () => {
           <Route
             path="/billing/plans"
             element={
-              <ProtectedRoute>
+              <ProtectedRoute allowedRoles={['admin', 'superadmin']}>
                 <SubscriptionPlansPage />
               </ProtectedRoute>
             }
@@ -117,7 +117,7 @@ export const App: React.FC = () => {
           <Route
             path="/billing/expired"
             element={
-              <ProtectedRoute>
+              <ProtectedRoute allowedRoles={['admin', 'superadmin']}>
                 <SubscriptionPlansPage />
               </ProtectedRoute>
             }
