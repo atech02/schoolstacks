@@ -6,6 +6,7 @@ import hmac
 import json
 import secrets
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
 from flask import redirect, url_for, flash, g, current_app, abort
 from flask_login import current_user
@@ -45,9 +46,74 @@ def calculate_grade(marks):
     return "F"
 
 
+def _to_decimal_money(value) -> Decimal:
+    """Safely convert numeric/DB float values to 2-decimal Decimal via str()."""
+    if value is None or isinstance(value, bool):
+        return Decimal("0.00")
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return Decimal("0.00")
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    try:
+        d = Decimal(str(value).strip())
+        if not d.is_finite():
+            return Decimal("0.00")
+        return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0.00")
+
+
+def parse_zmw_amount(raw_value, *, allow_zero: bool = False) -> Decimal:
+    """
+    Strictly validate an incoming ZMW monetary value as a finite Decimal with at most
+    two decimal places. Never silently rounds excess-precision inputs.
+    Raises ValueError on malformed, non-numeric, boolean, negative, zero (unless allow_zero),
+    or >2 decimal-place values.
+    """
+    if raw_value is None or isinstance(raw_value, bool):
+        raise ValueError("A valid ZMW monetary amount is required.")
+    s = str(raw_value).strip()
+    if not s:
+        raise ValueError("A valid ZMW monetary amount is required.")
+    try:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("Invalid monetary amount format.") from exc
+    if not d.is_finite():
+        raise ValueError("Invalid monetary amount format.")
+    exp = d.as_tuple().exponent
+    if not isinstance(exp, int) or exp < -2:
+        raise ValueError("ZMW monetary amounts cannot exceed two decimal places.")
+    quantized = d.quantize(Decimal("0.01"))
+    if allow_zero:
+        if quantized < Decimal("0.00"):
+            raise ValueError("Payment amount cannot be negative.")
+    else:
+        if quantized <= Decimal("0.00"):
+            raise ValueError("Payment amount must be greater than K0.00.")
+    return quantized
+
+
+def amounts_match_zmw(remote_amount, expected_amount) -> bool:
+    """
+    Return True only when remote_amount is a valid positive ZMW amount (<= 2 decimal places)
+    that equals expected_amount to the exact ngwee (0.01 ZMW).
+    """
+    try:
+        r_dec = parse_zmw_amount(remote_amount, allow_zero=False)
+        e_dec = parse_zmw_amount(
+            _to_decimal_money(expected_amount) if isinstance(expected_amount, float) else expected_amount,
+            allow_zero=False,
+        )
+    except ValueError:
+        return False
+    return r_dec == e_dec
+
+
 def calculate_balance(student_id, term_id, school_id=None):
     """
-    Calculate outstanding fee balance for a student in a specific term and school.
+    Calculate outstanding fee balance for a student in a specific term and school
+    using exact Decimal arithmetic (converting stored DB values via str()).
     Only completed (or legacy null-status) payments reduce the balance.
     """
     from models import Student, FeeStructure, Payment
@@ -65,18 +131,24 @@ def calculate_balance(student_id, term_id, school_id=None):
     if not fee:
         return 0.0
 
-    total_paid = (
-        db.session.query(db.func.sum(Payment.amount_paid))
+    fee_total = _to_decimal_money(fee.amount)
+
+    completed_payments = (
+        db.session.query(Payment.amount_paid)
         .filter(
             Payment.school_id == school_id,
             Payment.student_id == student_id,
             Payment.term_id == term_id,
             db.or_(Payment.status == "completed", Payment.status.is_(None)),
         )
-        .scalar()
-        or 0.0
+        .all()
     )
-    return round(float(fee.amount) - float(total_paid), 2)
+    total_paid = sum(
+        (_to_decimal_money(row[0]) for row in completed_payments),
+        Decimal("0.00"),
+    )
+    balance_dec = (fee_total - total_paid).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(balance_dec)
 
 
 def generate_unique_reference(school_id=None):

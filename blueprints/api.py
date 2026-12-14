@@ -62,6 +62,8 @@ from utils import (
     get_current_school_id,
     calculate_balance,
     calculate_grade,
+    parse_zmw_amount,
+    amounts_match_zmw,
     send_notification,
     generate_unique_reference,
     allowed_file,
@@ -2832,63 +2834,113 @@ def api_admin_manual_payment():
     school_id = get_current_school_id()
     data = request.get_json(silent=True) or request.form
 
-    student_id = data.get("student_id")
-    term_id = data.get("term_id")
-    amount = data.get("amount")
+    from decimal import Decimal
+
+    student_id_raw = data.get("student_id")
+    term_id_raw = data.get("term_id")
+    amount_raw = data.get("amount")
     bank_reference = (data.get("bank_reference") or "").strip()
     payment_date_str = data.get("payment_date") or datetime.date.today().isoformat()
+    currency = (data.get("currency") or "ZMW").strip().upper()
 
-    if not all([student_id, term_id, amount, bank_reference]):
+    if not all([student_id_raw, term_id_raw, amount_raw is not None and str(amount_raw).strip() != "", bank_reference]):
         return jsonify({"error": "Student, term, amount, and bank reference are required."}), 400
 
     try:
-        student_id = int(student_id)
-        term_id = int(term_id)
-        amount = float(amount)
-        if amount <= 0:
-            raise ValueError
+        student_id = int(student_id_raw)
+        term_id = int(term_id_raw)
         payment_date = datetime.datetime.strptime(payment_date_str, "%Y-%m-%d")
     except (ValueError, TypeError):
         return jsonify({"error": "Invalid payment input values."}), 400
 
-    student = Student.query.filter_by(id=student_id, school_id=school_id).first()
-    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
-    if not student or not term:
-        return jsonify({"error": "Student or term does not belong to your school."}), 404
+    try:
+        amount_dec = parse_zmw_amount(amount_raw, allow_zero=False)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    if Payment.query.filter_by(school_id=school_id, bank_reference=bank_reference).first():
-        return jsonify({"error": "This bank reference has already been recorded."}), 400
+    # Start a clean, short write transaction and serialize per-school & per-student
+    # (no external network requests occur while row locks are held).
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
 
-    reference = generate_unique_reference(school_id)
-    payment = Payment(
-        school_id=school_id,
-        student_id=student.id,
-        term_id=term.id,
-        amount_paid=amount,
-        currency="ZMW",
-        reference=reference,
-        bank_reference=bank_reference,
-        payment_method="manual",
-        status="completed",
-        payment_date=payment_date,
-    )
-    db.session.add(payment)
-    record_activity(
-        "payment",
-        "fee_payment_confirmed",
-        f"Manual fee payment recorded ({student.admission_no}) — K{amount:.2f} (Receipt: {reference}).",
-        school_id=school_id,
-        status="success",
-        target_type="payment",
-        target_id=reference,
-        commit=False,
-    )
-    db.session.commit()
-    return jsonify({
-        "message": f"Payment recorded! Receipt: {reference}",
-        "payment_id": payment.id,
-        "reference": reference,
-    }), 201
+    try:
+        school_obj = (
+            db.session.query(School)
+            .filter_by(id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not school_obj:
+            db.session.rollback()
+            return jsonify({"error": "School not found."}), 404
+
+        expected_currency = (school_obj.currency or "ZMW").upper()
+        if currency != expected_currency:
+            db.session.rollback()
+            return jsonify({"error": f"Invalid currency '{currency}'. Expected '{expected_currency}'."}), 400
+
+        student = (
+            db.session.query(Student)
+            .filter_by(id=student_id, school_id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        term = db.session.query(Term).filter_by(id=term_id, school_id=school_id).first()
+        if not student or not term:
+            db.session.rollback()
+            return jsonify({"error": "Student or term does not belong to your school."}), 404
+
+        if Payment.query.filter_by(school_id=school_id, bank_reference=bank_reference).first():
+            db.session.rollback()
+            return jsonify({"error": "This bank reference has already been recorded."}), 400
+
+        balance_dec = Decimal(str(calculate_balance(student.id, term.id, school_id))).quantize(Decimal("0.01"))
+        if balance_dec <= Decimal("0.00"):
+            db.session.rollback()
+            return jsonify({"error": "This student has no outstanding fee balance for the selected term."}), 400
+        if amount_dec > balance_dec:
+            db.session.rollback()
+            return jsonify({
+                "error": f"Payment amount K{amount_dec:.2f} cannot exceed outstanding balance of K{balance_dec:.2f}."
+            }), 400
+
+        amount = float(amount_dec)
+        reference = generate_unique_reference(school_id)
+        payment = Payment(
+            school_id=school_id,
+            student_id=student.id,
+            term_id=term.id,
+            amount_paid=amount,
+            currency=expected_currency,
+            reference=reference,
+            bank_reference=bank_reference,
+            payment_method="manual",
+            status="completed",
+            payment_date=payment_date,
+        )
+        db.session.add(payment)
+        record_activity(
+            "payment",
+            "fee_payment_confirmed",
+            f"Manual fee payment recorded ({student.admission_no}) — K{amount:.2f} (Receipt: {reference}).",
+            school_id=school_id,
+            status="success",
+            target_type="payment",
+            target_id=reference,
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "message": f"Payment recorded! Receipt: {reference}",
+            "payment_id": payment.id,
+            "reference": reference,
+        }), 201
+    except Exception:
+        db.session.rollback()
+        raise
 
 
 @api.route("/admin/timetable", methods=["POST"])
@@ -6974,22 +7026,28 @@ def api_checkout_subscription():
                 callback_url=callback_url,
             )
         else:
+            customer_first = (school.name or "").strip()[:50]
+            customer_email = (school.email or current_user.email or "").strip()
+            if not customer_first or not customer_email:
+                sub.status = "failed"
+                db.session.commit()
+                return jsonify({"error": "School name and email are required for card checkout."}), 400
             res = client.initiate_card_collection(
                 reference_id=reference_id,
                 amount=amount,
-                narration=narration,
-                customer={
-                    "firstName": school.name[:30],
-                    "lastName": "School",
-                    "email": school.email,
-                    "phoneNumber": phone_number or "0977000000",
-                    "country": "ZM",
+                customer_info={
+                    "first_name": customer_first,
+                    "last_name": "School",
+                    "email": customer_email,
+                    "phone_number": phone_number or school.phone or "0977000000",
+                    "country": "Zambia",
                     "city": "Lusaka",
                     "address": school.address or "Lusaka, Zambia",
                 },
+                narration=narration,
                 back_url=back_url,
                 callback_url=callback_url,
-                currency=currency,
+                reference_data=f"school_id={school.id};plan={plan};cycle={cycle}",
             )
     except LipilaError as exc:
         sub.status = "failed"
@@ -6997,12 +7055,13 @@ def api_checkout_subscription():
         return jsonify({"error": str(exc)}), 400
 
     sub.lipila_transaction_id = res.get("transaction_id")
+    sub.is_sandbox_simulated = bool(res.get("is_simulated"))
     db.session.commit()
 
     return jsonify({
         "reference_id": reference_id,
         "status": sub.status,
-        "simulator": bool(res.get("simulator")),
+        "simulator": bool(res.get("is_simulated")),
         "redirect_url": res.get("redirect_url"),
     })
 
@@ -7010,58 +7069,104 @@ def api_checkout_subscription():
 @api.route("/billing/checkout-fee", methods=["POST"])
 @login_required
 def api_checkout_fee():
+    from decimal import Decimal
+
     data = request.get_json(silent=True) or request.form
     try:
         student_id = int(data.get("student_id"))
         term_id = int(data.get("term_id"))
-        amount = round(float(data.get("amount")), 2)
     except (ValueError, TypeError):
         return jsonify({"error": "Valid student, term, and ZMW amount are required."}), 400
 
+    try:
+        amount_dec = parse_zmw_amount(data.get("amount"), allow_zero=False)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     student, school = _authorize_student_fee_access(student_id)
     term = Term.query.filter_by(id=term_id, school_id=school.id).first_or_404()
-    balance = calculate_balance(student.id, term.id, school.id)
-
-    if amount <= 0:
-        return jsonify({"error": "Payment amount must be greater than K0.00."}), 400
-    if balance > 0 and amount > balance:
-        return jsonify({"error": f"Amount cannot exceed outstanding balance of K{balance:.2f}."}), 400
 
     payment_method = (data.get("payment_method") or "mobile_money").strip().lower()
     phone_number = (data.get("phone_number") or "").strip()
     if payment_method not in ("mobile_money", "card"):
         return jsonify({"error": "Please select Mobile Money or Card payment."}), 400
 
+    customer_first = (student.first_name or "").strip()[:50]
+    customer_last = (student.last_name or "").strip()[:50]
+    customer_email = (current_user.email or school.email or "").strip()
+    if payment_method == "card" and (not customer_first or not customer_last or not customer_email):
+        return jsonify({"error": "Student name and a valid contact email are required for card checkout."}), 400
+
     client = LipilaClient()
     reference_id = client.generate_reference("FEE")
+    school_id_val = school.id
+    school_currency = (school.currency or "ZMW").upper()
+    school_phone = school.phone
+    school_address = school.address
+    term_name = term.name
 
-    payment = Payment(
-        school_id=school.id,
-        student_id=student.id,
-        term_id=term.id,
-        amount_paid=amount,
-        currency="ZMW",
-        reference=None,
-        bank_reference=None,
-        lipila_reference_id=reference_id,
-        payment_method=payment_method,
-        account_number=normalize_zambia_phone(phone_number) if phone_number else None,
-        status="pending",
-        is_sandbox_simulated=client.simulator_enabled,
-        narration=f"School Fees - {student.first_name} {student.last_name} ({student.admission_no}) - {term.name}",
-    )
-    db.session.add(payment)
-    record_activity(
-        "payment",
-        "fee_payment_initiated",
-        f"School fee payment initiated ({student.admission_no}) — K{amount:.2f} via {payment_method} ({reference_id}).",
-        school_id=school.id,
-        status="pending",
-        target_type="payment",
-        target_id=reference_id,
-        commit=False,
-    )
-    db.session.commit()
+    # Lock student row inside a short transaction before balance check & pending insert.
+    # Commit completes BEFORE the outbound Lipila HTTP request so no DB lock is held over network I/O.
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+    try:
+        locked_student = (
+            db.session.query(Student)
+            .filter_by(id=student_id, school_id=school_id_val)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not locked_student:
+            db.session.rollback()
+            return jsonify({"error": "Student not found."}), 404
+
+        balance_dec = Decimal(str(calculate_balance(locked_student.id, term_id, school_id_val))).quantize(Decimal("0.01"))
+        if balance_dec <= Decimal("0.00"):
+            db.session.rollback()
+            return jsonify({"error": "There is no outstanding fee balance for this term."}), 400
+        if amount_dec > balance_dec:
+            db.session.rollback()
+            return jsonify({"error": f"Amount cannot exceed outstanding balance of K{balance_dec:.2f}."}), 400
+
+        amount = float(amount_dec)
+        narration_text = (
+            f"School Fees - {locked_student.first_name} {locked_student.last_name} "
+            f"({locked_student.admission_no}) - {term_name}"
+        )
+        student_address = locked_student.address
+        payment = Payment(
+            school_id=school_id_val,
+            student_id=locked_student.id,
+            term_id=term_id,
+            amount_paid=amount,
+            currency=school_currency,
+            reference=None,
+            bank_reference=None,
+            lipila_reference_id=reference_id,
+            payment_method=payment_method,
+            account_number=normalize_zambia_phone(phone_number) if phone_number else None,
+            status="pending",
+            is_sandbox_simulated=client.simulator_enabled,
+            narration=narration_text,
+        )
+        db.session.add(payment)
+        record_activity(
+            "payment",
+            "fee_payment_initiated",
+            f"School fee payment initiated ({locked_student.admission_no}) — K{amount:.2f} via {payment_method} ({reference_id}).",
+            school_id=school_id_val,
+            status="pending",
+            target_type="payment",
+            target_id=reference_id,
+            commit=False,
+        )
+        db.session.commit()
+        payment_id = payment.id
+    except Exception:
+        db.session.rollback()
+        raise
 
     callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or request.host_url.rstrip("/") + "/billing/webhook/lipila"
     back_url = request.host_url.rstrip("/") + f"/billing/status/{reference_id}"
@@ -7072,69 +7177,178 @@ def api_checkout_fee():
                 reference_id=reference_id,
                 amount=amount,
                 phone_number=phone_number,
-                narration=payment.narration,
-                email=current_user.email or school.email,
+                narration=narration_text,
+                email=customer_email,
                 callback_url=callback_url,
             )
         else:
             res = client.initiate_card_collection(
                 reference_id=reference_id,
                 amount=amount,
-                narration=payment.narration,
-                customer={
-                    "firstName": student.first_name,
-                    "lastName": student.last_name,
-                    "email": current_user.email or school.email,
-                    "phoneNumber": phone_number or school.phone or "0977000000",
-                    "country": "ZM",
+                customer_info={
+                    "first_name": customer_first,
+                    "last_name": customer_last,
+                    "email": customer_email,
+                    "phone_number": phone_number or school_phone or "0977000000",
+                    "country": "Zambia",
                     "city": "Lusaka",
-                    "address": school.address or "Lusaka, Zambia",
+                    "address": student_address or school_address or "Lusaka, Zambia",
                 },
+                narration=narration_text,
                 back_url=back_url,
                 callback_url=callback_url,
-                currency="ZMW",
+                reference_data=f"school_id={school_id_val};student_id={student_id};term_id={term_id}",
             )
     except LipilaError as exc:
-        payment.status = "failed"
-        db.session.commit()
+        p_fail = db.session.get(Payment, payment_id)
+        if p_fail and p_fail.status == "pending":
+            p_fail.status = "failed"
+            db.session.commit()
         return jsonify({"error": str(exc)}), 400
 
-    payment.lipila_transaction_id = res.get("transaction_id")
-    db.session.commit()
+    p_upd = db.session.get(Payment, payment_id)
+    if p_upd:
+        p_upd.lipila_transaction_id = res.get("transaction_id")
+        p_upd.is_sandbox_simulated = bool(res.get("is_simulated"))
+        db.session.commit()
 
     return jsonify({
         "reference_id": reference_id,
-        "status": payment.status,
-        "simulator": bool(res.get("simulator")),
+        "status": p_upd.status if p_upd else "pending",
+        "simulator": bool(res.get("is_simulated")),
         "redirect_url": res.get("redirect_url"),
     })
+
+
+def _can_access_billing_record(sub: Subscription | None, payment: Payment | None) -> bool:
+    """Strict record-level authorization for billing status, sandbox, and receipt endpoints."""
+    if not sub and not payment:
+        return False
+    if current_user.is_superadmin:
+        return True
+    school_id = get_current_school_id(required=False)
+    if not school_id:
+        return False
+
+    if sub:
+        return current_user.role == "admin" and sub.school_id == school_id
+
+    if payment.school_id != school_id:
+        return False
+    if current_user.role == "admin":
+        return True
+    if current_user.role == "student":
+        stu = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
+        if not stu:
+            return False
+        return bool(
+            stu.user_id == current_user.id
+            or current_user.student_id == stu.id
+            or stu.admission_no == current_user.username
+        )
+    if current_user.role == "parent":
+        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not p:
+            return False
+        if ParentStudent.query.filter_by(
+            school_id=school_id, parent_id=p.id, student_id=payment.student_id
+        ).first():
+            return True
+        stu = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
+        return bool(stu and stu.parent_id == p.id)
+    # Teachers and all other roles are strictly denied
+    return False
+
+
+def _lookup_authorized_billing_record(reference_id: str):
+    """Look up a subscription or fee payment and enforce ownership without leaking existence."""
+    if current_user.is_superadmin:
+        sub = Subscription.query.filter_by(lipila_reference_id=reference_id).first()
+        payment = None if sub else Payment.query.filter_by(lipila_reference_id=reference_id).first()
+    else:
+        school_id = get_current_school_id(required=False)
+        if not school_id:
+            return None, None
+        sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+        payment = None if sub else Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+
+    if not _can_access_billing_record(sub, payment):
+        return None, None
+    return sub, payment
 
 
 @api.route("/billing/status/<reference_id>", methods=["GET", "POST"])
 @login_required
 def api_billing_status(reference_id):
-    school_id = get_current_school_id()
-    sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-    payment = None
-    if not sub:
-        payment = Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-
+    # Step 1: Read record and authorize caller
+    sub, payment = _lookup_authorized_billing_record(reference_id)
     if not sub and not payment:
         return jsonify({"error": "Transaction not found."}), 404
 
     client = LipilaClient()
     record = sub or payment
+    should_poll = record.status == "pending" and not client.simulator_enabled
 
-    if record.status == "pending" and not client.simulator_enabled:
+    if should_poll:
+        # Step 2: End open DB transaction BEFORE waiting on outbound Lipila HTTP request
+        db.session.rollback()
+        status_res = None
         try:
-            status_res = client.check_collection_status(reference_id)
-            if status_res["status"] in ("completed", "failed"):
-                if sub:
-                    _settle_subscription(sub, status_res["status"], status_res.get("transaction_id"), is_simulated=False)
-                else:
-                    _settle_fee_payment(payment, status_res["status"], status_res.get("transaction_id"), is_simulated=False)
+            status_res = client.check_transaction_status(reference_id)
         except LipilaError:
-            pass
+            status_res = None
+
+        if status_res is not None:
+            remote_status = status_res.get("status", "pending")
+            remote_amount = status_res.get("amount")
+            remote_currency = (status_res.get("currency") or "").strip().upper()
+
+            if remote_status in ("completed", "failed"):
+                # Steps 3-8: Start fresh transaction, re-read & re-authorize, lock row, validate, settle once
+                if db.engine.dialect.name == "sqlite":
+                    db.session.execute(db.text("BEGIN IMMEDIATE"))
+                try:
+                    sub, payment = _lookup_authorized_billing_record(reference_id)
+                    if not sub and not payment:
+                        db.session.rollback()
+                        return jsonify({"error": "Transaction not found."}), 404
+
+                    record = sub or payment
+                    expected_amount = record.amount if sub else record.amount_paid
+                    expected_currency = (record.currency or "ZMW").upper()
+
+                    if remote_status == "completed":
+                        currency_ok = (not remote_currency) or (remote_currency == expected_currency)
+                        amount_ok = amounts_match_zmw(remote_amount, expected_amount)
+                        if currency_ok and amount_ok:
+                            if sub:
+                                sub = _settle_subscription(sub, "completed", status_res.get("transaction_id"), is_simulated=False)
+                            else:
+                                payment = _settle_fee_payment(payment, "completed", status_res.get("transaction_id"), is_simulated=False)
+                        else:
+                            db.session.rollback()
+                            current_app.logger.warning(
+                                "Rejected live status settlement for ref=%s: amount_ok=%s currency_ok=%s",
+                                reference_id,
+                                amount_ok,
+                                currency_ok,
+                            )
+                    elif remote_status == "failed":
+                        if sub:
+                            sub = _settle_subscription(sub, "failed", status_res.get("transaction_id"), is_simulated=False)
+                        else:
+                            payment = _settle_fee_payment(payment, "failed", status_res.get("transaction_id"), is_simulated=False)
+                except Exception:
+                    db.session.rollback()
+                    raise
+
+        # Refresh record for final serialization
+        sub, payment = _lookup_authorized_billing_record(reference_id)
+        if not sub and not payment:
+            return jsonify({"error": "Transaction not found."}), 404
+
+    record = sub or payment
+    record_school_id = record.school_id
 
     if sub:
         return jsonify({
@@ -7153,8 +7367,8 @@ def api_billing_status(reference_id):
             "receipt_ref": None,
         })
 
-    student = Student.query.filter_by(id=payment.student_id, school_id=school_id).first()
-    term = Term.query.filter_by(id=payment.term_id, school_id=school_id).first()
+    student = Student.query.filter_by(id=payment.student_id, school_id=record_school_id).first()
+    term = Term.query.filter_by(id=payment.term_id, school_id=record_school_id).first()
     return jsonify({
         "kind": "fee",
         "reference_id": payment.lipila_reference_id,
@@ -7183,28 +7397,55 @@ def api_billing_sandbox_action(reference_id):
     if not client.simulator_enabled:
         return jsonify({"error": "Sandbox simulator is disabled."}), 403
 
-    school_id = get_current_school_id()
-    sub = Subscription.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
-    payment = None
-    if not sub:
-        payment = Payment.query.filter_by(lipila_reference_id=reference_id, school_id=school_id).first()
+    sub, payment = _lookup_authorized_billing_record(reference_id)
     if not sub and not payment:
         return jsonify({"error": "Transaction not found."}), 404
 
     data = request.get_json(silent=True) or request.form
     action = (data.get("action") or "").strip().lower()
-    sim_tx_id = f"SIM-TX-{reference_id[-10:]}"
+    if action not in ("approve", "decline"):
+        return jsonify({"error": "Invalid sandbox action. Expected 'approve' or 'decline'."}), 400
 
-    if action == "approve":
-        if sub:
-            _settle_subscription(sub, "completed", transaction_id=sim_tx_id, is_simulated=True)
+    is_sub = bool(sub)
+    target_id = (sub or payment).id
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        ModelCls = Subscription if is_sub else Payment
+        locked = (
+            db.session.query(ModelCls)
+            .filter_by(id=target_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not locked or not _can_access_billing_record(locked if is_sub else None, None if is_sub else locked):
+            db.session.rollback()
+            return jsonify({"error": "Transaction not found."}), 404
+
+        if locked.status != "pending":
+            db.session.rollback()
+            return jsonify({
+                "error": f"Sandbox action is only allowed for pending transactions (current status: {locked.status})."
+            }), 400
+
+        sim_tx_id = f"SIM-TX-{reference_id[-10:]}"
+        if action == "approve":
+            if is_sub:
+                _settle_subscription(locked, "completed", transaction_id=sim_tx_id, is_simulated=True)
+            else:
+                _settle_fee_payment(locked, "completed", transaction_id=sim_tx_id, is_simulated=True)
         else:
-            _settle_fee_payment(payment, "completed", transaction_id=sim_tx_id, is_simulated=True)
-    elif action == "decline":
-        if sub:
-            _settle_subscription(sub, "failed", transaction_id=sim_tx_id, is_simulated=True)
-        else:
-            _settle_fee_payment(payment, "failed", transaction_id=sim_tx_id, is_simulated=True)
+            if is_sub:
+                _settle_subscription(locked, "failed", transaction_id=sim_tx_id, is_simulated=True)
+            else:
+                _settle_fee_payment(locked, "failed", transaction_id=sim_tx_id, is_simulated=True)
+    except Exception:
+        db.session.rollback()
+        raise
 
     return api_billing_status(reference_id)
 
@@ -7212,24 +7453,23 @@ def api_billing_sandbox_action(reference_id):
 @api.route("/billing/receipt/<int:payment_id>", methods=["GET"])
 @login_required
 def api_billing_receipt(payment_id):
-    school_id = get_current_school_id()
-    payment = Payment.query.filter_by(id=payment_id, school_id=school_id).first_or_404()
+    if current_user.is_superadmin:
+        payment = db.session.get(Payment, payment_id)
+        if not payment:
+            return jsonify({"error": "Receipt not found."}), 404
+    else:
+        school_id = get_current_school_id(required=False)
+        if not school_id:
+            return jsonify({"error": "Unauthorized."}), 403
+        payment = Payment.query.filter_by(id=payment_id, school_id=school_id).first()
+        if not payment:
+            return jsonify({"error": "Receipt not found."}), 404
+
+    if not _can_access_billing_record(None, payment):
+        return jsonify({"error": "Unauthorized access to receipt."}), 403
 
     if payment.status not in ("completed", None):
         return jsonify({"error": "Receipt is only available after payment is confirmed."}), 403
-
-    if current_user.role == "student":
-        own = Student.query.filter_by(school_id=school_id, admission_no=current_user.username).first()
-        if (not own or own.id != payment.student_id) and current_user.student_id != payment.student_id:
-            return jsonify({"error": "Unauthorized access to receipt."}), 403
-    elif current_user.role == "parent":
-        p = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
-        if not p or not ParentStudent.query.filter_by(
-            school_id=school_id, parent_id=p.id, student_id=payment.student_id
-        ).first():
-            return jsonify({"error": "Unauthorized access to receipt."}), 403
-    elif current_user.role not in ("admin", "superadmin"):
-        return jsonify({"error": "Unauthorized."}), 403
 
     school = db.session.get(School, payment.school_id)
     student = db.session.get(Student, payment.student_id)
@@ -7257,7 +7497,7 @@ def api_billing_receipt(payment_id):
             "class_name": school_class.name if school_class else "—",
         },
         "term_name": term.name if term else "—",
-        "remaining_balance": calculate_balance(student.id, term.id, school_id) if (student and term) else 0.0,
+        "remaining_balance": calculate_balance(student.id, term.id, payment.school_id) if (student and term) else 0.0,
     })
 
 
