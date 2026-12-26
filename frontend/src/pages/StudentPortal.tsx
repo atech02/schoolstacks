@@ -304,16 +304,24 @@ export const StudentPortal: React.FC = () => {
                 title="Recent Academic Results"
                 subtitle="Approved term assessment and examination marks"
                 actions={
-                  <div className="d-flex gap-2">
+                  <div className="d-flex flex-wrap gap-2">
                     {data?.terms?.[0]?.id && (
-                      <a
-                        href={`/student/report-card/${student.id}/${data.terms[0].id}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
-                      >
-                        <i className="bi bi-file-earmark-pdf-fill me-1" /> PDF Report Card
-                      </a>
+                      <>
+                        <a
+                          href={`/student/report-card/${student.id}/${data.terms[0].id}?download=1`}
+                          className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                        >
+                          <i className="bi bi-download me-1" /> Download
+                        </a>
+                        <a
+                          href={`/student/report-card/${student.id}/${data.terms[0].id}?print=1`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                        >
+                          <i className="bi bi-printer me-1" /> Print
+                        </a>
+                      </>
                     )}
                     <Button size="sm" variant="accent" onClick={() => setActiveTab('results')}>
                       All Results
@@ -333,17 +341,20 @@ export const StudentPortal: React.FC = () => {
                       {
                         header: 'Score',
                         render: (r) => (
-                          <span className={`fw-bold ${r.marks >= 50 ? 'text-success' : 'text-danger'}`}>
+                          <span className={`fw-bold ${r.marks >= 40 ? 'text-success' : 'text-danger'}`}>
                             {r.marks}%
                           </span>
                         ),
                       },
                       {
-                        header: 'Grade',
+                        header: 'ECZ Grade',
                         render: (r) => (
-                          <Badge variant={r.marks >= 50 ? 'success' : 'danger'}>
-                            {r.grade || (r.marks >= 75 ? 'Distinction' : r.marks >= 50 ? 'Credit' : 'Fail')}
-                          </Badge>
+                          <div className="d-flex align-items-center gap-2">
+                            <Badge variant={r.marks >= 40 ? 'success' : 'danger'}>{r.grade}</Badge>
+                            {r.grade_description && (
+                              <span className="small text-muted">{r.grade_description}</span>
+                            )}
+                          </div>
                         ),
                       },
                     ]}
@@ -400,6 +411,28 @@ export const StudentPortal: React.FC = () => {
               columns={[
                 { header: 'Term', render: (b) => <span className="fw-bold">{b.term_name}</span> },
                 {
+                  header: 'Fee Categories',
+                  render: (b) =>
+                    Array.isArray(b.categories) && b.categories.length > 0 ? (
+                      <div className="d-flex flex-wrap gap-1">
+                        {b.categories.map((c: any) => (
+                          <span
+                            key={c.id || c.category}
+                            className="badge bg-light text-dark border fw-normal"
+                          >
+                            {c.category}: <strong>K{Number(c.amount || 0).toFixed(2)}</strong>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted small">No fees configured</span>
+                    ),
+                },
+                {
+                  header: 'Total Payable',
+                  render: (b) => <span className="fw-semibold">K{Number(b.total_fees || 0).toFixed(2)}</span>,
+                },
+                {
                   header: 'Balance Due (ZMW)',
                   render: (b) => (
                     <span className="fw-bold" style={{ color: b.balance > 0 ? '#DC2626' : '#059669' }}>
@@ -433,36 +466,75 @@ export const StudentPortal: React.FC = () => {
 
       {activeTab === 'fees' && (
         <div className="row g-4">
-          <div className="col-lg-5">
-            <Card title="Pay School Fees Online (ZMW)">
-              <DataTable
-                rows={feeBalances}
-                columns={[
-                  { header: 'Term', render: (b) => <span className="fw-bold">{b.term_name}</span> },
-                  { header: 'Balance', render: (b) => `K${Number(b.balance || 0).toFixed(2)}` },
-                  {
-                    header: 'Checkout',
-                    render: (b) =>
-                      b.balance > 0 ? (
-                        <Button
-                          size="sm"
-                          variant="accent"
-                          onClick={() => {
-                            setCheckoutTerm(b);
-                            setPayAmount(String(b.balance));
-                          }}
-                        >
-                          Pay Online
-                        </Button>
+          <div className="col-lg-6">
+            <Card
+              title="Term Fee Breakdown & Online Checkout (ZMW)"
+              subtitle="Itemized school fee categories and remaining balance per term"
+            >
+              {feeBalances.length === 0 ? (
+                <div className="text-muted small py-3 text-center">No academic terms configured yet.</div>
+              ) : (
+                <div className="d-flex flex-column gap-3">
+                  {feeBalances.map((b: any) => (
+                    <div key={b.term_id} className="border rounded-3 p-3 bg-light">
+                      <div className="d-flex justify-content-between align-items-center mb-2">
+                        <span className="fw-bold text-dark">{b.term_name}</span>
+                        {b.balance > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="accent"
+                            onClick={() => {
+                              setCheckoutTerm(b);
+                              setPayAmount(String(b.balance));
+                            }}
+                          >
+                            <i className="bi bi-credit-card-2-front me-1" /> Pay Online
+                          </Button>
+                        ) : (
+                          <Badge variant="success">Paid in Full</Badge>
+                        )}
+                      </div>
+
+                      {Array.isArray(b.categories) && b.categories.length > 0 ? (
+                        <div className="bg-white border rounded p-2 mb-2 small">
+                          {b.categories.map((cat: any) => (
+                            <div
+                              key={cat.id || cat.category}
+                              className="d-flex justify-content-between py-1 border-bottom"
+                            >
+                              <span>
+                                <strong>{cat.category}</strong>
+                                {cat.name && cat.name !== `${cat.category} Fee` ? ` — ${cat.name}` : ''}
+                              </span>
+                              <span className="fw-semibold">K{Number(cat.amount || 0).toFixed(2)}</span>
+                            </div>
+                          ))}
+                          <div className="d-flex justify-content-between pt-2 fw-bold text-dark">
+                            <span>Total School Fees</span>
+                            <span>K{Number(b.total_fees || 0).toFixed(2)}</span>
+                          </div>
+                          <div className="d-flex justify-content-between pt-1 text-success">
+                            <span>Completed Payments</span>
+                            <span>- K{Number(b.amount_paid || 0).toFixed(2)}</span>
+                          </div>
+                        </div>
                       ) : (
-                        <Badge variant="success">Paid</Badge>
-                      ),
-                  },
-                ]}
-              />
+                        <div className="small text-muted mb-2">No fee categories assigned for this term.</div>
+                      )}
+
+                      <div className="d-flex justify-content-between align-items-center small fw-bold">
+                        <span>Outstanding Balance</span>
+                        <span className={b.balance > 0 ? 'text-danger fs-6' : 'text-success fs-6'}>
+                          K{Number(b.balance || 0).toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </Card>
           </div>
-          <div className="col-lg-7">
+          <div className="col-lg-6">
             <Card title="My Payment History & Receipts">
               <DataTable
                 rows={payments}
@@ -623,9 +695,9 @@ export const StudentPortal: React.FC = () => {
       {activeTab === 'results' && (
         <Card
           title="Academic Results & Official Report Card"
-          subtitle="View approved marks and download official term report card"
+          subtitle="View approved marks and download or print your official term report card"
           actions={
-            <div className="d-flex align-items-center gap-2">
+            <div className="d-flex flex-wrap align-items-center gap-2">
               <select
                 className="edu-select py-1"
                 style={{ width: 'auto' }}
@@ -639,12 +711,18 @@ export const StudentPortal: React.FC = () => {
                 ))}
               </select>
               <a
-                href={`/student/report-card/${student.id}/${selectedReportTerm || feeBalances[0]?.term_id || terms[0]?.id || 1}`}
-                target="_blank"
-                rel="noreferrer"
+                href={`/student/report-card/${student.id}/${selectedReportTerm || feeBalances[0]?.term_id || terms[0]?.id || 1}?download=1`}
                 className="edu-btn edu-btn-accent edu-btn-sm text-decoration-none"
               >
-                <i className="bi bi-file-earmark-pdf-fill me-1" /> Download PDF Report Card
+                <i className="bi bi-download me-1" /> Download
+              </a>
+              <a
+                href={`/student/report-card/${student.id}/${selectedReportTerm || feeBalances[0]?.term_id || terms[0]?.id || 1}?print=1`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+              >
+                <i className="bi bi-printer me-1" /> Print
               </a>
             </div>
           }
@@ -654,8 +732,20 @@ export const StudentPortal: React.FC = () => {
             columns={[
               { header: 'Subject', render: (r) => <span className="fw-bold">{r.subject}</span> },
               { header: 'Exam', render: (r) => r.exam },
-              { header: 'Score', render: (r) => `${r.marks}%` },
-              { header: 'ECZ Grade', render: (r) => <Badge variant="mustard">{r.grade}</Badge> },
+              { header: 'Score', render: (r) => <span className="fw-bold">{r.marks}%</span> },
+              {
+                header: 'ECZ Grade',
+                render: (r) => <Badge variant={r.marks >= 40 ? 'mustard' : 'danger'}>{r.grade}</Badge>,
+              },
+              {
+                header: 'Description',
+                render: (r) => (
+                  <span className={`fw-semibold ${r.marks >= 40 ? 'text-dark' : 'text-danger'}`}>
+                    {r.grade_description || '—'}
+                  </span>
+                ),
+              },
+              { header: 'Remarks', render: (r) => r.remarks || '—' },
             ]}
           />
         </Card>
@@ -804,7 +894,7 @@ export const StudentPortal: React.FC = () => {
       )}
 
       {!loading && activeTab === 'profile' && (
-        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+        <UnifiedProfilePanel readOnly onProfileSaved={loadOverview} />
       )}
 
       {/* Fee Checkout Modal */}

@@ -24,6 +24,7 @@ import { preparePrivateFileUpload, formatFileSize } from '../utils/fileUpload';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { TeacherSubmissionsModal } from '../components/TeacherSubmissionsModal';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
+import { LibraryInventoryPanel } from '../components/LibraryInventoryPanel';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Teacher Dashboard', icon: 'bi-speedometer2', section: 'OVERVIEW' },
@@ -88,6 +89,7 @@ export const TeacherPortal: React.FC = () => {
   const [marksMap, setMarksMap] = useState<Record<number, string>>({});
   const [resRemarksMap, setResRemarksMap] = useState<Record<number, string>>({});
   const [resOverallStatus, setResOverallStatus] = useState<string>('unrecorded');
+  const [resScaleLabel, setResScaleLabel] = useState<string>('ECZ CBC (1–5)');
 
   // Timetable state
   const [timetableData, setTimetableData] = useState<any[]>([]);
@@ -215,6 +217,7 @@ export const TeacherPortal: React.FC = () => {
       );
       setResStudents(res.students || []);
       setResOverallStatus(res.overall_status || 'unrecorded');
+      setResScaleLabel(res.grading_scale_label || 'ECZ CBC (1–5)');
       const m: Record<number, string> = {};
       const rem: Record<number, string> = {};
       (res.students || []).forEach((s: any) => {
@@ -564,7 +567,15 @@ export const TeacherPortal: React.FC = () => {
     <AppLayout
       title="Teacher Portal"
       subtitle={`Specialization: ${data?.teacher?.specialization || 'General'} • Assigned Classes: ${classes.length}`}
-      navItems={TEACHER_NAV}
+      navItems={
+        user?.is_librarian || user?.has_library_access
+          ? [
+              ...TEACHER_NAV.slice(0, -1),
+              { id: 'library', label: 'Library Inventory', icon: 'bi-book-half', section: 'LIBRARY' },
+              TEACHER_NAV[TEACHER_NAV.length - 1],
+            ]
+          : TEACHER_NAV
+      }
       activeTab={activeTab}
       onSelectTab={setActiveTab}
     >
@@ -1227,7 +1238,7 @@ export const TeacherPortal: React.FC = () => {
           {resStudents.length > 0 && (
             <>
               <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-2 bg-light border rounded">
-                <div className="d-flex align-items-center gap-2">
+                <div className="d-flex flex-wrap align-items-center gap-2">
                   <span className="small fw-bold">Submission Status:</span>
                   <Badge
                     variant={
@@ -1240,6 +1251,7 @@ export const TeacherPortal: React.FC = () => {
                   >
                     {resOverallStatus.toUpperCase()}
                   </Badge>
+                  <Badge variant="blue">Scale: {resScaleLabel}</Badge>
                   {resOverallStatus === 'submitted' && (
                     <span className="small text-muted fst-italic">
                       Submitted for Administrator Approval
@@ -1273,11 +1285,11 @@ export const TeacherPortal: React.FC = () => {
                 <table className="edu-table">
                   <thead>
                     <tr>
-                      <th style={{ width: '15%' }}>Admission No</th>
-                      <th style={{ width: '25%' }}>Student Name</th>
-                      <th style={{ width: '18%' }}>Score (0 - 100%)</th>
-                      <th style={{ width: '12%' }}>Grade</th>
-                      <th style={{ width: '30%' }}>Performance Remarks</th>
+                      <th style={{ width: '13%' }}>Admission No</th>
+                      <th style={{ width: '23%' }}>Student Name</th>
+                      <th style={{ width: '16%' }}>Score (0 - 100%)</th>
+                      <th style={{ width: '20%' }}>ECZ Grade & Description</th>
+                      <th style={{ width: '28%' }}>Performance Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1300,7 +1312,12 @@ export const TeacherPortal: React.FC = () => {
                           />
                         </td>
                         <td>
-                          <Badge variant="mustard">{s.grade}</Badge>
+                          <div className="d-flex align-items-center gap-2">
+                            <Badge variant="mustard">{s.grade}</Badge>
+                            {s.grade_description && s.grade_description !== '—' && (
+                              <span className="small text-muted">{s.grade_description}</span>
+                            )}
+                          </div>
                         </td>
                         <td>
                           <input
@@ -2147,9 +2164,17 @@ export const TeacherPortal: React.FC = () => {
         />
       )}
 
+      {/* ── Physical Library Inventory Tab (Authorized Librarians Only) ── */}
+      {!loading && activeTab === 'library' && (user?.is_librarian || user?.has_library_access) && (
+        <LibraryInventoryPanel
+          schoolName={school?.name || 'SchoolStacks Library'}
+          canManageLibrarians={false}
+        />
+      )}
+
       {/* ── My Profile Tab ── */}
       {!loading && activeTab === 'profile' && (
-        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+        <UnifiedProfilePanel readOnly onProfileSaved={loadOverview} />
       )}
 
       {/* ── Submissions & Grading Modal ── */}

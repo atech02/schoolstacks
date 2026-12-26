@@ -81,6 +81,9 @@ def create_app(config_class=Config):
     from blueprints.student    import student
     from blueprints.parent     import parent
     from blueprints.api        import api
+    from blueprints.library    import library
+    from blueprints.boarding   import boarding
+    from blueprints.staff_roll_call import staff_roll_call
 
     app.register_blueprint(onboarding)
     app.register_blueprint(billing)
@@ -91,6 +94,9 @@ def create_app(config_class=Config):
     app.register_blueprint(student)
     app.register_blueprint(parent)
     app.register_blueprint(api)
+    app.register_blueprint(library)
+    app.register_blueprint(boarding)
+    app.register_blueprint(staff_roll_call)
 
     # ── React SPA static assets, root images & client-side route handler ──
     react_dist_dir = os.path.join(app.root_path, "frontend", "dist")

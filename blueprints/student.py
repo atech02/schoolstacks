@@ -22,6 +22,7 @@ from models import (
     Parent,
     ParentStudent,
     Result,
+    ReportCardRemark,
     Attendance,
     Material,
     Assignment,
@@ -40,6 +41,12 @@ from utils import (
     get_current_school_id,
     calculate_balance,
     calculate_grade,
+    calculate_overall_performance,
+    evaluate_grade,
+    get_grading_scale_legend,
+    resolve_grading_scale,
+    safe_weasyprint_url_fetcher,
+    sanitize_school_logo_url_for_display,
     allowed_file,
 )
 
@@ -213,12 +220,19 @@ def materials():
     return render_template("student/materials.html", materials=all_materials)
 
 
-# ── Report Card PDF ────────────────────────────────────────────────────────────
+# ── Report Card PDF / Printable HTML ───────────────────────────────────────────
 @student.route("/report-card/<int:student_id>/<int:term_id>")
 @login_required
 def report_card_pdf(student_id, term_id):
-    school_id = get_current_school_id()
-    s = Student.query.filter_by(id=student_id, school_id=school_id).first_or_404()
+    if current_user.role == "superadmin" and not current_user.school_id:
+        s = db.session.get(Student, student_id)
+        if not s:
+            abort(404)
+        school_id = s.school_id
+    else:
+        school_id = get_current_school_id()
+        s = Student.query.filter_by(id=student_id, school_id=school_id).first_or_404()
+
     term = Term.query.filter_by(id=term_id, school_id=school_id).first_or_404()
 
     # Strict ownership checks for student & parent roles
@@ -250,26 +264,68 @@ def report_card_pdf(student_id, term_id):
             Exam.term_id == term.id,
             (Result.status.in_(["published", "approved"]) | Result.status.is_(None)),
         )
+        .order_by(Result.subject_id.asc(), Result.id.asc())
         .all()
     )
 
-    report      = []
-    total_marks = 0.0
+    school = s.school
+    school_class = s.school_class
+    first_exam = results[0].exam if results else None
+    active_scale = resolve_grading_scale(
+        exam=first_exam,
+        school_class=(first_exam.school_class if first_exam and first_exam.school_class else school_class),
+        school=school,
+        school_id=school_id,
+    )
 
+    report = []
+    score_values = []
+    subject_entries = []
     for r in results:
-        grade = calculate_grade(r.marks)
+        row_cls = (r.exam.school_class if r.exam and r.exam.school_class else school_class)
+        row_scale = resolve_grading_scale(
+            exam=r.exam,
+            school_class=row_cls,
+            school=school,
+            school_id=school_id,
+        )
+        g_info = evaluate_grade(r.marks, scale=row_scale)
+        subj_name = r.subject.name if r.subject else "—"
+        subj_code = (r.subject.code or "") if r.subject else ""
         report.append({
-            "subject": r.subject.name if r.subject else "—",
-            "marks":   r.marks,
-            "grade":   grade,
+            "subject": subj_name,
+            "exam_name": r.exam.name if r.exam else "Term Exam",
+            "marks": round(float(r.marks), 2),
+            "grade": g_info["grade"],
+            "grade_description": g_info["description"],
+            "remarks": (r.remarks or "").strip(),
         })
-        total_marks += r.marks
+        score_values.append(r.marks)
+        subject_entries.append({
+            "subject_id": r.subject_id,
+            "subject_name": subj_name,
+            "subject_code": subj_code,
+            "exam_id": r.exam_id,
+            "marks": r.marks,
+        })
 
-    average     = 0.0
-    final_grade = "N/A"
-    if results:
-        average     = total_marks / len(results)
-        final_grade = calculate_grade(average)
+    overall = calculate_overall_performance(score_values, scale=active_scale, subject_entries=subject_entries)
+    scale_legend = get_grading_scale_legend(active_scale)
+    safe_logo_url = sanitize_school_logo_url_for_display(school.logo_url if school else None)
+
+    # Academic year resolution
+    academic_year_label = (
+        (term.academic_year.year if term.academic_year else None)
+        or (school_class.academic_year if school_class and school_class.academic_year else None)
+        or (str(term.start_date.year) if term.start_date else str(datetime.date.today().year))
+    )
+
+    # Custom administrator / class teacher report-card remarks (if saved)
+    saved_remark = ReportCardRemark.query.filter_by(
+        school_id=school_id, student_id=s.id, term_id=term.id
+    ).first()
+    class_teacher_remark = (saved_remark.class_teacher_remark or "").strip() if saved_remark else ""
+    headteacher_remark = (saved_remark.headteacher_remark or "").strip() if saved_remark else ""
 
     # Attendance statistics
     att_records = Attendance.query.filter_by(school_id=school_id, student_id=s.id).all()
@@ -278,7 +334,7 @@ def report_card_pdf(student_id, term_id):
     total_days = len(att_records)
     attendance_rate = round((days_present / total_days) * 100, 1) if total_days > 0 else 100.0
 
-    # Class rank calculation based exclusively on published marks
+    # Class rank calculation based exclusively on published/approved marks
     class_students = Student.query.filter_by(school_id=school_id, class_id=s.class_id).all()
     student_totals = {}
     for cs in class_students:
@@ -297,34 +353,63 @@ def report_card_pdf(student_id, term_id):
     sorted_ranks = sorted(student_totals.items(), key=lambda x: x[1], reverse=True)
     class_rank = next((idx + 1 for idx, (sid, _) in enumerate(sorted_ranks) if sid == s.id), 1)
 
+    download_mode = request.args.get("download", "").strip().lower() in ("1", "true", "yes")
+    print_mode = request.args.get("print", "").strip().lower() in ("1", "true", "yes")
+    safe_adm = secure_filename(s.admission_no or f"student_{s.id}") or f"student_{s.id}"
+    safe_term = secure_filename(term.name or f"term_{term.id}") or f"term_{term.id}"
+
     html = render_template(
         "student/report_card_pdf.html",
         student=s,
-        school=s.school,
+        school=school,
+        safe_logo_url=safe_logo_url,
         term=term,
+        academic_year=academic_year_label,
         report=report,
-        total=round(total_marks, 2),
-        average=round(average, 2),
-        final_grade=final_grade,
+        total=overall["total_marks"],
+        average=overall["average"],
+        final_grade=overall["final_grade"],
+        final_grade_description=overall["final_grade_description"],
+        verdict=overall["verdict"],
+        grading_scale=overall["scale"],
+        grading_scale_label=overall["scale_label"],
+        grading_scale_note=overall["scale_note"],
+        best_six_points=overall["best_six_points"],
+        best_six_label=overall["best_six_label"],
+        qualification=overall["qualification"],
+        scale_legend=scale_legend,
+        class_teacher_remark=class_teacher_remark,
+        headteacher_remark=headteacher_remark,
         days_present=days_present,
         days_absent=days_absent,
         total_days=total_days,
         attendance_rate=attendance_rate,
         class_rank=class_rank,
-        class_size=len(class_students),
+        class_size=max(len(class_students), 1),
+        print_mode=print_mode,
         now=utc_now(),
     )
 
+    if print_mode:
+        response = make_response(html, 200)
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        return response
+
     try:
         from weasyprint import HTML
-        pdf = HTML(string=html).write_pdf()
+        pdf = HTML(string=html, url_fetcher=safe_weasyprint_url_fetcher).write_pdf()
         response = make_response(pdf)
         response.headers["Content-Type"] = "application/pdf"
-        response.headers["Content-Disposition"] = f"inline; filename=report_card_{s.admission_no}.pdf"
+        disposition = "attachment" if download_mode else "inline"
+        response.headers["Content-Disposition"] = f"{disposition}; filename=report_card_{safe_adm}_{safe_term}.pdf"
         return response
     except Exception:
-        # Fallback to printable HTML report card when GTK/WeasyPrint system libs are absent
-        return make_response(html, 200)
+        # Fallback to standalone printable HTML report card when GTK/WeasyPrint system libs are absent
+        response = make_response(html, 200)
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        if download_mode:
+            response.headers["Content-Disposition"] = f"attachment; filename=report_card_{safe_adm}_{safe_term}.html"
+        return response
 
 
 # ── Notifications ──────────────────────────────────────────────────────────────

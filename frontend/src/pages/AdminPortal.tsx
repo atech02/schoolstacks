@@ -26,19 +26,25 @@ import {
 import { ProfilePictureUploader, UserAvatar } from '../components/ProfileAvatar';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
+import { LibraryInventoryPanel } from '../components/LibraryInventoryPanel';
+import { BoardingAccommodationPanel } from '../components/BoardingAccommodationPanel';
+import { StaffRollCallPanel } from '../components/StaffRollCallPanel';
 
 const ADMIN_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard & Analytics', icon: 'bi-grid-1x2-fill', section: 'CORE MANAGEMENT' },
   { id: 'students', label: 'Students', icon: 'bi-mortarboard-fill', section: 'CORE MANAGEMENT' },
   { id: 'teachers', label: 'Teachers', icon: 'bi-person-badge-fill', section: 'CORE MANAGEMENT' },
+  { id: 'staff-roll-call', label: 'Staff Roll Call', icon: 'bi-clipboard2-check-fill', section: 'CORE MANAGEMENT' },
   { id: 'class-teachers', label: 'Class Teacher Allocation', icon: 'bi-person-check-fill', section: 'CORE MANAGEMENT' },
   { id: 'parents', label: 'Parents', icon: 'bi-people-fill', section: 'CORE MANAGEMENT' },
+  { id: 'boarding', label: 'Boarding Accommodation', icon: 'bi-houses-fill', section: 'CORE MANAGEMENT' },
   { id: 'academics', label: 'Classes, Subjects & Terms', icon: 'bi-layers-fill', section: 'ACADEMIC ENGINE' },
   { id: 'attendance', label: 'Attendance', icon: 'bi-calendar2-check-fill', section: 'ACADEMIC ENGINE' },
   { id: 'approvals', label: 'Results & Approvals', icon: 'bi-check2-circle', section: 'ACADEMIC ENGINE' },
   { id: 'report-cards', label: 'Report Cards', icon: 'bi-file-earmark-pdf-fill', section: 'ACADEMIC ENGINE' },
   { id: 'timetable', label: 'Timetable', icon: 'bi-calendar3-week', section: 'ACADEMIC ENGINE' },
   { id: 'calendar', label: 'Academic Calendar', icon: 'bi-calendar3', section: 'ACADEMIC ENGINE' },
+  { id: 'library', label: 'Library Inventory', icon: 'bi-book-half', section: 'ACADEMIC ENGINE' },
   { id: 'sms', label: 'SMS & Parent Communication', icon: 'bi-chat-dots-fill', section: 'COMMUNICATION & FINANCE' },
   { id: 'fees', label: 'Fees & Online Payments', icon: 'bi-cash-coin', section: 'COMMUNICATION & FINANCE' },
   { id: 'announcements', label: 'Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION & FINANCE' },
@@ -175,6 +181,7 @@ export const AdminPortal: React.FC = () => {
     grade_level: '',
     academic_year: new Date().getFullYear().toString(),
     class_teacher_id: '',
+    grading_scale: '',
   });
   const [classToEdit, setClassToEdit] = useState<any | null>(null);
   const [classToDelete, setClassToDelete] = useState<any | null>(null);
@@ -199,6 +206,7 @@ export const AdminPortal: React.FC = () => {
     end_time: '11:00',
     venue: '',
     exam_type: 'Main',
+    grading_scale: '',
   });
   const [examToEdit, setExamToEdit] = useState<any | null>(null);
   const [examToDelete, setExamToDelete] = useState<any | null>(null);
@@ -239,7 +247,9 @@ export const AdminPortal: React.FC = () => {
     amount: string;
     name: string;
     category: string;
+    custom_category: string;
     due_date: string;
+    update_existing: boolean;
   }>({
     scope: 'all',
     grade_level: '',
@@ -249,8 +259,11 @@ export const AdminPortal: React.FC = () => {
     amount: '',
     name: 'Tuition Fee',
     category: 'Tuition',
+    custom_category: '',
     due_date: '',
+    update_existing: false,
   });
+  const [feeToEdit, setFeeToEdit] = useState<any | null>(null);
   const [manualPayForm, setManualPayForm] = useState({
     term_id: '',
     amount: '',
@@ -333,6 +346,8 @@ export const AdminPortal: React.FC = () => {
   const [rcTermId, setRcTermId] = useState('');
   const [rcData, setRcData] = useState<any | null>(null);
   const [rcLoading, setRcLoading] = useState(false);
+  const [rcEditModal, setRcEditModal] = useState<any | null>(null);
+  const [rcEditSaving, setRcEditSaving] = useState(false);
 
   // ── School Settings Tab State ──
   const [settingsForm, setSettingsForm] = useState({
@@ -341,7 +356,17 @@ export const AdminPortal: React.FC = () => {
     address: '',
     logo_url: '',
     currency: 'ZMW',
+    grading_scale: 'ECZ_CBC',
+    boarding_enabled: false,
   });
+  const [boardingEnabled, setBoardingEnabled] = useState<boolean | null>(null);
+  const isBoardingEnabled = boardingEnabled !== null ? boardingEnabled : Boolean(school?.boarding_enabled);
+
+  useEffect(() => {
+    if (!isBoardingEnabled && activeTab === 'boarding') {
+      setActiveTab('settings');
+    }
+  }, [isBoardingEnabled, activeTab]);
   const [settingsLoading, setSettingsLoading] = useState(false);
 
   const loadOverview = useCallback(async () => {
@@ -577,7 +602,10 @@ export const AdminPortal: React.FC = () => {
         address: res.address || '',
         logo_url: res.logo_url || '',
         currency: res.currency || 'ZMW',
+        grading_scale: res.grading_scale || 'ECZ_CBC',
+        boarding_enabled: Boolean(res.boarding_enabled),
       });
+      setBoardingEnabled(Boolean(res.boarding_enabled));
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -633,7 +661,7 @@ export const AdminPortal: React.FC = () => {
     <AppLayout
       title="School Administration"
       subtitle="Manage students, staff, academics, timetables, and school fee collections"
-      navItems={ADMIN_NAV}
+      navItems={ADMIN_NAV.filter((item) => item.id !== 'boarding' || isBoardingEnabled)}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       actions={
@@ -1493,6 +1521,7 @@ export const AdminPortal: React.FC = () => {
                       grade_level: '',
                       academic_year: new Date().getFullYear().toString(),
                       class_teacher_id: '',
+                      grading_scale: '',
                     })
                   );
                 }}
@@ -1532,7 +1561,19 @@ export const AdminPortal: React.FC = () => {
                       ))}
                   </select>
                 </div>
-                <div className="col-12 text-end">
+                <div className="col-sm-8">
+                  <select
+                    className="edu-select"
+                    value={classForm.grading_scale}
+                    onChange={(e) => setClassForm({ ...classForm, grading_scale: e.target.value })}
+                    title="Optional class-specific ECZ grading scale override"
+                  >
+                    <option value="">Grading Scale: Inherit School Default</option>
+                    <option value="ECZ_CBC">Override: ECZ CBC (1–5: Outstanding to Unsatisfactory)</option>
+                    <option value="ECZ_GCE">Override: ECZ GCE (1–9: Upper Distinction to Fail / Unsatisfactory)</option>
+                  </select>
+                </div>
+                <div className="col-sm-4 text-end">
                   <Button type="submit" variant="primary" size="sm" icon="bi-plus-circle">
                     Add Class
                   </Button>
@@ -1545,6 +1586,16 @@ export const AdminPortal: React.FC = () => {
                   { header: 'Class', render: (c) => <span className="fw-bold">{c.name}</span> },
                   { header: 'Enrolled', render: (c) => `${c.student_count} / ${c.capacity}` },
                   { header: 'Teacher', render: (c) => c.class_teacher_name || '—' },
+                  {
+                    header: 'ECZ Scale',
+                    render: (c) => (
+                      <Badge variant={c.grading_scale ? 'mustard' : 'blue'}>
+                        {c.grading_scale
+                          ? `${c.grading_scale === 'ECZ_GCE' ? 'GCE (1–9)' : 'CBC (1–5)'} Override`
+                          : `Default (${c.effective_grading_scale === 'ECZ_GCE' ? 'GCE 1–9' : 'CBC 1–5'})`}
+                      </Badge>
+                    ),
+                  },
                   {
                     header: 'Actions',
                     render: (c) => (
@@ -1781,6 +1832,7 @@ export const AdminPortal: React.FC = () => {
                       end_time: '11:00',
                       venue: '',
                       exam_type: 'Main',
+                      grading_scale: '',
                     })
                   );
                 }}
@@ -1857,7 +1909,19 @@ export const AdminPortal: React.FC = () => {
                     placeholder="Same as start date if 1-day"
                   />
                 </div>
-                <div className="col-12 text-end">
+                <div className="col-sm-8">
+                  <label className="edu-label small mb-1">ECZ Grading Scale (Pinned on Creation)</label>
+                  <select
+                    className="edu-select"
+                    value={examForm.grading_scale}
+                    onChange={(e) => setExamForm({ ...examForm, grading_scale: e.target.value })}
+                  >
+                    <option value="">Auto-Pin Effective Class / School Default</option>
+                    <option value="ECZ_CBC">Pin ECZ CBC (1–5: Outstanding to Unsatisfactory)</option>
+                    <option value="ECZ_GCE">Pin ECZ GCE (1–9: Upper Distinction to Fail / Unsatisfactory)</option>
+                  </select>
+                </div>
+                <div className="col-sm-4 d-flex align-items-end justify-content-end">
                   <Button type="submit" variant="primary" size="sm" icon="bi-plus-circle">
                     Schedule Exam Period
                   </Button>
@@ -1901,6 +1965,18 @@ export const AdminPortal: React.FC = () => {
                         )}
                       </div>
                     ),
+                  },
+                  {
+                    header: 'ECZ Scale',
+                    render: (ex) => {
+                      const eff = ex.effective_grading_scale || ex.grading_scale || 'ECZ_CBC';
+                      const shortLbl = eff === 'ECZ_GCE' ? 'GCE (1–9)' : 'CBC (1–5)';
+                      return (
+                        <Badge variant={ex.grading_scale_pinned ? 'blue' : 'mustard'}>
+                          {ex.grading_scale_pinned ? `Pinned: ${shortLbl}` : `Legacy: ${shortLbl}`}
+                        </Badge>
+                      );
+                    },
                   },
                   {
                     header: 'Status',
@@ -1958,18 +2034,31 @@ export const AdminPortal: React.FC = () => {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleAction('/api/admin/fees', feeForm, () =>
-                    setFeeForm({
-                      scope: 'all',
-                      grade_level: '',
-                      class_id: '',
-                      class_ids: [],
-                      term_id: '',
-                      amount: '',
-                      name: 'Tuition Fee',
-                      category: 'Tuition',
-                      due_date: '',
-                    })
+                  const effectiveCat =
+                    feeForm.category === 'Custom'
+                      ? (feeForm.custom_category || '').trim() || 'Other'
+                      : feeForm.category;
+                  handleAction(
+                    '/api/admin/fees',
+                    {
+                      ...feeForm,
+                      category: effectiveCat,
+                      name: feeForm.name || `${effectiveCat} Fee`,
+                    },
+                    () =>
+                      setFeeForm({
+                        scope: feeForm.scope,
+                        grade_level: feeForm.grade_level,
+                        class_id: feeForm.class_id,
+                        class_ids: feeForm.class_ids,
+                        term_id: feeForm.term_id,
+                        amount: '',
+                        name: 'Tuition Fee',
+                        category: 'Tuition',
+                        custom_category: '',
+                        due_date: '',
+                        update_existing: false,
+                      })
                   );
                 }}
               >
@@ -2095,15 +2184,25 @@ export const AdminPortal: React.FC = () => {
                       <select
                         className="edu-select"
                         value={feeForm.category}
-                        onChange={(e) => setFeeForm({ ...feeForm, category: e.target.value })}
+                        onChange={(e) => {
+                          const cat = e.target.value;
+                          setFeeForm({
+                            ...feeForm,
+                            category: cat,
+                            name: cat === 'Custom' ? '' : `${cat} Fee`,
+                          });
+                        }}
                       >
                         <option value="Tuition">Tuition</option>
+                        <option value="Accommodation">Accommodation</option>
+                        <option value="Sports">Sports</option>
+                        <option value="Activities">Activities</option>
+                        <option value="Examination">Examination</option>
                         <option value="Boarding">Boarding</option>
                         <option value="Uniform">Uniform</option>
-                        <option value="Examination">Examination</option>
                         <option value="PTA">PTA / Development</option>
-                        <option value="Activities">Activities / Sports</option>
-                        <option value="Other">Other Fee</option>
+                        <option value="Other">Other</option>
+                        <option value="Custom">Custom Category...</option>
                       </select>
                     </FormField>
                   </div>
@@ -2125,6 +2224,25 @@ export const AdminPortal: React.FC = () => {
                     </FormField>
                   </div>
                 </div>
+
+                {feeForm.category === 'Custom' && (
+                  <FormField label="Custom School-Approved Category Name">
+                    <input
+                      className="edu-input"
+                      placeholder="e.g. Science Lab, Transport, Library"
+                      maxLength={50}
+                      value={feeForm.custom_category}
+                      onChange={(e) =>
+                        setFeeForm({
+                          ...feeForm,
+                          custom_category: e.target.value,
+                          name: e.target.value ? `${e.target.value} Fee` : '',
+                        })
+                      }
+                      required
+                    />
+                  </FormField>
+                )}
 
                 <div className="row g-2 mb-2">
                   <div className="col-md-6">
@@ -2152,19 +2270,32 @@ export const AdminPortal: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="form-check mb-2">
+                  <input
+                    className="form-check-input"
+                    type="checkbox"
+                    id="fee_update_existing"
+                    checked={feeForm.update_existing}
+                    onChange={(e) => setFeeForm({ ...feeForm, update_existing: e.target.checked })}
+                  />
+                  <label className="form-check-label small text-muted" htmlFor="fee_update_existing">
+                    Update existing amount if this category is already configured for target class/term
+                  </label>
+                </div>
+
                 <Button type="submit" variant="accent" className="w-100 mt-2" icon="bi-check2-circle">
-                  Save Fee Structure
+                  Save Fee Category
                 </Button>
               </form>
 
               <hr className="my-4" />
               <div className="d-flex justify-content-between align-items-center mb-2">
-                <h6 className="fw-bold m-0">Active Fee Structures</h6>
+                <h6 className="fw-bold m-0">Active Fee Categories</h6>
                 <span className="badge bg-secondary-subtle text-dark border">{fees.length} active</span>
               </div>
               <DataTable
                 rows={fees}
-                pageSize={6}
+                pageSize={8}
                 columns={[
                   { header: 'Class', render: (f) => <span className="fw-bold">{f.class_name}</span> },
                   {
@@ -2182,8 +2313,67 @@ export const AdminPortal: React.FC = () => {
                       <span className="fw-bold text-success">K{Number(f.amount || 0).toFixed(2)}</span>
                     ),
                   },
+                  {
+                    header: 'Actions',
+                    render: (f) => (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon="bi-pencil-square"
+                        onClick={() =>
+                          setFeeToEdit({
+                            id: f.id,
+                            class_name: f.class_name,
+                            term_name: f.term_name,
+                            category: f.category || 'Tuition',
+                            name: f.name || `${f.category || 'Tuition'} Fee`,
+                            amount: String(f.amount ?? ''),
+                            due_date: f.due_date || '',
+                            description: f.description || '',
+                          })
+                        }
+                      >
+                        Edit
+                      </Button>
+                    ),
+                  },
                 ]}
               />
+
+              {fees.length > 0 && (
+                <div className="mt-3 p-3 rounded-3 border bg-light small">
+                  <div className="fw-bold text-dark mb-2">Total School Fees by Class & Term</div>
+                  {Object.values(
+                    fees.reduce((acc: Record<string, any>, f: any) => {
+                      const key = `${f.class_id}_${f.term_id}`;
+                      if (!acc[key]) {
+                        acc[key] = {
+                          key,
+                          class_name: f.class_name,
+                          term_name: f.term_name,
+                          total: 0,
+                          items: [] as string[],
+                        };
+                      }
+                      acc[key].total += Number(f.amount || 0);
+                      acc[key].items.push(`${f.category || 'Tuition'}: K${Number(f.amount || 0).toFixed(2)}`);
+                      return acc;
+                    }, {})
+                  ).map((grp: any) => (
+                    <div key={grp.key} className="py-1 border-bottom d-flex justify-content-between align-items-start gap-2">
+                      <div>
+                        <div className="fw-semibold text-dark">
+                          {grp.class_name} &bull; {grp.term_name}
+                        </div>
+                        <div className="text-muted" style={{ fontSize: '0.74rem' }}>
+                          {grp.items.join(' + ')}
+                        </div>
+                      </div>
+                      <span className="fw-bold text-primary text-nowrap">K{grp.total.toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </Card>
           </div>
 
@@ -2975,11 +3165,16 @@ export const AdminPortal: React.FC = () => {
                   ),
                 },
                 {
-                  header: 'Grade',
+                  header: 'ECZ Grade',
                   render: (r) => (
-                    <Badge variant={r.marks >= 75 ? 'success' : r.marks >= 50 ? 'blue' : 'danger'}>
-                      {r.grade}
-                    </Badge>
+                    <div className="d-flex align-items-center gap-1">
+                      <Badge variant={r.marks >= 70 ? 'success' : r.marks >= 40 ? 'blue' : 'danger'}>
+                        {r.grade}
+                      </Badge>
+                      {r.grade_description && (
+                        <span className="small text-muted">{r.grade_description}</span>
+                      )}
+                    </div>
                   ),
                 },
                 {
@@ -3003,7 +3198,12 @@ export const AdminPortal: React.FC = () => {
       {activeTab === 'report-cards' && (
         <Card
           title="Student Report Cards & Academic Standings"
-          subtitle="Generate, review, and download official academic report cards as PDF"
+          subtitle="Edit, download, and print official ECZ academic report cards"
+          actions={
+            rcData?.grading_scale_label ? (
+              <Badge variant="blue">Active Scale: {rcData.grading_scale_label}</Badge>
+            ) : undefined
+          }
         >
           <div className="row g-3 mb-4">
             <div className="col-md-5">
@@ -3063,17 +3263,22 @@ export const AdminPortal: React.FC = () => {
                 {
                   header: 'Term Average',
                   render: (s) => (
-                    <span className={`fw-bold ${s.average >= 50 ? 'text-success' : 'text-danger'}`}>
-                      {s.average > 0 ? `${s.average}%` : 'No Marks'}
+                    <span className={`fw-bold ${s.average >= 40 ? 'text-success' : 'text-danger'}`}>
+                      {s.subject_count > 0 || s.average > 0 ? `${s.average}%` : 'No Marks'}
                     </span>
                   ),
                 },
                 {
-                  header: 'Final Grade',
+                  header: 'Overall Grade',
                   render: (s) => (
-                    <Badge variant={s.average >= 75 ? 'success' : s.average >= 50 ? 'blue' : 'danger'}>
-                      {s.final_grade}
-                    </Badge>
+                    <div className="d-flex align-items-center gap-2">
+                      <Badge variant={s.average >= 70 ? 'success' : s.average >= 40 ? 'blue' : 'danger'}>
+                        {s.final_grade}
+                      </Badge>
+                      {s.final_grade_description && s.final_grade !== '—' && (
+                        <span className="small text-muted">{s.final_grade_description}</span>
+                      )}
+                    </div>
                   ),
                 },
                 {
@@ -3085,17 +3290,68 @@ export const AdminPortal: React.FC = () => {
                   ),
                 },
                 {
-                  header: 'Official Report',
-                  render: (s) => (
-                    <a
-                      href={s.pdf_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
-                    >
-                      <i className="bi bi-file-earmark-pdf-fill me-1" /> Download PDF
-                    </a>
-                  ),
+                  header: 'Report Card Actions',
+                  render: (s) => {
+                    const effectiveTermId = rcTermId || rcData?.term_id;
+                    const dlUrl = s.download_url || `/student/report-card/${s.id}/${effectiveTermId}?download=1`;
+                    const prUrl = s.print_url || `/student/report-card/${s.id}/${effectiveTermId}?print=1`;
+                    return (
+                      <div className="d-flex flex-wrap gap-1">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon="bi-pencil-square"
+                          onClick={async () => {
+                            try {
+                              const detail = await apiFetch(
+                                `/api/report-cards/${s.id}/${effectiveTermId}?include_drafts=1`
+                              );
+                              setRcEditModal({
+                                studentId: s.id,
+                                termId: effectiveTermId,
+                                studentName: detail.student?.full_name || s.name,
+                                admissionNo: detail.student?.admission_no || s.admission_no,
+                                className: detail.student?.class_name || '',
+                                termName: detail.term?.name || '',
+                                gradingScaleLabel: detail.grading_scale_label || 'ECZ CBC (1–5)',
+                                subjects: (detail.subjects || []).map((row: any) => ({
+                                  ...row,
+                                  marks: String(row.marks ?? ''),
+                                  remarks: row.remarks || '',
+                                })),
+                                availableSubjects: detail.available_subjects || [],
+                                termExams: detail.term_exams || [],
+                                newSubjectId: '',
+                                newExamId: detail.term_exams?.[0]?.id ? String(detail.term_exams[0].id) : '',
+                                newMarks: '',
+                                newRemarks: '',
+                                classTeacherRemark: detail.class_teacher_remark || '',
+                                headteacherRemark: detail.headteacher_remark || '',
+                              });
+                            } catch (err: any) {
+                              setError(err?.message || 'Unable to load report card details for editing.');
+                            }
+                          }}
+                        >
+                          Edit
+                        </Button>
+                        <a
+                          href={dlUrl}
+                          className="edu-btn edu-btn-primary edu-btn-sm text-decoration-none"
+                        >
+                          <i className="bi bi-download me-1" /> Download
+                        </a>
+                        <a
+                          href={prUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                        >
+                          <i className="bi bi-printer me-1" /> Print
+                        </a>
+                      </div>
+                    );
+                  },
                 },
               ]}
             />
@@ -3117,7 +3373,10 @@ export const AdminPortal: React.FC = () => {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                handleAction('/api/admin/settings', settingsForm, () => loadSettings());
+                handleAction('/api/admin/settings', settingsForm, () => {
+                  setBoardingEnabled(Boolean(settingsForm.boarding_enabled));
+                  loadSettings();
+                });
               }}
             >
               <div className="row g-3">
@@ -3151,7 +3410,7 @@ export const AdminPortal: React.FC = () => {
                     />
                   </FormField>
                 </div>
-                <div className="col-md-8">
+                <div className="col-md-6">
                   <FormField label="School Logo URL">
                     <input
                       className="edu-input"
@@ -3161,7 +3420,7 @@ export const AdminPortal: React.FC = () => {
                     />
                   </FormField>
                 </div>
-                <div className="col-md-4">
+                <div className="col-md-3">
                   <FormField label="Operating Currency">
                     <select
                       className="edu-select"
@@ -3176,6 +3435,51 @@ export const AdminPortal: React.FC = () => {
                       <option value="ZAR">ZAR - South African Rand</option>
                     </select>
                   </FormField>
+                </div>
+                <div className="col-md-3">
+                  <FormField label="Default School ECZ Grading Scale">
+                    <select
+                      className="edu-select"
+                      value={settingsForm.grading_scale}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, grading_scale: e.target.value })
+                      }
+                    >
+                      <option value="ECZ_CBC">ECZ CBC (1–5: Outstanding to Unsatisfactory)</option>
+                      <option value="ECZ_GCE">ECZ GCE (1–9: Upper Distinction to Fail / Unsatisfactory)</option>
+                    </select>
+                    <div className="form-text small text-muted mt-1">
+                      Applies to new exams without a class/exam override. Existing pinned exams retain their original scale.
+                    </div>
+                  </FormField>
+                </div>
+                <div className="col-md-12">
+                  <div className="border rounded-3 p-3 bg-light d-flex align-items-center justify-content-between flex-wrap gap-2">
+                    <div>
+                      <div className="fw-semibold small" style={{ color: '#002583' }}>
+                        <i className="bi bi-houses-fill me-2" />
+                        Boarding Accommodation Module
+                      </div>
+                      <div className="small text-muted">
+                        Enable boarding houses, dormitory rooms, bed allocations, and transfers. Day schools can leave this disabled. Disabling never deletes historical boarding records.
+                      </div>
+                    </div>
+                    <div className="form-check form-switch m-0">
+                      <input
+                        className="form-check-input"
+                        type="checkbox"
+                        role="switch"
+                        id="schoolBoardingToggle"
+                        checked={Boolean(settingsForm.boarding_enabled)}
+                        onChange={(e) =>
+                          setSettingsForm({ ...settingsForm, boarding_enabled: e.target.checked })
+                        }
+                      />
+                      <label className="form-check-label small fw-semibold" htmlFor="schoolBoardingToggle">
+                        {settingsForm.boarding_enabled ? 'Enabled' : 'Disabled'}
+                      </label>
+                    </div>
+                  </div>
                 </div>
               </div>
               <div className="d-flex justify-content-end mt-4">
@@ -3962,6 +4266,26 @@ export const AdminPortal: React.FC = () => {
         <AcademicCalendarPanel
           title="School Academic Calendar & Reminders"
           subtitle="Manage school events, holidays, term dates, exams, and assignment deadlines"
+        />
+      )}
+
+      {activeTab === 'library' && (
+        <LibraryInventoryPanel
+          schoolName={school?.name || data?.school?.name || 'SchoolStacks Library'}
+          canManageLibrarians={true}
+        />
+      )}
+
+      {activeTab === 'boarding' && isBoardingEnabled && (
+        <BoardingAccommodationPanel
+          schoolName={school?.name || data?.school?.name || 'SchoolStacks'}
+          students={data?.students || []}
+        />
+      )}
+
+      {activeTab === 'staff-roll-call' && (
+        <StaffRollCallPanel
+          schoolName={school?.name || data?.school?.name || 'SchoolStacks'}
         />
       )}
 
@@ -5191,6 +5515,19 @@ export const AdminPortal: React.FC = () => {
                   ))}
               </select>
             </FormField>
+            <FormField label="ECZ Grading Scale Override">
+              <select
+                className="edu-select"
+                value={classToEdit.grading_scale || ''}
+                onChange={(e) =>
+                  setClassToEdit({ ...classToEdit, grading_scale: e.target.value })
+                }
+              >
+                <option value="">-- Inherit School Default --</option>
+                <option value="ECZ_CBC">ECZ CBC (1–5: Outstanding to Unsatisfactory)</option>
+                <option value="ECZ_GCE">ECZ GCE (1–9: Upper Distinction to Fail / Unsatisfactory)</option>
+              </select>
+            </FormField>
             <div className="d-flex justify-content-end gap-2 mt-3">
               <Button type="button" variant="outline" onClick={() => setClassToEdit(null)}>
                 Cancel
@@ -5526,7 +5863,7 @@ export const AdminPortal: React.FC = () => {
             </div>
 
             <div className="row g-2">
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="Venue / Hall">
                   <input
                     className="edu-input"
@@ -5536,7 +5873,7 @@ export const AdminPortal: React.FC = () => {
                   />
                 </FormField>
               </div>
-              <div className="col-sm-6">
+              <div className="col-sm-4">
                 <FormField label="Exam Status">
                   <select
                     className="edu-select"
@@ -5546,6 +5883,18 @@ export const AdminPortal: React.FC = () => {
                     <option value="scheduled">Scheduled</option>
                     <option value="completed">Completed</option>
                     <option value="cancelled">Cancelled</option>
+                  </select>
+                </FormField>
+              </div>
+              <div className="col-sm-4">
+                <FormField label="Pinned ECZ Grading Scale">
+                  <select
+                    className="edu-select"
+                    value={examToEdit.grading_scale || examToEdit.effective_grading_scale || 'ECZ_CBC'}
+                    onChange={(e) => setExamToEdit({ ...examToEdit, grading_scale: e.target.value })}
+                  >
+                    <option value="ECZ_CBC">ECZ CBC (1–5)</option>
+                    <option value="ECZ_GCE">ECZ GCE (1–9)</option>
                   </select>
                 </FormField>
               </div>
@@ -6873,6 +7222,314 @@ export const AdminPortal: React.FC = () => {
               </form>
             </div>
           </div>
+        </Modal>
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════════
+          EDIT FEE CATEGORY MODAL
+         ══════════════════════════════════════════════════════════════════ */}
+      {feeToEdit && (
+        <Modal
+          open={Boolean(feeToEdit)}
+          title={`Edit Fee Category — ${feeToEdit.class_name} (${feeToEdit.term_name})`}
+          onClose={() => setFeeToEdit(null)}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                const res = await apiFetch(`/api/admin/fees/${feeToEdit.id}`, {
+                  method: 'PUT',
+                  body: JSON.stringify({
+                    category: feeToEdit.category,
+                    name: feeToEdit.name,
+                    amount: feeToEdit.amount,
+                    due_date: feeToEdit.due_date || '',
+                    description: feeToEdit.description || '',
+                  }),
+                });
+                setMessage(res.message || 'Fee category updated.');
+                setFeeToEdit(null);
+                await loadOverview();
+              } catch (err: any) {
+                setError(err?.message || 'Failed to update fee category.');
+              }
+            }}
+          >
+            <FormField label="Fee Category">
+              <input
+                className="edu-input"
+                maxLength={50}
+                value={feeToEdit.category}
+                onChange={(e) => setFeeToEdit({ ...feeToEdit, category: e.target.value })}
+                required
+              />
+            </FormField>
+            <FormField label="Fee Label / Description Title">
+              <input
+                className="edu-input"
+                maxLength={100}
+                value={feeToEdit.name}
+                onChange={(e) => setFeeToEdit({ ...feeToEdit, name: e.target.value })}
+                required
+              />
+            </FormField>
+            <div className="row g-2">
+              <div className="col-md-6">
+                <FormField label="Amount (ZMW)">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    className="edu-input"
+                    value={feeToEdit.amount}
+                    onChange={(e) => setFeeToEdit({ ...feeToEdit, amount: e.target.value })}
+                    required
+                  />
+                </FormField>
+              </div>
+              <div className="col-md-6">
+                <FormField label="Due Date (Optional)">
+                  <input
+                    type="date"
+                    className="edu-input"
+                    value={feeToEdit.due_date}
+                    onChange={(e) => setFeeToEdit({ ...feeToEdit, due_date: e.target.value })}
+                  />
+                </FormField>
+              </div>
+            </div>
+            <div className="d-flex justify-content-between align-items-center mt-3">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch(`/api/admin/fees/${feeToEdit.id}`, {
+                      method: 'DELETE',
+                    });
+                    setMessage(res.message || 'Fee category removed.');
+                    setFeeToEdit(null);
+                    await loadOverview();
+                  } catch (err: any) {
+                    setError(err?.message || 'Failed to remove fee category.');
+                  }
+                }}
+              >
+                Remove Category
+              </Button>
+              <div className="d-flex gap-2">
+                <Button type="button" variant="outline" onClick={() => setFeeToEdit(null)}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="accent" icon="bi-check2-circle">
+                  Save Changes
+                </Button>
+              </div>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* ══════════════════════════════════════════════════════════════════
+          EDIT REPORT CARD MODAL (ADMIN)
+         ══════════════════════════════════════════════════════════════════ */}
+      {rcEditModal && (
+        <Modal
+          open={Boolean(rcEditModal)}
+          title={`Edit Report Card — ${rcEditModal.studentName} (${rcEditModal.admissionNo})`}
+          onClose={() => setRcEditModal(null)}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setRcEditSaving(true);
+              setError(null);
+              try {
+                const subjectsPayload = [
+                  ...(rcEditModal.subjects || []).map((row: any) => ({
+                    result_id: row.result_id,
+                    marks: row.marks,
+                    remarks: row.remarks,
+                    status: row.status || 'published',
+                  })),
+                ];
+                if (rcEditModal.newSubjectId && String(rcEditModal.newMarks).trim() !== '') {
+                  subjectsPayload.push({
+                    subject_id: Number(rcEditModal.newSubjectId),
+                    exam_id: rcEditModal.newExamId ? Number(rcEditModal.newExamId) : undefined,
+                    marks: rcEditModal.newMarks,
+                    remarks: rcEditModal.newRemarks,
+                    status: 'published',
+                  });
+                }
+                const res = await apiFetch(
+                  `/api/admin/report-cards/${rcEditModal.studentId}/${rcEditModal.termId}`,
+                  {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                      subjects: subjectsPayload,
+                      class_teacher_remark: rcEditModal.classTeacherRemark,
+                      headteacher_remark: rcEditModal.headteacherRemark,
+                    }),
+                  }
+                );
+                setMessage(res.message || 'Report card updated successfully.');
+                setRcEditModal(null);
+                await loadReportCards(rcClassId, rcTermId);
+              } catch (err: any) {
+                setError(err?.message || 'Failed to save report card changes.');
+              } finally {
+                setRcEditSaving(false);
+              }
+            }}
+          >
+            <div className="d-flex justify-content-between align-items-center mb-3 p-2 rounded bg-light border small">
+              <div>
+                <strong>{rcEditModal.className}</strong> &bull; {rcEditModal.termName}
+              </div>
+              <Badge variant="blue">{rcEditModal.gradingScaleLabel}</Badge>
+            </div>
+
+            <div className="mb-3">
+              <label className="edu-label fw-bold mb-2">Subject Marks & Remarks (0–100%)</label>
+              {(rcEditModal.subjects || []).length === 0 ? (
+                <div className="small text-muted border rounded p-2 mb-2 bg-light">
+                  No subject scores recorded yet for this term. You can add a subject score below.
+                </div>
+              ) : (
+                <div className="d-flex flex-column gap-2 mb-2">
+                  {rcEditModal.subjects.map((row: any, idx: number) => (
+                    <div key={row.result_id || idx} className="border rounded p-2 bg-white">
+                      <div className="d-flex justify-content-between align-items-center mb-1">
+                        <span className="fw-bold small">{row.subject_name}</span>
+                        <span className="small text-muted">
+                          {row.exam_name} &bull; Grade {row.grade} ({row.grade_description})
+                        </span>
+                      </div>
+                      <div className="row g-2">
+                        <div className="col-4">
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="0.01"
+                            className="edu-input py-1"
+                            placeholder="Score"
+                            value={row.marks}
+                            onChange={(e) => {
+                              const next = [...rcEditModal.subjects];
+                              next[idx] = { ...next[idx], marks: e.target.value };
+                              setRcEditModal({ ...rcEditModal, subjects: next });
+                            }}
+                            required
+                          />
+                        </div>
+                        <div className="col-8">
+                          <input
+                            className="edu-input py-1"
+                            placeholder="Subject remark (optional)"
+                            value={row.remarks}
+                            onChange={(e) => {
+                              const next = [...rcEditModal.subjects];
+                              next[idx] = { ...next[idx], remarks: e.target.value };
+                              setRcEditModal({ ...rcEditModal, subjects: next });
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {rcEditModal.availableSubjects?.length > 0 && rcEditModal.termExams?.length > 0 && (
+                <div className="border rounded p-2 bg-light mt-2">
+                  <div className="small fw-semibold text-muted mb-1">Add / Record Subject Score</div>
+                  <div className="row g-2">
+                    <div className="col-md-5">
+                      <select
+                        className="edu-select py-1"
+                        value={rcEditModal.newSubjectId}
+                        onChange={(e) =>
+                          setRcEditModal({ ...rcEditModal, newSubjectId: e.target.value })
+                        }
+                      >
+                        <option value="">-- Optional Subject --</option>
+                        {rcEditModal.availableSubjects.map((sb: any) => (
+                          <option key={sb.id} value={sb.id}>
+                            {sb.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="col-md-4">
+                      <select
+                        className="edu-select py-1"
+                        value={rcEditModal.newExamId}
+                        onChange={(e) =>
+                          setRcEditModal({ ...rcEditModal, newExamId: e.target.value })
+                        }
+                      >
+                        {rcEditModal.termExams.map((ex: any) => (
+                          <option key={ex.id} value={ex.id}>
+                            {ex.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="col-md-3">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="0.01"
+                        className="edu-input py-1"
+                        placeholder="Score %"
+                        value={rcEditModal.newMarks}
+                        onChange={(e) =>
+                          setRcEditModal({ ...rcEditModal, newMarks: e.target.value })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <FormField label="Class Teacher Remarks">
+              <textarea
+                className="edu-input"
+                rows={2}
+                placeholder="Leave blank to use automatic scale-based assessment remark"
+                value={rcEditModal.classTeacherRemark}
+                onChange={(e) =>
+                  setRcEditModal({ ...rcEditModal, classTeacherRemark: e.target.value })
+                }
+              />
+            </FormField>
+
+            <FormField label="Headteacher / Principal Remarks">
+              <textarea
+                className="edu-input"
+                rows={2}
+                placeholder="Leave blank to use automatic advancement remark"
+                value={rcEditModal.headteacherRemark}
+                onChange={(e) =>
+                  setRcEditModal({ ...rcEditModal, headteacherRemark: e.target.value })
+                }
+              />
+            </FormField>
+
+            <div className="d-flex justify-content-end gap-2 mt-3">
+              <Button type="button" variant="outline" onClick={() => setRcEditModal(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" icon="bi-check2-circle" disabled={rcEditSaving}>
+                {rcEditSaving ? 'Saving...' : 'Save Report Card'}
+              </Button>
+            </div>
+          </form>
         </Modal>
       )}
 

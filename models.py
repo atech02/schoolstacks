@@ -42,6 +42,8 @@ class School(db.Model):
 
     # Status & Activity Tracking
     currency          = db.Column(db.String(10), default="ZMW")
+    grading_scale     = db.Column(db.String(20), default="ECZ_CBC", server_default="ECZ_CBC")  # ECZ_CBC / ECZ_GCE
+    boarding_enabled  = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
     is_active         = db.Column(db.Boolean, default=True)
     is_email_verified = db.Column(db.Boolean, default=False)
     created_at        = db.Column(db.DateTime, default=utc_now)
@@ -162,6 +164,7 @@ class SchoolClass(db.Model):
     class_teacher_id = db.Column(db.Integer, db.ForeignKey("teachers.id"))
     grade_level      = db.Column(db.String(50))
     academic_year    = db.Column(db.String(50))
+    grading_scale    = db.Column(db.String(20), nullable=True)  # Optional override: ECZ_CBC / ECZ_GCE
     is_active        = db.Column(db.Boolean, default=True)
 
     class_teacher = db.relationship("Teacher", foreign_keys=[class_teacher_id])
@@ -340,15 +343,20 @@ class Attendance(db.Model):
 class FeeStructure(db.Model):
     __tablename__ = "fee_structures"
 
-    id        = db.Column(db.Integer, primary_key=True)
-    school_id = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
-    class_id  = db.Column(db.Integer, db.ForeignKey("classes.id"))
-    term_id   = db.Column(db.Integer, db.ForeignKey("terms.id"))
-    amount    = db.Column(db.Float, nullable=False)
-    name      = db.Column(db.String(100), nullable=True)
-    category  = db.Column(db.String(50), nullable=True, default="Tuition")
+    id          = db.Column(db.Integer, primary_key=True)
+    school_id   = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    class_id    = db.Column(db.Integer, db.ForeignKey("classes.id"))
+    term_id     = db.Column(db.Integer, db.ForeignKey("terms.id"))
+    amount      = db.Column(db.Float, nullable=False)
+    name        = db.Column(db.String(100), nullable=True)
+    category    = db.Column(db.String(50), nullable=True, default="Tuition")
     description = db.Column(db.Text, nullable=True)
-    due_date  = db.Column(db.Date, nullable=True)
+    due_date    = db.Column(db.Date, nullable=True)
+    is_active   = db.Column(db.Boolean, default=True, server_default=db.true())
+
+    __table_args__ = (
+        db.Index("ix_fee_structures_school_class_term", "school_id", "class_id", "term_id"),
+    )
 
     school_class = db.relationship("SchoolClass")
     term         = db.relationship("Term")
@@ -565,8 +573,9 @@ class Exam(db.Model):
     start_time = db.Column(db.String(10))
     end_time   = db.Column(db.String(10))
     venue      = db.Column(db.String(100))
-    exam_type  = db.Column(db.String(50), default="Main")
-    status     = db.Column(db.String(30), default="scheduled")  # scheduled / completed / cancelled
+    exam_type     = db.Column(db.String(50), default="Main")
+    grading_scale = db.Column(db.String(20), nullable=True)  # Optional override: ECZ_CBC / ECZ_GCE
+    status        = db.Column(db.String(30), default="scheduled")  # scheduled / completed / cancelled
 
     term         = db.relationship("Term")
     school_class = db.relationship("SchoolClass", foreign_keys=[class_id])
@@ -589,6 +598,25 @@ class Result(db.Model):
 
     subject = db.relationship("Subject")
     exam    = db.relationship("Exam")
+
+
+class ReportCardRemark(db.Model):
+    """Per-student, per-term administrative/teacher report card summary remarks."""
+    __tablename__ = "report_card_remarks"
+
+    id                   = db.Column(db.Integer, primary_key=True)
+    school_id            = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    student_id           = db.Column(db.Integer, db.ForeignKey("students.id"), nullable=False, index=True)
+    term_id              = db.Column(db.Integer, db.ForeignKey("terms.id"), nullable=False, index=True)
+    class_teacher_remark = db.Column(db.Text, nullable=True)
+    headteacher_remark   = db.Column(db.Text, nullable=True)
+    updated_by_user_id   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at           = db.Column(db.DateTime, default=utc_now)
+    updated_at           = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "student_id", "term_id", name="uq_report_card_remarks_student_term"),
+    )
 
 
 class Timetable(db.Model):
@@ -1040,3 +1068,485 @@ class ClassroomNote(db.Model):
     subject      = db.relationship("Subject")
     teacher      = db.relationship("Teacher")
     created_by   = db.relationship("User", foreign_keys=[created_by_id])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PHASE 0013 — PHYSICAL LIBRARY INVENTORY (PHYSICAL BOOKS ONLY)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class LibraryStaffPermission(db.Model):
+    """
+    School-scoped appointment of an existing staff/teacher account as Librarian.
+    Revoking sets is_active=False without deleting the user account or library history.
+    """
+    __tablename__ = "library_staff_permissions"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    user_id            = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    teacher_id         = db.Column(db.Integer, db.ForeignKey("teachers.id"), nullable=True, index=True)
+    role_label         = db.Column(db.String(50), nullable=False, default="librarian", server_default="librarian")
+    is_active          = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    granted_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    granted_at         = db.Column(db.DateTime, default=utc_now)
+    revoked_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    revoked_at         = db.Column(db.DateTime, nullable=True)
+    notes              = db.Column(db.Text, nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "user_id", name="uq_library_staff_permissions_school_user"),
+    )
+
+    user       = db.relationship("User", foreign_keys=[user_id])
+    teacher    = db.relationship("Teacher", foreign_keys=[teacher_id])
+    granted_by = db.relationship("User", foreign_keys=[granted_by_user_id])
+    revoked_by = db.relationship("User", foreign_keys=[revoked_by_user_id])
+
+
+class LibraryAccessionSequence(db.Model):
+    """Concurrency-safe, monotonically increasing per-school accession number sequence."""
+    __tablename__ = "library_accession_sequences"
+
+    id          = db.Column(db.Integer, primary_key=True)
+    school_id   = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, unique=True, index=True)
+    prefix      = db.Column(db.String(20), nullable=False, default="LIB", server_default="LIB")
+    next_number = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    pad_width   = db.Column(db.Integer, nullable=False, default=6, server_default="6")
+    updated_at  = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+
+class LibraryCategory(db.Model):
+    """School-scoped editable book category."""
+    __tablename__ = "library_categories"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    name               = db.Column(db.String(100), nullable=False)
+    code               = db.Column(db.String(30), nullable=True)
+    description        = db.Column(db.Text, nullable=True)
+    is_active          = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "name", name="uq_library_categories_school_name"),
+    )
+
+
+class LibraryShelf(db.Model):
+    """School-scoped physical shelf location (Library > Section > Room > Rack > Shelf)."""
+    __tablename__ = "library_shelves"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    library_name       = db.Column(db.String(100), nullable=False, default="Main Library", server_default="Main Library")
+    section            = db.Column(db.String(100), nullable=True)
+    room               = db.Column(db.String(100), nullable=True)
+    rack               = db.Column(db.String(50), nullable=True)
+    shelf_code         = db.Column(db.String(50), nullable=False)
+    display_label      = db.Column(db.String(255), nullable=False)
+    capacity           = db.Column(db.Integer, nullable=True)
+    notes              = db.Column(db.Text, nullable=True)
+    is_active          = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "display_label", name="uq_library_shelves_school_label"),
+    )
+
+
+class LibraryBook(db.Model):
+    """Catalogue-level record for a physical book title (separate from individual physical copies)."""
+    __tablename__ = "library_books"
+
+    id                    = db.Column(db.Integer, primary_key=True)
+    school_id             = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    title                 = db.Column(db.String(255), nullable=False, index=True)
+    subtitle              = db.Column(db.String(255), nullable=True)
+    isbn_10               = db.Column(db.String(20), nullable=True, index=True)
+    isbn_13               = db.Column(db.String(20), nullable=True, index=True)
+    authors_json          = db.Column(db.Text, nullable=False, default="[]", server_default="[]")
+    authors_text          = db.Column(db.String(500), nullable=False, default="", server_default="", index=True)
+    publisher             = db.Column(db.String(150), nullable=True)
+    publication_year      = db.Column(db.Integer, nullable=True)
+    edition               = db.Column(db.String(60), nullable=True)
+    language              = db.Column(db.String(60), nullable=True, default="English", server_default="English")
+    category_id           = db.Column(db.Integer, db.ForeignKey("library_categories.id"), nullable=True, index=True)
+    subject_name          = db.Column(db.String(120), nullable=True)
+    description           = db.Column(db.Text, nullable=True)
+    cover_image_path      = db.Column(db.String(500), nullable=True)
+    classification_number = db.Column(db.String(80), nullable=True)
+    is_archived           = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    created_by_user_id    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at            = db.Column(db.DateTime, default=utc_now)
+    updated_at            = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    category   = db.relationship("LibraryCategory", foreign_keys=[category_id])
+    created_by = db.relationship("User", foreign_keys=[created_by_user_id])
+    copies     = db.relationship("LibraryBookCopy", backref="book", lazy="dynamic")
+
+
+class LibraryBookCopy(db.Model):
+    """Individual physical copy & permanent accession register record (no borrowing status in Phase 0013)."""
+    __tablename__ = "library_book_copies"
+
+    id                    = db.Column(db.Integer, primary_key=True)
+    school_id             = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    book_id               = db.Column(db.Integer, db.ForeignKey("library_books.id"), nullable=False, index=True)
+    accession_number      = db.Column(db.String(64), nullable=False)
+    barcode               = db.Column(db.String(80), nullable=False)
+    qr_code_id            = db.Column(db.String(100), nullable=True)
+    acquisition_date      = db.Column(db.Date, nullable=True)
+    acquisition_type      = db.Column(db.String(30), nullable=False, default="purchased", server_default="purchased")
+    supplier_or_donor     = db.Column(db.String(150), nullable=True)
+    purchase_price        = db.Column(db.Numeric(12, 2), nullable=True)
+    currency              = db.Column(db.String(10), nullable=False, default="ZMW", server_default="ZMW")
+    condition             = db.Column(db.String(30), nullable=False, default="good", server_default="good")
+    shelf_id              = db.Column(db.Integer, db.ForeignKey("library_shelves.id"), nullable=True, index=True)
+    status                = db.Column(db.String(30), nullable=False, default="available", server_default="available")
+    notes                 = db.Column(db.Text, nullable=True)
+    is_archived           = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    registered_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    registered_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at            = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "accession_number", name="uq_library_copies_school_accession"),
+        db.UniqueConstraint("school_id", "barcode", name="uq_library_copies_school_barcode"),
+        db.Index("ix_library_copies_school_status", "school_id", "status"),
+    )
+
+    shelf         = db.relationship("LibraryShelf", foreign_keys=[shelf_id])
+    registered_by = db.relationship("User", foreign_keys=[registered_by_user_id])
+
+
+class LibraryStocktake(db.Model):
+    """Physical inventory stocktake session."""
+    __tablename__ = "library_stocktakes"
+
+    id                   = db.Column(db.Integer, primary_key=True)
+    school_id            = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    reference_code       = db.Column(db.String(64), nullable=False)
+    title                = db.Column(db.String(150), nullable=False)
+    scope_type           = db.Column(db.String(30), nullable=False, default="all", server_default="all")
+    scope_value          = db.Column(db.String(150), nullable=True)
+    scope_label          = db.Column(db.String(255), nullable=False, default="Entire Library Inventory", server_default="Entire Library Inventory")
+    status               = db.Column(db.String(30), nullable=False, default="in_progress", server_default="in_progress")
+    started_by_user_id   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    completed_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    started_at           = db.Column(db.DateTime, default=utc_now)
+    completed_at         = db.Column(db.DateTime, nullable=True)
+    expected_count       = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    scanned_count        = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    missing_count        = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    unexpected_count     = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    damaged_count        = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    notes                = db.Column(db.Text, nullable=True)
+    created_at           = db.Column(db.DateTime, default=utc_now)
+    updated_at           = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "reference_code", name="uq_library_stocktakes_school_ref"),
+        db.Index("ix_library_stocktakes_school_status", "school_id", "status"),
+    )
+
+    started_by   = db.relationship("User", foreign_keys=[started_by_user_id])
+    completed_by = db.relationship("User", foreign_keys=[completed_by_user_id])
+    scans        = db.relationship("LibraryStocktakeScan", backref="stocktake", lazy="dynamic")
+
+
+class LibraryStocktakeScan(db.Model):
+    """Individual copy scan recorded during a physical stocktake session."""
+    __tablename__ = "library_stocktake_scans"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    stocktake_id       = db.Column(db.Integer, db.ForeignKey("library_stocktakes.id"), nullable=False, index=True)
+    copy_id            = db.Column(db.Integer, db.ForeignKey("library_book_copies.id"), nullable=True, index=True)
+    scanned_code       = db.Column(db.String(120), nullable=False)
+    scan_result        = db.Column(db.String(30), nullable=False)  # found / damaged / unexpected_scope / unknown_barcode
+    observed_condition = db.Column(db.String(30), nullable=True)
+    notes              = db.Column(db.Text, nullable=True)
+    scanned_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    scanned_at         = db.Column(db.DateTime, default=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("stocktake_id", "copy_id", name="uq_library_stocktake_scans_session_copy"),
+        db.Index("ix_library_stocktake_scans_session_copy", "stocktake_id", "copy_id"),
+    )
+
+    copy       = db.relationship("LibraryBookCopy", foreign_keys=[copy_id])
+    scanned_by = db.relationship("User", foreign_keys=[scanned_by_user_id])
+
+
+# ══════════════════════════════════════════════════════════════════
+#  PHASE 0014 — BOARDING ACCOMMODATION MANAGEMENT
+# ══════════════════════════════════════════════════════════════════
+
+class BoardingHouse(db.Model):
+    """School-scoped boarding house / hostel."""
+    __tablename__ = "boarding_houses"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    name               = db.Column(db.String(100), nullable=False)
+    code               = db.Column(db.String(30), nullable=False)
+    gender_policy      = db.Column(db.String(20), nullable=False, default="mixed", server_default="mixed")  # boys / girls / mixed
+    warden_name        = db.Column(db.String(120), nullable=True)
+    description        = db.Column(db.Text, nullable=True)
+    is_active          = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "name", name="uq_boarding_houses_school_name"),
+        db.UniqueConstraint("school_id", "code", name="uq_boarding_houses_school_code"),
+        db.Index("ix_boarding_houses_school_active", "school_id", "is_active"),
+    )
+
+    school     = db.relationship("School", foreign_keys=[school_id])
+    created_by = db.relationship("User", foreign_keys=[created_by_user_id])
+    rooms      = db.relationship("BoardingRoom", backref="house", lazy="dynamic")
+
+
+class BoardingRoom(db.Model):
+    """Dormitory room inside a boarding house."""
+    __tablename__ = "boarding_rooms"
+
+    id          = db.Column(db.Integer, primary_key=True)
+    school_id   = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    house_id    = db.Column(db.Integer, db.ForeignKey("boarding_houses.id"), nullable=False, index=True)
+    room_number = db.Column(db.String(40), nullable=False)
+    floor       = db.Column(db.String(30), nullable=True)
+    capacity    = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    status      = db.Column(db.String(20), nullable=False, default="active", server_default="active")  # active / maintenance / archived
+    notes       = db.Column(db.Text, nullable=True)
+    created_at  = db.Column(db.DateTime, default=utc_now)
+    updated_at  = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "house_id", "room_number", name="uq_boarding_rooms_school_house_num"),
+        db.CheckConstraint("capacity >= 1", name="ck_boarding_rooms_capacity_min"),
+        db.Index("ix_boarding_rooms_school_status", "school_id", "status"),
+    )
+
+    beds = db.relationship("BoardingBed", backref="room", lazy="dynamic")
+
+
+class BoardingBed(db.Model):
+    """Individual bed inside a dormitory room. Occupancy is derived from active BoardingAllocation."""
+    __tablename__ = "boarding_beds"
+
+    id         = db.Column(db.Integer, primary_key=True)
+    school_id  = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    house_id   = db.Column(db.Integer, db.ForeignKey("boarding_houses.id"), nullable=False, index=True)
+    room_id    = db.Column(db.Integer, db.ForeignKey("boarding_rooms.id"), nullable=False, index=True)
+    bed_code   = db.Column(db.String(40), nullable=False)
+    status     = db.Column(db.String(20), nullable=False, default="available", server_default="available")  # available / maintenance / retired
+    notes      = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=utc_now)
+    updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "room_id", "bed_code", name="uq_boarding_beds_school_room_code"),
+        db.Index("ix_boarding_beds_school_status", "school_id", "status"),
+    )
+
+    house = db.relationship("BoardingHouse", foreign_keys=[house_id])
+
+
+class BoardingAllocation(db.Model):
+    """Student boarding allocation and historical check-in/check-out/transfer trail."""
+    __tablename__ = "boarding_allocations"
+
+    id                          = db.Column(db.Integer, primary_key=True)
+    school_id                   = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    student_id                  = db.Column(db.Integer, db.ForeignKey("students.id"), nullable=False, index=True)
+    house_id                    = db.Column(db.Integer, db.ForeignKey("boarding_houses.id"), nullable=False, index=True)
+    room_id                     = db.Column(db.Integer, db.ForeignKey("boarding_rooms.id"), nullable=False, index=True)
+    bed_id                      = db.Column(db.Integer, db.ForeignKey("boarding_beds.id"), nullable=False, index=True)
+    academic_year_id            = db.Column(db.Integer, db.ForeignKey("academic_years.id"), nullable=True)
+    term_id                     = db.Column(db.Integer, db.ForeignKey("terms.id"), nullable=True)
+    check_in_date               = db.Column(db.Date, nullable=False, default=date.today)
+    check_out_date              = db.Column(db.Date, nullable=True)
+    status                      = db.Column(db.String(20), nullable=False, default="active", server_default="active", index=True)  # active / checked_out / transferred / cancelled
+    transfer_from_allocation_id = db.Column(db.Integer, db.ForeignKey("boarding_allocations.id"), nullable=True)
+    allocated_by_user_id        = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    checked_out_by_user_id      = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    notes                       = db.Column(db.Text, nullable=True)
+    created_at                  = db.Column(db.DateTime, default=utc_now)
+    updated_at                  = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.Index(
+            "uq_boarding_active_student",
+            "school_id",
+            "student_id",
+            unique=True,
+            postgresql_where=db.text("status = 'active'"),
+            sqlite_where=db.text("status = 'active'"),
+        ),
+        db.Index(
+            "uq_boarding_active_bed",
+            "school_id",
+            "bed_id",
+            unique=True,
+            postgresql_where=db.text("status = 'active'"),
+            sqlite_where=db.text("status = 'active'"),
+        ),
+        db.Index("ix_boarding_allocations_school_status", "school_id", "status"),
+    )
+
+    student         = db.relationship("Student", foreign_keys=[student_id])
+    house           = db.relationship("BoardingHouse", foreign_keys=[house_id])
+    room            = db.relationship("BoardingRoom", foreign_keys=[room_id])
+    bed             = db.relationship("BoardingBed", foreign_keys=[bed_id])
+    academic_year   = db.relationship("AcademicYear", foreign_keys=[academic_year_id])
+    term            = db.relationship("Term", foreign_keys=[term_id])
+    allocated_by    = db.relationship("User", foreign_keys=[allocated_by_user_id])
+    checked_out_by  = db.relationship("User", foreign_keys=[checked_out_by_user_id])
+    transfer_from   = db.relationship("BoardingAllocation", remote_side=[id], foreign_keys=[transfer_from_allocation_id])
+
+
+# ══════════════════════════════════════════════════════════════════
+#  PHASE 0014 — FULL-TIME STAFF DIRECTORY & ROLL CALL
+# ══════════════════════════════════════════════════════════════════
+
+class StaffMember(db.Model):
+    """Unified school employee directory (teaching, librarian, administration, accounts/finance, support)."""
+    __tablename__ = "staff_members"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    user_id            = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True, index=True)
+    teacher_id         = db.Column(db.Integer, db.ForeignKey("teachers.id"), nullable=True, index=True)
+    staff_no           = db.Column(db.String(40), nullable=False)
+    first_name         = db.Column(db.String(50), nullable=False)
+    middle_name        = db.Column(db.String(50), nullable=True)
+    last_name          = db.Column(db.String(50), nullable=False)
+    email              = db.Column(db.String(150), nullable=True)
+    phone              = db.Column(db.String(30), nullable=True)
+    staff_category     = db.Column(db.String(30), nullable=False, default="support", server_default="support")  # teaching / librarian / administration / accounts_finance / support
+    job_title          = db.Column(db.String(100), nullable=True)
+    employment_type    = db.Column(db.String(20), nullable=False, default="part_time", server_default="part_time")  # full_time / part_time / temporary / casual
+    employment_status  = db.Column(db.String(20), nullable=False, default="active", server_default="active")  # active / on_leave / resigned / terminated / retired
+    roll_call_eligible = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    hire_date          = db.Column(db.Date, nullable=True)
+    left_at            = db.Column(db.Date, nullable=True)
+    is_active          = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
+    created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "staff_no", name="uq_staff_members_school_staff_no"),
+        db.Index(
+            "uq_staff_members_school_teacher",
+            "school_id",
+            "teacher_id",
+            unique=True,
+            postgresql_where=db.text("teacher_id IS NOT NULL"),
+            sqlite_where=db.text("teacher_id IS NOT NULL"),
+        ),
+        db.Index(
+            "uq_staff_members_school_user",
+            "school_id",
+            "user_id",
+            unique=True,
+            postgresql_where=db.text("user_id IS NOT NULL"),
+            sqlite_where=db.text("user_id IS NOT NULL"),
+        ),
+        db.Index("ix_staff_members_school_eligibility", "school_id", "employment_type", "employment_status", "roll_call_eligible"),
+    )
+
+    school     = db.relationship("School", foreign_keys=[school_id])
+    user       = db.relationship("User", foreign_keys=[user_id])
+    teacher    = db.relationship("Teacher", foreign_keys=[teacher_id])
+    created_by = db.relationship("User", foreign_keys=[created_by_user_id])
+
+    @property
+    def full_name(self):
+        parts = [self.first_name, self.middle_name, self.last_name]
+        return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+class StaffRollCallSession(db.Model):
+    """Authoritative daily staff roll-call session per school and date."""
+    __tablename__ = "staff_roll_call_sessions"
+
+    id                = db.Column(db.Integer, primary_key=True)
+    school_id         = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    attendance_date   = db.Column(db.Date, nullable=False, index=True)
+    marked_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    eligible_count    = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    present_count     = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    absent_count      = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    late_count        = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    excused_count     = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    sick_count        = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    unmarked_count    = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    notes             = db.Column(db.Text, nullable=True)
+    created_at        = db.Column(db.DateTime, default=utc_now)
+    updated_at        = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "attendance_date", name="uq_staff_roll_call_school_date"),
+    )
+
+    marked_by = db.relationship("User", foreign_keys=[marked_by_user_id])
+    records   = db.relationship("StaffAttendanceRecord", backref="session", lazy="dynamic")
+
+
+class StaffAttendanceRecord(db.Model):
+    """Individual daily attendance mark for an eligible full-time staff member."""
+    __tablename__ = "staff_attendance_records"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    session_id         = db.Column(db.Integer, db.ForeignKey("staff_roll_call_sessions.id"), nullable=False, index=True)
+    staff_member_id    = db.Column(db.Integer, db.ForeignKey("staff_members.id"), nullable=False, index=True)
+    attendance_date    = db.Column(db.Date, nullable=False, index=True)
+    status             = db.Column(db.String(20), nullable=False)  # Present / Absent / Late / Excused / Sick
+    arrival_time       = db.Column(db.String(10), nullable=True)   # HH:MM
+    remarks            = db.Column(db.String(255), nullable=True)
+    marked_by_user_id  = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    updated_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "staff_member_id", "attendance_date", name="uq_staff_attendance_school_member_date"),
+        db.Index("ix_staff_attendance_school_date", "school_id", "attendance_date"),
+    )
+
+    staff_member = db.relationship("StaffMember", foreign_keys=[staff_member_id])
+    marked_by    = db.relationship("User", foreign_keys=[marked_by_user_id])
+    updated_by   = db.relationship("User", foreign_keys=[updated_by_user_id])
+
+
+class StaffAttendanceAuditLog(db.Model):
+    """Immutable audit trail for every correction to an existing staff attendance record."""
+    __tablename__ = "staff_attendance_audit_logs"
+
+    id                    = db.Column(db.Integer, primary_key=True)
+    school_id             = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    attendance_record_id  = db.Column(db.Integer, db.ForeignKey("staff_attendance_records.id"), nullable=False, index=True)
+    staff_member_id       = db.Column(db.Integer, db.ForeignKey("staff_members.id"), nullable=False, index=True)
+    attendance_date       = db.Column(db.Date, nullable=False, index=True)
+    previous_status       = db.Column(db.String(20), nullable=False)
+    new_status            = db.Column(db.String(20), nullable=False)
+    previous_arrival_time = db.Column(db.String(10), nullable=True)
+    new_arrival_time      = db.Column(db.String(10), nullable=True)
+    previous_remarks      = db.Column(db.String(255), nullable=True)
+    new_remarks           = db.Column(db.String(255), nullable=True)
+    reason                = db.Column(db.String(255), nullable=False)
+    changed_by_user_id    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    changed_at            = db.Column(db.DateTime, default=utc_now, index=True)
+
+    attendance_record = db.relationship("StaffAttendanceRecord", foreign_keys=[attendance_record_id])
+    staff_member      = db.relationship("StaffMember", foreign_keys=[staff_member_id])
+    changed_by        = db.relationship("User", foreign_keys=[changed_by_user_id])

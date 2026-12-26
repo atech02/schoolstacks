@@ -17,6 +17,7 @@ from flask import (
     abort,
 )
 from flask_login import login_required, current_user
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
 from models import (
@@ -45,6 +46,9 @@ from utils import (
     admin_required,
     get_current_school_id,
     calculate_balance,
+    get_student_term_fee_summary,
+    normalize_fee_category,
+    resolve_grading_scale,
     send_notification,
     generate_unique_reference,
     allowed_file,
@@ -347,7 +351,8 @@ def manage_terms():
                 flash("Selected term does not belong to your school", "danger")
                 return redirect(url_for("admin.manage_terms"))
 
-            exam = Exam(school_id=school_id, name=name, term_id=term_id)
+            pinned_scale = resolve_grading_scale(school_id=school_id)
+            exam = Exam(school_id=school_id, name=name, term_id=term_id, grading_scale=pinned_scale)
             db.session.add(exam)
             db.session.commit()
             flash("Exam added successfully!", "success")
@@ -400,6 +405,7 @@ def set_fees():
         class_id = request.form.get("class_id")
         term_id  = request.form.get("term_id")
         amount   = request.form.get("amount")
+        raw_cat  = request.form.get("category")
 
         if not all([class_id, term_id, amount]):
             flash("All fields are required", "danger")
@@ -411,6 +417,7 @@ def set_fees():
             amount   = float(amount)
             if amount <= 0:
                 raise ValueError("Non-positive fee")
+            category = normalize_fee_category(raw_cat)
         except (ValueError, TypeError):
             flash("Invalid input values", "danger")
             return redirect(url_for("admin.set_fees"))
@@ -420,18 +427,36 @@ def set_fees():
         if not Term.query.filter_by(id=term_id, school_id=school_id).first():
             abort(403)
 
-        existing = FeeStructure.query.filter_by(
-            school_id=school_id, class_id=class_id, term_id=term_id
-        ).first()
+        existing = (
+            FeeStructure.query.filter(
+                FeeStructure.school_id == school_id,
+                FeeStructure.class_id == class_id,
+                FeeStructure.term_id == term_id,
+                db.or_(FeeStructure.is_active.is_(True), FeeStructure.is_active.is_(None)),
+                db.func.lower(db.func.coalesce(db.func.nullif(db.func.trim(FeeStructure.category), ""), "tuition")) == category.lower(),
+            )
+            .first()
+        )
         if existing:
-            flash("Fees already set for this class and term", "warning")
+            flash(f"'{category}' fees already set for this class and term", "warning")
             return redirect(url_for("admin.set_fees"))
 
         fee = FeeStructure(
-            school_id=school_id, class_id=class_id, term_id=term_id, amount=amount
+            school_id=school_id,
+            class_id=class_id,
+            term_id=term_id,
+            amount=amount,
+            category=category,
+            name=f"{category} Fee",
+            is_active=True,
         )
         db.session.add(fee)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            flash(f"'{category}' fees already set for this class and term", "warning")
+            return redirect(url_for("admin.set_fees"))
         flash("Fees set successfully!", "success")
 
     fees_list = FeeStructure.query.filter_by(school_id=school_id).all()
@@ -488,7 +513,12 @@ def receipt(payment_id):
     elif current_user.role not in ("admin", "superadmin"):
         abort(403)
 
-    return render_template("admin/receipt.html", payment=payment)
+    fee_summary = (
+        get_student_term_fee_summary(payment.student_id, payment.term_id, school_id=payment.school_id)
+        if (payment.student_id and payment.term_id)
+        else None
+    )
+    return render_template("admin/receipt.html", payment=payment, fee_summary=fee_summary)
 
 
 # ── Create Timetable ───────────────────────────────────────────────────────────
