@@ -34,6 +34,7 @@ from models import (
     Term,
     Exam,
     Result,
+    ReportCardRemark,
     FeeStructure,
     Payment,
     Attendance,
@@ -59,9 +60,25 @@ from models import (
     utc_now,
 )
 from utils import (
+    SCALE_ECZ_CBC,
+    SCALE_ECZ_GCE,
+    STANDARD_FEE_CATEGORIES,
+    SUPPORTED_GRADING_SCALES,
     get_current_school_id,
     calculate_balance,
     calculate_grade,
+    calculate_overall_performance,
+    evaluate_grade,
+    get_class_term_fee_structures,
+    get_grading_scale_legend,
+    get_grading_scale_note,
+    get_student_term_fee_summary,
+    normalize_fee_category,
+    normalize_grading_scale,
+    resolve_grading_scale,
+    sanitize_school_logo_url_for_display,
+    validate_exam_score,
+    validate_school_logo_url,
     parse_zmw_amount,
     amounts_match_zmw,
     send_notification,
@@ -147,6 +164,7 @@ def _serialize_school(school: School | None):
         "plan": school.plan,
         "billing_cycle": school.billing_cycle,
         "currency": getattr(school, "currency", "ZMW") or "ZMW",
+        "boarding_enabled": bool(getattr(school, "boarding_enabled", False)),
         "is_active": school.is_active,
         "on_trial": school.is_on_trial(),
         "subscription_active": school.subscription_active(),
@@ -387,6 +405,20 @@ def _serialize_user(user: User | None):
     elif user.role == "admin":
         full_name = " ".join(p for p in (first_name, middle_name, last_name) if p).strip() or user.username
 
+    is_librarian = False
+    if user.school_id and user.role not in ("student", "parent"):
+        try:
+            from models import LibraryStaffPermission
+            is_librarian = (
+                LibraryStaffPermission.query.filter_by(
+                    school_id=user.school_id, user_id=user.id, is_active=True
+                ).first()
+                is not None
+            )
+        except Exception:
+            is_librarian = False
+    has_library_access = bool(user.role in ("admin", "superadmin") or is_librarian)
+
     return {
         "id": user.id,
         "username": user.username,
@@ -406,6 +438,8 @@ def _serialize_user(user: User | None):
         "has_avatar": bool(avatar_path),
         "avatar_url": avatar_url,
         "role": user.role,
+        "is_librarian": is_librarian,
+        "has_library_access": has_library_access,
         "school_id": user.school_id,
         "school_name": school_name,
         "student_id": user.student_id,
@@ -726,7 +760,14 @@ def api_admin_overview():
     exams = Exam.query.filter_by(school_id=school_id).all()
     teachers = Teacher.query.filter_by(school_id=school_id).all()
     students = Student.query.filter_by(school_id=school_id).all()
-    fees = FeeStructure.query.filter_by(school_id=school_id).all()
+    fees = (
+        FeeStructure.query.filter(
+            FeeStructure.school_id == school_id,
+            db.or_(FeeStructure.is_active.is_(True), FeeStructure.is_active.is_(None)),
+        )
+        .order_by(FeeStructure.term_id.asc(), FeeStructure.class_id.asc(), FeeStructure.id.asc())
+        .all()
+    )
     payments = (
         Payment.query.filter_by(school_id=school_id)
         .order_by(Payment.payment_date.desc())
@@ -813,6 +854,7 @@ def api_admin_overview():
     total_outstanding_zmw = round(total_outstanding_zmw, 2)
 
     current_school_rec = db.session.get(School, school_id)
+    school_scale = resolve_grading_scale(school=current_school_rec)
     school_profile = {
         "id": current_school_rec.id,
         "name": current_school_rec.name,
@@ -820,8 +862,10 @@ def api_admin_overview():
         "email": current_school_rec.email,
         "phone": current_school_rec.phone or "",
         "address": current_school_rec.address or "",
-        "logo_url": current_school_rec.logo_url or "",
+        "logo_url": sanitize_school_logo_url_for_display(current_school_rec.logo_url),
         "currency": getattr(current_school_rec, "currency", "ZMW") or "ZMW",
+        "grading_scale": school_scale,
+        "unpinned_exam_count": sum(1 for ex in exams if not normalize_grading_scale(getattr(ex, "grading_scale", None), allow_none=True)),
         "plan": current_school_rec.plan,
     }
 
@@ -853,6 +897,8 @@ def api_admin_overview():
                 "capacity": c.capacity,
                 "grade_level": c.grade_level or "",
                 "academic_year": c.academic_year or "",
+                "grading_scale": normalize_grading_scale(getattr(c, "grading_scale", None), allow_none=True),
+                "effective_grading_scale": resolve_grading_scale(school_class=c, school=current_school_rec),
                 "class_teacher_id": c.class_teacher_id,
                 "class_teacher_name": teacher_map.get(c.class_teacher_id, "—"),
                 "is_active": c.is_active if c.is_active is not None else True,
@@ -888,6 +934,9 @@ def api_admin_overview():
                 "end_time": e.end_time or "",
                 "venue": e.venue or "",
                 "exam_type": e.exam_type or "Main",
+                "grading_scale": normalize_grading_scale(getattr(e, "grading_scale", None), allow_none=True),
+                "grading_scale_pinned": bool(normalize_grading_scale(getattr(e, "grading_scale", None), allow_none=True)),
+                "effective_grading_scale": resolve_grading_scale(exam=e, school_class=e.school_class, school=current_school_rec),
                 "status": e.status or "scheduled",
             }
             for e in exams
@@ -952,14 +1001,16 @@ def api_admin_overview():
                 "class_name": class_map.get(f.class_id, "—"),
                 "term_id": f.term_id,
                 "term_name": term_map.get(f.term_id, "—"),
-                "amount": f.amount,
-                "name": getattr(f, "name", None) or "Tuition Fee",
-                "category": getattr(f, "category", None) or "Tuition",
+                "amount": round(float(f.amount or 0.0), 2),
+                "name": getattr(f, "name", None) or f"{normalize_fee_category(getattr(f, 'category', None))} Fee",
+                "category": normalize_fee_category(getattr(f, "category", None)),
                 "description": getattr(f, "description", None) or "",
                 "due_date": f.due_date.isoformat() if getattr(f, "due_date", None) else None,
+                "is_active": True if getattr(f, "is_active", None) is None else bool(f.is_active),
             }
             for f in fees
         ],
+        "supported_fee_categories": list(STANDARD_FEE_CATEGORIES),
         "payments": [
             {
                 "id": p.id,
@@ -2061,12 +2112,18 @@ def api_admin_create_class():
         except (ValueError, TypeError):
             pass
 
+    try:
+        cls_scale = normalize_grading_scale(data.get("grading_scale"), allow_none=True, strict=True)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
     c = SchoolClass(
         school_id=school_id,
         name=name,
         capacity=capacity,
         grade_level=grade_level or None,
         academic_year=academic_year or None,
+        grading_scale=cls_scale,
         class_teacher_id=teacher_fk,
         is_active=True,
     )
@@ -2131,6 +2188,12 @@ def api_admin_update_class(class_id: int):
                     c.class_teacher_id = tid
             except (ValueError, TypeError):
                 pass
+
+    if "grading_scale" in data:
+        try:
+            c.grading_scale = normalize_grading_scale(data.get("grading_scale"), allow_none=True, strict=True)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
 
     c.name = name
     c.grade_level = grade_level or None
@@ -2473,6 +2536,17 @@ def api_admin_create_exam():
         except (ValueError, TypeError):
             pass
 
+    try:
+        explicit_exam_scale = normalize_grading_scale(data.get("grading_scale"), allow_none=True, strict=True)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    exam_cls = SchoolClass.query.filter_by(id=cid, school_id=school_id).first() if cid else None
+    pinned_exam_scale = explicit_exam_scale or resolve_grading_scale(
+        school_class=exam_cls,
+        school_id=school_id,
+    )
+
     e = Exam(
         school_id=school_id,
         name=name,
@@ -2486,20 +2560,26 @@ def api_admin_create_exam():
         end_time=end_time or None,
         venue=venue or None,
         exam_type=exam_type or "Main",
+        grading_scale=pinned_exam_scale,
         status="scheduled",
     )
     db.session.add(e)
     record_activity(
         "exam",
         "exam_created",
-        f"Examination '{name}' scheduled for term ID {term_id}.",
+        f"Examination '{name}' scheduled for term ID {term_id} (grading scale pinned: {pinned_exam_scale}).",
         school_id=school_id,
         target_type="exam",
         target_id=name,
         commit=False,
     )
     db.session.commit()
-    return jsonify({"message": f"Exam '{name}' created.", "id": e.id}), 201
+    return jsonify({
+        "message": f"Exam '{name}' created.",
+        "id": e.id,
+        "grading_scale": e.grading_scale,
+        "grading_scale_pinned": True,
+    }), 201
 
 
 @api.route("/admin/exams/<int:exam_id>", methods=["PUT"])
@@ -2580,6 +2660,13 @@ def api_admin_update_exam(exam_id: int):
         e.exam_type = exam_type.strip() or "Main"
     if status is not None:
         e.status = status.strip().lower() or "scheduled"
+    if "grading_scale" in data:
+        raw_es = data.get("grading_scale")
+        if raw_es is not None and str(raw_es).strip() != "":
+            try:
+                e.grading_scale = normalize_grading_scale(raw_es, allow_none=False, strict=True)
+            except ValueError as ve:
+                return jsonify({"error": str(ve)}), 400
 
     if class_id is not None:
         if class_id == "" or class_id == 0 or class_id == "0":
@@ -2659,22 +2746,32 @@ def api_admin_set_fees():
     data = request.get_json(silent=True) or request.form
 
     term_id = data.get("term_id")
-    amount = data.get("amount")
+    amount_raw = data.get("amount")
     scope = (data.get("scope") or data.get("assignment_scope") or "").strip().lower()
-    name = (data.get("name") or "Tuition Fee").strip()
-    category = (data.get("category") or "Tuition").strip()
+    raw_category = data.get("category")
+    raw_name = (data.get("name") or "").strip()
     description = (data.get("description") or "").strip() or None
     due_date_str = (data.get("due_date") or "").strip()
+    update_existing = _parse_bool_flag(data.get("update_existing"), False)
+
+    try:
+        category = normalize_fee_category(raw_category)
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve), "code": "INVALID_FEE_CATEGORY"}), 400
+
+    if not raw_name or (raw_name == "Tuition Fee" and category != "Tuition"):
+        name = f"{category} Fee"
+    else:
+        name = raw_name[:100]
 
     try:
         term_id = int(term_id)
-        amount = float(amount)
-        if amount <= 0:
-            raise ValueError
+        amount_dec = parse_zmw_amount(amount_raw, allow_zero=False)
+        amount = float(amount_dec)
     except (ValueError, TypeError):
         return jsonify({
             "success": False,
-            "error": "A valid term and a positive fee amount are required.",
+            "error": "A valid term and a positive ZMW fee amount (up to 2 decimal places) are required.",
             "code": "INVALID_FEE_AMOUNT"
         }), 400
 
@@ -2778,18 +2875,80 @@ def api_admin_set_fees():
 
     created_count = 0
     updated_count = 0
+    created_ids = []
+    target_class_ids = [c.id for c in target_classes]
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
 
     try:
+        locked_school = (
+            db.session.query(School)
+            .filter_by(id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not locked_school:
+            db.session.rollback()
+            return jsonify({"success": False, "error": "School not found.", "code": "SCHOOL_NOT_FOUND"}), 404
+
+        target_classes = (
+            SchoolClass.query.filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.id.in_(target_class_ids),
+            )
+            .order_by(SchoolClass.id.asc())
+            .all()
+        )
+        term = Term.query.filter_by(id=term_id, school_id=school_id).first()
+        if not term or not target_classes:
+            db.session.rollback()
+            return jsonify({"success": False, "error": "Target class or term not found.", "code": "NOT_FOUND"}), 404
+
+        # Pre-check duplicates across target classes inside the locked transaction
+        existing_by_class: dict[int, FeeStructure] = {}
+        duplicate_classes: list[str] = []
+        norm_cat_col = func.lower(func.coalesce(func.nullif(func.trim(FeeStructure.category), ""), "tuition"))
         for c in target_classes:
-            existing = FeeStructure.query.filter_by(
-                school_id=school_id, class_id=c.id, term_id=term_id
-            ).first()
+            existing = (
+                FeeStructure.query.filter(
+                    FeeStructure.school_id == school_id,
+                    FeeStructure.class_id == c.id,
+                    FeeStructure.term_id == term_id,
+                    db.or_(FeeStructure.is_active.is_(True), FeeStructure.is_active.is_(None)),
+                    norm_cat_col == category.lower(),
+                )
+                .first()
+            )
+            if existing:
+                existing_by_class[c.id] = existing
+                duplicate_classes.append(c.name)
+
+        if duplicate_classes and not update_existing:
+            db.session.rollback()
+            cls_list = ", ".join(duplicate_classes)
+            return jsonify({
+                "success": False,
+                "error": (
+                    f"A '{category}' fee structure already exists for {cls_list} in {term.name}. "
+                    "Use Edit on the existing fee category to update its amount."
+                ),
+                "code": "DUPLICATE_FEE_CATEGORY",
+                "duplicate_classes": duplicate_classes,
+                "category": category,
+            }), 409
+
+        for c in target_classes:
+            existing = existing_by_class.get(c.id)
             if existing:
                 existing.amount = amount
                 existing.name = name
                 existing.category = category
                 existing.description = description
                 existing.due_date = due_date
+                existing.is_active = True
                 updated_count += 1
             else:
                 new_fee = FeeStructure(
@@ -2801,20 +2960,45 @@ def api_admin_set_fees():
                     category=category,
                     description=description,
                     due_date=due_date,
+                    is_active=True,
                 )
                 db.session.add(new_fee)
+                db.session.flush()
+                created_ids.append(new_fee.id)
                 created_count += 1
 
+        record_activity(
+            "finance",
+            "fee_structure_saved",
+            f"Configured '{category}' fee (K{amount:.2f}) for {len(target_classes)} class(es) in {term.name}.",
+            school_id=school_id,
+            target_type="fee_structure",
+            target_id=str(term_id),
+            commit=False,
+        )
         db.session.commit()
 
-        msg = f"Fee structure successfully configured for {len(target_classes)} class(es) ({created_count} created, {updated_count} updated)."
+        msg = (
+            f"'{category}' fee structure saved for {len(target_classes)} class(es) "
+            f"({created_count} created, {updated_count} updated)."
+        )
         return jsonify({
             "success": True,
             "message": msg,
+            "category": category,
             "classes_affected": len(target_classes),
             "created_count": created_count,
             "updated_count": updated_count,
+            "created_ids": created_ids,
         }), 201
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "success": False,
+            "error": f"A '{category}' fee structure already exists for this class and term.",
+            "code": "DUPLICATE_FEE_CATEGORY",
+            "category": category,
+        }), 409
     except Exception as exc:
         db.session.rollback()
         current_app.logger.exception("Error saving fee structure: %s", exc)
@@ -2823,6 +3007,168 @@ def api_admin_set_fees():
             "error": "A database error occurred while saving fee structures. Please try again.",
             "code": "DATABASE_ERROR"
         }), 500
+
+
+@api.route("/admin/fees/<int:fee_id>", methods=["PUT"])
+@login_required
+def api_admin_update_fee(fee_id: int):
+    err = _require_role("admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    fee = FeeStructure.query.filter_by(id=fee_id, school_id=school_id).first_or_404()
+    data = request.get_json(silent=True) or request.form
+
+    if "amount" in data:
+        try:
+            amount_dec = parse_zmw_amount(data.get("amount"), allow_zero=False)
+            new_amount = float(amount_dec)
+        except (ValueError, TypeError):
+            return jsonify({
+                "success": False,
+                "error": "A valid positive ZMW fee amount (up to 2 decimal places) is required.",
+                "code": "INVALID_FEE_AMOUNT",
+            }), 400
+    else:
+        new_amount = float(fee.amount)
+
+    try:
+        new_category = (
+            normalize_fee_category(data.get("category"))
+            if "category" in data
+            else normalize_fee_category(fee.category)
+        )
+    except ValueError as ve:
+        return jsonify({"success": False, "error": str(ve), "code": "INVALID_FEE_CATEGORY"}), 400
+
+    # Prevent colliding with another active fee row for the same (school, class, term, category)
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        db.session.query(School).filter_by(id=school_id).with_for_update().populate_existing().first()
+        fee = FeeStructure.query.filter_by(id=fee_id, school_id=school_id).first()
+        if not fee:
+            db.session.rollback()
+            return jsonify({"success": False, "error": "Fee structure not found.", "code": "NOT_FOUND"}), 404
+
+        if "amount" not in data:
+            new_amount = float(fee.amount)
+        if "category" not in data:
+            new_category = normalize_fee_category(fee.category)
+
+        norm_cat_col = func.lower(func.coalesce(func.nullif(func.trim(FeeStructure.category), ""), "tuition"))
+        collision = (
+            FeeStructure.query.filter(
+                FeeStructure.school_id == school_id,
+                FeeStructure.class_id == fee.class_id,
+                FeeStructure.term_id == fee.term_id,
+                FeeStructure.id != fee.id,
+                db.or_(FeeStructure.is_active.is_(True), FeeStructure.is_active.is_(None)),
+                norm_cat_col == new_category.lower(),
+            )
+            .first()
+        )
+        if collision:
+            db.session.rollback()
+            return jsonify({
+                "success": False,
+                "error": f"Another active '{new_category}' fee structure already exists for this class and term.",
+                "code": "DUPLICATE_FEE_CATEGORY",
+            }), 409
+
+        if "name" in data:
+            raw_name = (data.get("name") or "").strip()
+            fee.name = raw_name[:100] if raw_name else f"{new_category} Fee"
+        elif new_category != normalize_fee_category(fee.category):
+            fee.name = f"{new_category} Fee"
+
+        if "description" in data:
+            fee.description = (data.get("description") or "").strip() or None
+
+        if "due_date" in data:
+            due_str = (data.get("due_date") or "").strip()
+            if due_str:
+                try:
+                    fee.due_date = datetime.datetime.strptime(due_str, "%Y-%m-%d").date()
+                except ValueError:
+                    db.session.rollback()
+                    return jsonify({
+                        "success": False,
+                        "error": "Invalid due date format. Expected YYYY-MM-DD.",
+                        "code": "INVALID_DATE",
+                    }), 400
+            else:
+                fee.due_date = None
+
+        if "is_active" in data:
+            fee.is_active = _parse_bool_flag(data.get("is_active"), True)
+
+        old_amount = float(fee.amount or 0.0)
+        fee.amount = new_amount
+        fee.category = new_category
+
+        record_activity(
+            "finance",
+            "fee_structure_updated",
+            f"Updated '{new_category}' fee ID {fee.id} from K{old_amount:.2f} to K{new_amount:.2f}.",
+            school_id=school_id,
+            target_type="fee_structure",
+            target_id=str(fee.id),
+            commit=False,
+        )
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "success": False,
+            "error": f"Another active '{new_category}' fee structure already exists for this class and term.",
+            "code": "DUPLICATE_FEE_CATEGORY",
+        }), 409
+    except Exception:
+        db.session.rollback()
+        raise
+
+    return jsonify({
+        "success": True,
+        "message": f"'{new_category}' fee structure updated to K{new_amount:.2f}.",
+        "fee": {
+            "id": fee.id,
+            "class_id": fee.class_id,
+            "term_id": fee.term_id,
+            "category": fee.category,
+            "name": fee.name,
+            "amount": round(float(fee.amount), 2),
+            "description": fee.description or "",
+            "due_date": fee.due_date.isoformat() if fee.due_date else None,
+            "is_active": True if fee.is_active is None else bool(fee.is_active),
+        },
+    })
+
+
+@api.route("/admin/fees/<int:fee_id>", methods=["DELETE"])
+@login_required
+def api_admin_delete_fee(fee_id: int):
+    err = _require_role("admin")
+    if err:
+        return err
+    school_id = get_current_school_id()
+    fee = FeeStructure.query.filter_by(id=fee_id, school_id=school_id).first_or_404()
+    cat = normalize_fee_category(fee.category)
+    fee.is_active = False
+
+    record_activity(
+        "finance",
+        "fee_structure_archived",
+        f"Archived '{cat}' fee structure ID {fee.id} (K{float(fee.amount or 0.0):.2f}).",
+        school_id=school_id,
+        target_type="fee_structure",
+        target_id=str(fee.id),
+        commit=False,
+    )
+    db.session.commit()
+    return jsonify({"success": True, "message": f"'{cat}' fee category removed from active fees."})
 
 
 @api.route("/admin/manual-payment", methods=["POST"])
@@ -4358,9 +4704,16 @@ def _serialize_submission(sub: Submission, assignment: Assignment | None = None)
     a = assignment or sub.assignment
     max_marks = float(getattr(a, "max_marks", None) or 100.0) if a else 100.0
     grade_val = None
+    grade_desc = None
     if sub.marks is not None and max_marks > 0:
         pct = max(0.0, min(100.0, (float(sub.marks) / max_marks) * 100.0))
-        grade_val = calculate_grade(pct)
+        sub_scale = resolve_grading_scale(
+            school_class=(a.school_class if a else None),
+            school_id=sub.school_id,
+        )
+        g_info = evaluate_grade(pct, scale=sub_scale)
+        grade_val = g_info["grade"]
+        grade_desc = g_info["description"]
 
     attachments_payload = []
     if sub.attachments:
@@ -4408,6 +4761,7 @@ def _serialize_submission(sub: Submission, assignment: Assignment | None = None)
         "marks": sub.marks,
         "max_marks": max_marks,
         "grade": grade_val,
+        "grade_description": grade_desc,
         "feedback": sub.feedback or "",
         "graded_at": sub.graded_at.isoformat() if sub.graded_at else None,
         "returned_at": sub.returned_at.isoformat() if sub.returned_at else None,
@@ -4971,7 +5325,12 @@ def api_teacher_grade_submission(submission_id):
             n_type = "assignment_returned"
         else:
             pct = max(0.0, min(100.0, (float(sub.marks) / max_marks) * 100.0))
-            grade_str = calculate_grade(pct)
+            sub_scale = resolve_grading_scale(
+                school_class=assignment.school_class,
+                school_id=school_id,
+            )
+            g_info = evaluate_grade(pct, scale=sub_scale)
+            grade_str = f"Grade {g_info['grade']} - {g_info['description']}"
             stu_msg = f"Assignment '{assignment.title}' graded: {sub.marks:g}/{max_marks:g} ({grade_str}).{' Feedback: ' + feedback[:100] if feedback else ''}"
             par_msg = f"{stu.full_name}'s assignment '{assignment.title}' has been graded: {sub.marks:g}/{max_marks:g} ({grade_str})."
             n_type = "assignment_graded"
@@ -5005,10 +5364,13 @@ def api_teacher_results(class_id, subject_id, exam_id):
         return err
     school_id = get_current_school_id()
 
-    if not SchoolClass.query.filter_by(id=class_id, school_id=school_id).first():
+    target_cls = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first()
+    if not target_cls:
         return jsonify({"error": "Invalid class."}), 404
     subject = Subject.query.filter_by(id=subject_id, school_id=school_id).first_or_404()
     exam = Exam.query.filter_by(id=exam_id, school_id=school_id).first_or_404()
+    sheet_scale = resolve_grading_scale(exam=exam, school_class=target_cls, school_id=school_id)
+    sheet_scale_label = "ECZ GCE (1–9)" if sheet_scale == SCALE_ECZ_GCE else "ECZ CBC (1–5)"
 
     if current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
@@ -5045,9 +5407,12 @@ def api_teacher_results(class_id, subject_id, exam_id):
         return jsonify({
             "subject_name": subject.name,
             "exam_name": exam.name,
+            "grading_scale": sheet_scale,
+            "grading_scale_label": sheet_scale_label,
+            "scale_legend": get_grading_scale_legend(sheet_scale),
             "overall_status": overall_status,
             "students": [
-                {
+                (lambda g_eval: {
                     "id": s.id,
                     "admission_no": s.admission_no,
                     "first_name": s.first_name,
@@ -5055,8 +5420,9 @@ def api_teacher_results(class_id, subject_id, exam_id):
                     "marks": existing[s.id]["marks"] if s.id in existing else "",
                     "remarks": existing[s.id]["remarks"] if s.id in existing else "",
                     "status": existing[s.id]["status"] if s.id in existing else "draft",
-                    "grade": calculate_grade(existing[s.id]["marks"]) if s.id in existing else "—",
-                }
+                    "grade": g_eval["grade"] if g_eval else "—",
+                    "grade_description": g_eval["description"] if g_eval else "—",
+                })(evaluate_grade(existing[s.id]["marks"], scale=sheet_scale) if s.id in existing else None)
                 for s in students
             ],
         })
@@ -5104,11 +5470,9 @@ def api_teacher_results(class_id, subject_id, exam_id):
         if raw_val is None or raw_val == "":
             continue
         try:
-            score = float(raw_val)
-        except (ValueError, TypeError):
-            continue
-        if score < 0 or score > 100:
-            return jsonify({"error": f"Marks for {s.first_name} must be between 0 and 100."}), 400
+            score = validate_exam_score(raw_val)
+        except ValueError:
+            return jsonify({"error": f"Marks for {s.first_name} must be a valid number between 0 and 100."}), 400
 
         student_remark = remarks_map.get(str(s.id)) or remarks_map.get(s.id)
 
@@ -5995,11 +6359,15 @@ def api_student_overview():
             "academic_year": active_ay.year if active_ay else str(datetime.date.today().year),
         } if active_term_obj else None,
         "fee_balances": [
-            {
+            (lambda fs_sum: {
                 "term_id": t.id,
                 "term_name": t.name,
-                "balance": calculate_balance(stu.id, t.id, school_id),
-            }
+                "total_fees": fs_sum["total_fees"],
+                "amount_paid": fs_sum["amount_paid"],
+                "balance": fs_sum["balance"],
+                "credit_amount": fs_sum["credit_amount"],
+                "categories": fs_sum["categories"],
+            })(get_student_term_fee_summary(stu.id, t.id, school_id))
             for t in terms
         ],
         "payments": [
@@ -6017,14 +6385,17 @@ def api_student_overview():
             for p in payments
         ],
         "results": [
-            {
+            (lambda g_info: {
                 "id": r.id,
                 "subject": r.subject.name if r.subject else subj_map.get(r.subject_id, "—"),
                 "exam": r.exam.name if r.exam else "Exam",
                 "term_id": r.exam.term_id if r.exam else None,
                 "marks": r.marks,
-                "grade": calculate_grade(r.marks),
-            }
+                "grade": g_info["grade"],
+                "grade_description": g_info["description"],
+                "grading_scale": g_info["scale"],
+                "remarks": getattr(r, "remarks", "") or "",
+            })(evaluate_grade(r.marks, scale=resolve_grading_scale(exam=r.exam, school_class=stu.school_class, school_id=school_id)))
             for r in results
         ],
         "assignments": [
@@ -6803,22 +7174,29 @@ def api_parent_overview():
                 for n in child_notes
             ],
             "fee_balances": [
-                {
+                (lambda fs_sum: {
                     "term_id": t.id,
                     "term_name": t.name,
-                    "balance": calculate_balance(child.id, t.id, school_id),
-                }
+                    "total_fees": fs_sum["total_fees"],
+                    "amount_paid": fs_sum["amount_paid"],
+                    "balance": fs_sum["balance"],
+                    "credit_amount": fs_sum["credit_amount"],
+                    "categories": fs_sum["categories"],
+                })(get_student_term_fee_summary(child.id, t.id, school_id))
                 for t in terms
             ],
             "results": [
-                {
+                (lambda g_info: {
                     "id": r.id,
                     "subject": r.subject.name if r.subject else subj_map.get(r.subject_id, "—"),
                     "exam": r.exam.name if r.exam else "Exam",
                     "term_id": r.exam.term_id if r.exam else None,
                     "marks": r.marks,
-                    "grade": calculate_grade(r.marks),
-                }
+                    "grade": g_info["grade"],
+                    "grade_description": g_info["description"],
+                    "grading_scale": g_info["scale"],
+                    "remarks": getattr(r, "remarks", "") or "",
+                })(evaluate_grade(r.marks, scale=resolve_grading_scale(exam=r.exam, school_class=child.school_class, school_id=school_id)))
                 for r in results
             ],
             "attendance": [
@@ -7476,6 +7854,12 @@ def api_billing_receipt(payment_id):
     term = db.session.get(Term, payment.term_id)
     school_class = db.session.get(SchoolClass, student.class_id) if student and student.class_id else None
 
+    fee_summary = (
+        get_student_term_fee_summary(student.id, term.id, school_id=payment.school_id)
+        if (student and term)
+        else {"total_fees": 0.0, "amount_paid": 0.0, "balance": 0.0, "credit_amount": 0.0, "categories": []}
+    )
+
     return jsonify({
         "id": payment.id,
         "reference": payment.reference,
@@ -7497,7 +7881,11 @@ def api_billing_receipt(payment_id):
             "class_name": school_class.name if school_class else "—",
         },
         "term_name": term.name if term else "—",
-        "remaining_balance": calculate_balance(student.id, term.id, payment.school_id) if (student and term) else 0.0,
+        "total_term_fees": fee_summary["total_fees"],
+        "total_term_paid": fee_summary["amount_paid"],
+        "fee_breakdown": fee_summary["categories"],
+        "remaining_balance": fee_summary["balance"],
+        "credit_amount": fee_summary.get("credit_amount", 0.0),
     })
 
 
@@ -9058,28 +9446,42 @@ def api_admin_results_overview():
     classes = SchoolClass.query.filter_by(school_id=school_id).all()
     class_map = {c.id: c.name for c in classes}
 
+    school_rec = db.session.get(School, school_id)
+    exam_obj_map = {e.id: e for e in exams}
+    class_obj_map = {c.id: c for c in classes}
+
     rows = []
+    pass_count = 0
+    fail_count = 0
     for r in results:
         s = student_map.get(r.student_id)
+        s_cls = class_obj_map.get(s.class_id) if s else None
+        ex_obj = exam_obj_map.get(r.exam_id)
+        row_scale = resolve_grading_scale(exam=ex_obj, school_class=s_cls, school=school_rec, school_id=school_id)
+        g_info = evaluate_grade(r.marks, scale=row_scale)
+        if g_info["is_pass"]:
+            pass_count += 1
+        else:
+            fail_count += 1
         rows.append({
             "id": r.id,
             "student_id": r.student_id,
             "admission_no": s.admission_no if s else "—",
-            "student_name": f"{s.first_name} {s.last_name}" if s else "—",
+            "student_name": s.full_name if s else "—",
             "class_name": class_map.get(s.class_id, "—") if s else "—",
             "exam_id": r.exam_id,
             "exam_name": exam_map.get(r.exam_id, "—"),
             "subject_id": r.subject_id,
             "subject_name": subj_map.get(r.subject_id, "—"),
             "marks": r.marks,
-            "grade": calculate_grade(r.marks),
+            "grade": g_info["grade"],
+            "grade_description": g_info["description"],
+            "grading_scale": g_info["scale"],
             "status": getattr(r, "status", "published") or "published",
             "remarks": getattr(r, "remarks", "") or "",
         })
 
     avg_score = round(sum(r.marks for r in results) / len(results), 1) if results else 0.0
-    pass_count = sum(1 for r in results if r.marks >= 50)
-    fail_count = sum(1 for r in results if r.marks < 50)
 
     return jsonify({
         "results": rows,
@@ -9087,6 +9489,368 @@ def api_admin_results_overview():
         "average": avg_score,
         "pass_count": pass_count,
         "fail_count": fail_count,
+    })
+
+
+def _authorize_and_build_report_card(student_id: int, term_id: int, *, include_unapproved_for_admin: bool = False) -> tuple[dict | None, tuple | None]:
+    """
+    Shared report-card serializer enforcing strict role/school authorization and
+    unified ECZ CBC / GCE backend grading calculations.
+    """
+    if current_user.role == "superadmin" and not current_user.school_id:
+        stu = db.session.get(Student, student_id)
+        if not stu:
+            return None, (jsonify({"error": "Student not found."}), 404)
+        school_id = stu.school_id
+    else:
+        school_id = get_current_school_id()
+        stu = Student.query.filter_by(id=student_id, school_id=school_id).first()
+        if not stu:
+            return None, (jsonify({"error": "Student not found."}), 404)
+
+    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
+    if not term:
+        return None, (jsonify({"error": "Academic term not found."}), 404)
+
+    if current_user.role == "student":
+        own = _resolve_current_student(school_id)
+        if not own or own.id != stu.id:
+            return None, (jsonify({"error": "You can only access your own report card.", "code": "FORBIDDEN"}), 403)
+    elif current_user.role == "parent":
+        parent = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        is_linked = False
+        if parent:
+            if stu.parent_id == parent.id:
+                is_linked = True
+            elif ParentStudent.query.filter_by(school_id=school_id, parent_id=parent.id, student_id=stu.id).first():
+                is_linked = True
+        if not is_linked:
+            return None, (jsonify({"error": "You can only access report cards for your linked children.", "code": "FORBIDDEN"}), 403)
+    elif current_user.role not in ("admin", "teacher", "superadmin"):
+        return None, (jsonify({"error": "Unauthorized role.", "code": "FORBIDDEN"}), 403)
+
+    school_rec = db.session.get(School, school_id)
+    school_class = stu.school_class
+
+    q = (
+        Result.query.join(Exam)
+        .filter(
+            Result.school_id == school_id,
+            Result.student_id == stu.id,
+            Exam.term_id == term.id,
+        )
+    )
+    if not (include_unapproved_for_admin and current_user.role in ("admin", "superadmin")):
+        q = q.filter(Result.status.in_(["published", "approved"]) | Result.status.is_(None))
+
+    results = q.order_by(Result.subject_id.asc(), Result.id.asc()).all()
+    first_exam = results[0].exam if results else None
+    active_scale = resolve_grading_scale(
+        exam=first_exam,
+        school_class=(first_exam.school_class if first_exam and first_exam.school_class else school_class),
+        school=school_rec,
+        school_id=school_id,
+    )
+
+    subjects_payload = []
+    published_scores = []
+    published_entries = []
+    row_scales_seen = set()
+    for r in results:
+        row_cls = (r.exam.school_class if r.exam and r.exam.school_class else school_class)
+        row_scale = resolve_grading_scale(
+            exam=r.exam,
+            school_class=row_cls,
+            school=school_rec,
+            school_id=school_id,
+        )
+        g_info = evaluate_grade(r.marks, scale=row_scale)
+        st_val = getattr(r, "status", "published") or "published"
+        subj_name = r.subject.name if r.subject else "—"
+        subj_code = (r.subject.code or "") if r.subject else ""
+        subjects_payload.append({
+            "result_id": r.id,
+            "subject_id": r.subject_id,
+            "subject_name": subj_name,
+            "subject_code": subj_code,
+            "exam_id": r.exam_id,
+            "exam_name": r.exam.name if r.exam else "Term Exam",
+            "marks": round(float(r.marks), 2),
+            "grade": g_info["grade"],
+            "grade_description": g_info["description"],
+            "broad_category": g_info["broad_category"],
+            "grading_scale": g_info["scale"],
+            "grading_scale_pinned": bool(r.exam and normalize_grading_scale(getattr(r.exam, "grading_scale", None), allow_none=True)),
+            "status": st_val,
+            "remarks": (r.remarks or "").strip(),
+        })
+        if st_val in ("published", "approved"):
+            published_scores.append(r.marks)
+            row_scales_seen.add(row_scale)
+            published_entries.append({
+                "subject_id": r.subject_id,
+                "subject_name": subj_name,
+                "subject_code": subj_code,
+                "exam_id": r.exam_id,
+                "marks": r.marks,
+            })
+
+    overall = calculate_overall_performance(
+        published_scores,
+        scale=active_scale,
+        subject_entries=published_entries,
+    )
+
+    class_students = Student.query.filter_by(school_id=school_id, class_id=stu.class_id).all()
+    student_totals = {}
+    for cs in class_students:
+        c_res = (
+            Result.query.join(Exam)
+            .filter(
+                Result.school_id == school_id,
+                Result.student_id == cs.id,
+                Exam.term_id == term.id,
+                Result.status.in_(["published", "approved"]) | Result.status.is_(None),
+            )
+            .all()
+        )
+        student_totals[cs.id] = sum(cr.marks for cr in c_res) if c_res else 0.0
+    sorted_ranks = sorted(student_totals.items(), key=lambda x: x[1], reverse=True)
+    class_rank = next((idx + 1 for idx, (sid, _) in enumerate(sorted_ranks) if sid == stu.id), 1)
+
+    academic_year_label = (
+        (term.academic_year.year if term.academic_year else None)
+        or (school_class.academic_year if school_class and school_class.academic_year else None)
+        or (str(term.start_date.year) if term.start_date else str(datetime.date.today().year))
+    )
+
+    saved_remark = ReportCardRemark.query.filter_by(
+        school_id=school_id, student_id=stu.id, term_id=term.id
+    ).first()
+
+    all_subjects = Subject.query.filter_by(school_id=school_id).order_by(Subject.name.asc()).all()
+    term_exams = Exam.query.filter_by(school_id=school_id, term_id=term.id).order_by(Exam.id.asc()).all()
+
+    payload = {
+        "school": {
+            "id": school_rec.id if school_rec else school_id,
+            "name": school_rec.name if school_rec else "School",
+            "logo_url": sanitize_school_logo_url_for_display(school_rec.logo_url) if school_rec else "",
+            "address": (school_rec.address or "") if school_rec else "",
+            "phone": (school_rec.phone or "") if school_rec else "",
+            "email": (school_rec.email or "") if school_rec else "",
+        },
+        "student": {
+            "id": stu.id,
+            "admission_no": stu.admission_no,
+            "first_name": stu.first_name,
+            "middle_name": stu.middle_name or "",
+            "last_name": stu.last_name,
+            "full_name": stu.full_name,
+            "class_id": stu.class_id,
+            "class_name": school_class.name if school_class else "—",
+            "status": stu.status or "active",
+        },
+        "term": {
+            "id": term.id,
+            "name": term.name,
+            "academic_year": academic_year_label,
+        },
+        "grading_scale": overall["scale"],
+        "grading_scale_label": overall["scale_label"],
+        "grading_scale_note": overall["scale_note"],
+        "mixed_grading_scales": len(row_scales_seen) > 1,
+        "scale_legend": get_grading_scale_legend(overall["scale"]),
+        "subjects": subjects_payload,
+        "overall": {
+            "subject_count": overall["subject_count"],
+            "total_marks": overall["total_marks"],
+            "average": overall["average"],
+            "final_grade": overall["final_grade"],
+            "final_grade_description": overall["final_grade_description"],
+            "verdict": overall["verdict"],
+            "best_six_points": overall["best_six_points"],
+            "best_six_label": overall["best_six_label"],
+            "qualification": overall["qualification"],
+            "class_rank": class_rank,
+            "class_size": max(len(class_students), 1),
+        },
+        "class_teacher_remark": (saved_remark.class_teacher_remark or "") if saved_remark else "",
+        "headteacher_remark": (saved_remark.headteacher_remark or "") if saved_remark else "",
+        "available_subjects": [{"id": sb.id, "name": sb.name, "code": sb.code or ""} for sb in all_subjects],
+        "term_exams": [{"id": ex.id, "name": ex.name} for ex in term_exams],
+        "pdf_url": f"/student/report-card/{stu.id}/{term.id}",
+        "download_url": f"/student/report-card/{stu.id}/{term.id}?download=1",
+        "print_url": f"/student/report-card/{stu.id}/{term.id}?print=1",
+        "can_edit": current_user.role in ("admin", "superadmin"),
+    }
+    return payload, None
+
+
+@api.route("/report-cards/<int:student_id>/<int:term_id>", methods=["GET"])
+@login_required
+def api_get_report_card(student_id: int, term_id: int):
+    include_all = request.args.get("include_drafts", "").strip() in ("1", "true")
+    payload, err = _authorize_and_build_report_card(
+        student_id, term_id, include_unapproved_for_admin=include_all
+    )
+    if err:
+        return err
+    return jsonify(payload)
+
+
+@api.route("/admin/report-cards/<int:student_id>/<int:term_id>", methods=["PUT"])
+@login_required
+def api_admin_edit_report_card(student_id: int, term_id: int):
+    err = _require_role("admin", "superadmin")
+    if err:
+        return err
+
+    if current_user.role == "superadmin" and not current_user.school_id:
+        stu = db.session.get(Student, student_id)
+        if not stu:
+            return jsonify({"error": "Student not found."}), 404
+        school_id = stu.school_id
+    else:
+        school_id = get_current_school_id()
+        stu = Student.query.filter_by(id=student_id, school_id=school_id).first()
+        if not stu:
+            return jsonify({"error": "Student not found in your school."}), 404
+
+    term = Term.query.filter_by(id=term_id, school_id=school_id).first()
+    if not term:
+        return jsonify({"error": "Academic term not found in your school."}), 404
+
+    data = request.get_json(silent=True) or {}
+    entries = data.get("subjects") or data.get("results") or []
+    if not isinstance(entries, list):
+        return jsonify({"error": "Invalid subjects payload."}), 400
+
+    audit_changes: list[str] = []
+
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        res_id = item.get("result_id") or item.get("id")
+        raw_marks = item.get("marks")
+        raw_remarks = item.get("remarks")
+        raw_status = item.get("status")
+
+        if res_id:
+            res_obj = (
+                Result.query.join(Exam)
+                .filter(
+                    Result.id == int(res_id),
+                    Result.school_id == school_id,
+                    Result.student_id == stu.id,
+                    Exam.term_id == term.id,
+                )
+                .first()
+            )
+            if not res_obj:
+                return jsonify({"error": f"Result ID {res_id} does not belong to this student and term."}), 404
+
+            if raw_marks is not None and str(raw_marks).strip() != "":
+                try:
+                    new_score = validate_exam_score(raw_marks)
+                except ValueError as ve:
+                    return jsonify({"error": str(ve)}), 400
+                if float(res_obj.marks) != new_score:
+                    subj_label = res_obj.subject.name if res_obj.subject else f"Subject {res_obj.subject_id}"
+                    audit_changes.append(f"{subj_label}: {res_obj.marks} -> {new_score}")
+                    res_obj.marks = new_score
+
+            if raw_remarks is not None:
+                cleaned_rem = str(raw_remarks).strip()[:255] or None
+                if (res_obj.remarks or None) != cleaned_rem:
+                    res_obj.remarks = cleaned_rem
+                    audit_changes.append(f"remark updated on result #{res_obj.id}")
+
+            if raw_status in ("draft", "submitted", "approved", "published"):
+                res_obj.status = raw_status
+        else:
+            # Optional new subject entry on the report card
+            subj_id = item.get("subject_id")
+            exam_id = item.get("exam_id")
+            if not subj_id or raw_marks is None or str(raw_marks).strip() == "":
+                continue
+            try:
+                new_score = validate_exam_score(raw_marks)
+                subj_id_int = int(subj_id)
+            except (ValueError, TypeError) as ve:
+                return jsonify({"error": f"Invalid subject or score: {ve}"}), 400
+
+            subj_obj = Subject.query.filter_by(id=subj_id_int, school_id=school_id).first()
+            if not subj_obj:
+                return jsonify({"error": "Selected subject does not belong to your school."}), 404
+
+            if exam_id:
+                exam_obj = Exam.query.filter_by(id=int(exam_id), school_id=school_id, term_id=term.id).first()
+            else:
+                exam_obj = Exam.query.filter_by(school_id=school_id, term_id=term.id).first()
+            if not exam_obj:
+                return jsonify({"error": "A valid examination in this term is required to add a subject score."}), 400
+
+            existing_res = Result.query.filter_by(
+                school_id=school_id, student_id=stu.id, subject_id=subj_obj.id, exam_id=exam_obj.id
+            ).first()
+            cleaned_rem = str(raw_remarks).strip()[:255] or None if raw_remarks is not None else None
+            st_target = raw_status if raw_status in ("draft", "submitted", "approved", "published") else "published"
+            if existing_res:
+                existing_res.marks = new_score
+                existing_res.remarks = cleaned_rem
+                existing_res.status = st_target
+                audit_changes.append(f"{subj_obj.name}: updated to {new_score}")
+            else:
+                db.session.add(
+                    Result(
+                        school_id=school_id,
+                        student_id=stu.id,
+                        subject_id=subj_obj.id,
+                        exam_id=exam_obj.id,
+                        marks=new_score,
+                        status=st_target,
+                        remarks=cleaned_rem,
+                    )
+                )
+                audit_changes.append(f"{subj_obj.name}: added score {new_score}")
+
+    if "class_teacher_remark" in data or "headteacher_remark" in data:
+        rc_rem = ReportCardRemark.query.filter_by(
+            school_id=school_id, student_id=stu.id, term_id=term.id
+        ).first()
+        if not rc_rem:
+            rc_rem = ReportCardRemark(
+                school_id=school_id,
+                student_id=stu.id,
+                term_id=term.id,
+            )
+            db.session.add(rc_rem)
+
+        if "class_teacher_remark" in data:
+            rc_rem.class_teacher_remark = (data.get("class_teacher_remark") or "").strip()[:1000] or None
+            audit_changes.append("class_teacher_remark updated")
+        if "headteacher_remark" in data:
+            rc_rem.headteacher_remark = (data.get("headteacher_remark") or "").strip()[:1000] or None
+            audit_changes.append("headteacher_remark updated")
+        rc_rem.updated_by_user_id = current_user.id
+
+    summary = ", ".join(audit_changes[:8]) if audit_changes else "no field changes"
+    record_activity(
+        "academic",
+        "report_card_updated",
+        f"Report card updated for {stu.full_name} ({stu.admission_no}) in {term.name}: {summary}.",
+        school_id=school_id,
+        target_type="report_card",
+        target_id=f"{stu.id}:{term.id}",
+        commit=False,
+    )
+    db.session.commit()
+
+    payload, _ = _authorize_and_build_report_card(stu.id, term.id, include_unapproved_for_admin=True)
+    return jsonify({
+        "message": f"Report card for {stu.full_name} updated successfully.",
+        "report_card": payload,
     })
 
 
@@ -9101,6 +9865,7 @@ def api_admin_report_cards():
     class_id = request.args.get("class_id", type=int)
     term_id = request.args.get("term_id", type=int)
 
+    school_rec = db.session.get(School, school_id)
     classes = SchoolClass.query.filter_by(school_id=school_id, is_active=True).all()
     terms = Term.query.filter_by(school_id=school_id).all()
 
@@ -9109,10 +9874,15 @@ def api_admin_report_cards():
     if not term_id and terms:
         term_id = terms[0].id
 
+    selected_cls = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first() if class_id else None
+    active_scale = resolve_grading_scale(school_class=selected_cls, school=school_rec, school_id=school_id)
+    active_scale_label = "ECZ GCE (1–9)" if active_scale == SCALE_ECZ_GCE else "ECZ CBC (1–5)"
+
     students = Student.query.filter_by(school_id=school_id, class_id=class_id, status="active").order_by(Student.first_name.asc()).all()
 
     student_cards = []
-    student_scores = {}
+    student_overalls = {}
+    student_totals = {}
     for s in students:
         res = (
             Result.query.join(Exam)
@@ -9124,30 +9894,58 @@ def api_admin_report_cards():
             )
             .all()
         )
-        total = sum(r.marks for r in res) if res else 0.0
-        avg = round(total / len(res), 1) if res else 0.0
-        student_scores[s.id] = avg
+        first_ex = res[0].exam if res else None
+        stu_scale = resolve_grading_scale(
+            exam=first_ex,
+            school_class=(first_ex.school_class if first_ex and first_ex.school_class else selected_cls),
+            school=school_rec,
+            school_id=school_id,
+        )
+        stu_entries = [
+            {
+                "subject_id": r.subject_id,
+                "subject_name": r.subject.name if r.subject else "",
+                "subject_code": (r.subject.code or "") if r.subject else "",
+                "exam_id": r.exam_id,
+                "marks": r.marks,
+            }
+            for r in res
+        ]
+        ov = calculate_overall_performance([r.marks for r in res], scale=stu_scale, subject_entries=stu_entries)
+        student_overalls[s.id] = ov
+        student_totals[s.id] = ov["total_marks"]
 
-    sorted_ranks = sorted(student_scores.items(), key=lambda x: x[1], reverse=True)
+    sorted_ranks = sorted(student_totals.items(), key=lambda x: x[1], reverse=True)
     rank_map = {sid: idx + 1 for idx, (sid, _) in enumerate(sorted_ranks)}
 
     for s in students:
-        avg = student_scores.get(s.id, 0.0)
-        grade = calculate_grade(avg) if avg > 0 else "—"
+        ov = student_overalls[s.id]
         student_cards.append({
             "id": s.id,
             "admission_no": s.admission_no,
-            "name": f"{s.first_name} {s.last_name}",
-            "average": avg,
-            "final_grade": grade,
+            "name": s.full_name,
+            "subject_count": ov["subject_count"],
+            "total_marks": ov["total_marks"],
+            "average": ov["average"],
+            "final_grade": ov["final_grade"],
+            "final_grade_description": ov["final_grade_description"],
+            "verdict": ov["verdict"],
+            "grading_scale": ov["scale"],
+            "best_six_points": ov["best_six_points"],
+            "qualification": ov["qualification"],
             "class_rank": rank_map.get(s.id, 1),
             "class_size": len(students),
             "pdf_url": f"/student/report-card/{s.id}/{term_id}",
+            "download_url": f"/student/report-card/{s.id}/{term_id}?download=1",
+            "print_url": f"/student/report-card/{s.id}/{term_id}?print=1",
         })
 
     return jsonify({
         "class_id": class_id,
         "term_id": term_id,
+        "grading_scale": active_scale,
+        "grading_scale_label": active_scale_label,
+        "scale_legend": get_grading_scale_legend(active_scale),
         "classes": [{"id": c.id, "name": c.name} for c in classes],
         "terms": [{"id": t.id, "name": t.name} for t in terms],
         "student_cards": student_cards,
@@ -9166,6 +9964,7 @@ def api_admin_settings():
         return jsonify({"error": "School not found."}), 404
 
     if request.method == "GET":
+        cur_scale = resolve_grading_scale(school=school)
         return jsonify({
             "id": school.id,
             "name": school.name,
@@ -9173,8 +9972,24 @@ def api_admin_settings():
             "email": school.email,
             "phone": school.phone or "",
             "address": school.address or "",
-            "logo_url": school.logo_url or "",
+            "logo_url": sanitize_school_logo_url_for_display(school.logo_url),
             "currency": getattr(school, "currency", "ZMW") or "ZMW",
+            "boarding_enabled": bool(getattr(school, "boarding_enabled", False)),
+            "grading_scale": cur_scale,
+            "supported_grading_scales": [
+                {
+                    "id": SCALE_ECZ_CBC,
+                    "label": "ECZ CBC (1–5: Outstanding to Unsatisfactory)",
+                    "note": get_grading_scale_note(SCALE_ECZ_CBC),
+                    "legend": get_grading_scale_legend(SCALE_ECZ_CBC),
+                },
+                {
+                    "id": SCALE_ECZ_GCE,
+                    "label": "ECZ GCE / School Certificate (1–9: Upper Distinction to Fail / Unsatisfactory)",
+                    "note": get_grading_scale_note(SCALE_ECZ_GCE),
+                    "legend": get_grading_scale_legend(SCALE_ECZ_GCE),
+                },
+            ],
             "plan": school.plan,
             "billing_cycle": school.billing_cycle,
             "subscription_ends_at": school.subscription_ends_at.isoformat() if school.subscription_ends_at else None,
@@ -9184,17 +9999,45 @@ def api_admin_settings():
     name = (data.get("name") or "").strip()
     phone = (data.get("phone") or "").strip()
     address = (data.get("address") or "").strip()
-    logo_url = (data.get("logo_url") or "").strip()
+    raw_logo_url = data.get("logo_url")
     currency = (data.get("currency") or "ZMW").strip().upper()
+    raw_scale = data.get("grading_scale")
+
+    if raw_scale is not None and str(raw_scale).strip() != "":
+        try:
+            school.grading_scale = normalize_grading_scale(raw_scale, strict=True)
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+
+    if "logo_url" in data:
+        try:
+            validated_logo = validate_school_logo_url(raw_logo_url)
+        except ValueError as ve:
+            return jsonify({"error": str(ve), "code": "INVALID_LOGO_URL"}), 400
+    else:
+        validated_logo = school.logo_url or ""
 
     if name:
         school.name = name
     if phone:
         school.phone = phone
-    school.address = address
-    school.logo_url = logo_url
+    if "address" in data:
+        school.address = address
+    school.logo_url = validated_logo or None
     if currency in ("ZMW", "USD", "EUR", "GBP", "KES", "ZAR"):
         school.currency = currency
+    if "boarding_enabled" in data:
+        raw_boarding = data.get("boarding_enabled")
+        if isinstance(raw_boarding, bool):
+            school.boarding_enabled = raw_boarding
+        elif isinstance(raw_boarding, str) and raw_boarding.strip().lower() in ("true", "1", "yes", "on"):
+            school.boarding_enabled = True
+        elif isinstance(raw_boarding, str) and raw_boarding.strip().lower() in ("false", "0", "no", "off"):
+            school.boarding_enabled = False
+        elif isinstance(raw_boarding, (int, float)) and raw_boarding in (0, 1):
+            school.boarding_enabled = bool(raw_boarding)
+        else:
+            return jsonify({"error": "boarding_enabled must be a boolean value."}), 400
 
     record_activity(
         "school",
@@ -9215,9 +10058,11 @@ def api_admin_settings():
             "subdomain": school.subdomain,
             "email": school.email,
             "phone": school.phone,
-            "address": school.address,
-            "logo_url": school.logo_url,
+            "address": school.address or "",
+            "logo_url": sanitize_school_logo_url_for_display(school.logo_url),
             "currency": school.currency,
+            "boarding_enabled": bool(getattr(school, "boarding_enabled", False)),
+            "grading_scale": resolve_grading_scale(school=school),
         },
     })
 
@@ -10000,13 +10845,11 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
             continue
 
         for t in terms:
-            fee_struct = FeeStructure.query.filter_by(
-                school_id=school_id, class_id=stu.class_id, term_id=t.id
-            ).first()
-            if not fee_struct:
+            fee_summary = get_student_term_fee_summary(stu.id, t.id, school_id=school_id)
+            if not fee_summary["categories"]:
                 continue
 
-            balance = calculate_balance(stu.id, t.id, school_id)
+            balance = fee_summary["balance"]
             if balance <= 0:
                 continue  # Paid or zero balance strictly excluded
 
@@ -10051,7 +10894,7 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
                 "parent_id": parent.id if parent else None,
                 "parent_name": f"{parent.first_name} {parent.last_name}" if parent else "Parent",
                 "phone": norm_phone,
-                "total_fee": fee_struct.amount,
+                "total_fee": fee_summary["total_fees"],
                 "balance": balance,
                 "due_date": due_date.isoformat(),
                 "stage": stage,
@@ -10521,12 +11364,22 @@ def api_get_profile():
                 "plan": sch.plan,
             }
 
-    return jsonify({"profile": profile, "role_details": role_details})
+    can_edit_profile = current_user.role in ("admin", "superadmin")
+    return jsonify({
+        "profile": profile,
+        "role_details": role_details,
+        "can_edit_profile": can_edit_profile,
+    })
 
 
 @api.route("/profile", methods=["PUT"])
 @login_required
 def api_update_profile():
+    if current_user.role not in ("admin", "superadmin"):
+        return jsonify({
+            "error": "Profile editing is managed by your school administrator. Your profile is read-only.",
+            "code": "PROFILE_READ_ONLY",
+        }), 403
     data = request.get_json(silent=True) or request.form
     school_id = current_user.school_id
     role_type, rec = _get_linked_role_record(current_user)
@@ -10652,6 +11505,11 @@ def api_update_profile():
 @api.route("/profile/avatar", methods=["POST"])
 @login_required
 def api_upload_my_avatar():
+    if current_user.role not in ("admin", "superadmin"):
+        return jsonify({
+            "error": "Profile picture management is restricted to school administrators.",
+            "code": "PROFILE_READ_ONLY",
+        }), 403
     file = request.files.get("file") or request.files.get("avatar")
     if not file or not file.filename:
         return jsonify({"error": "Please select an image file to upload."}), 400
@@ -10712,6 +11570,11 @@ def api_upload_my_avatar():
 @api.route("/profile/avatar", methods=["DELETE"])
 @login_required
 def api_delete_my_avatar():
+    if current_user.role not in ("admin", "superadmin"):
+        return jsonify({
+            "error": "Profile picture management is restricted to school administrators.",
+            "code": "PROFILE_READ_ONLY",
+        }), 403
     role_type, rec = _get_linked_role_record(current_user)
     old_refs = {ref for ref in (current_user.avatar_path, getattr(rec, "avatar_path", None)) if ref}
 

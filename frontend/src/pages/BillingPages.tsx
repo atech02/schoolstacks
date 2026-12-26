@@ -551,6 +551,27 @@ export const ReceiptPage: React.FC = () => {
               </div>
             </div>
 
+            {Array.isArray(rcpt.fee_breakdown) && rcpt.fee_breakdown.length > 0 && (
+              <div className="border rounded-3 p-3 mb-4 bg-light small">
+                <div className="fw-bold text-muted text-uppercase mb-2" style={{ fontSize: '0.72rem' }}>
+                  Term Fee Category Breakdown
+                </div>
+                {rcpt.fee_breakdown.map((cat: any) => (
+                  <div key={cat.id || cat.category} className="d-flex justify-content-between py-1 border-bottom">
+                    <span>
+                      <strong>{cat.category}</strong>
+                      {cat.name && cat.name !== `${cat.category} Fee` ? ` (${cat.name})` : ''}
+                    </span>
+                    <span className="fw-semibold">K{Number(cat.amount || 0).toFixed(2)}</span>
+                  </div>
+                ))}
+                <div className="d-flex justify-content-between pt-2 fw-bold text-dark">
+                  <span>Total Term School Fees</span>
+                  <span>K{Number(rcpt.total_term_fees || 0).toFixed(2)}</span>
+                </div>
+              </div>
+            )}
+
             <div
               className="p-4 rounded-3 mb-4 d-flex justify-content-between align-items-center"
               style={{

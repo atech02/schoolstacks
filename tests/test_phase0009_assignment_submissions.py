@@ -519,13 +519,14 @@ def test_06_teacher_roster_grading_max_marks_and_return_for_correction(client, a
     assert ret.get_json()["submission"]["status"] == "returned"
     assert ret.get_json()["submission"]["allow_resubmit"] is True
 
-    # Grade within bounds succeeds with letter grade (90% -> 'A' on school scale)
+    # Grade within bounds succeeds with ECZ CBC grade (45/50 = 90% -> Grade '1' Outstanding)
     gr = client.post(
         f"/api/teacher/grade/{s2['id']}",
         json={"action": "grade", "marks": 45, "feedback": "Great correction!"},
     )
     assert gr.status_code == 200
-    assert gr.get_json()["submission"]["grade"] == "A"
+    assert gr.get_json()["submission"]["grade"] == "1"
+    assert gr.get_json()["submission"]["grade_description"] == "Outstanding"
 
 
 def test_07_parent_readonly_visibility_and_cross_school_isolation(client, academic_env):

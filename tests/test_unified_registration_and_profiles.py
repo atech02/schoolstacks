@@ -224,15 +224,16 @@ def test_1_teacher_registration_admin_edit_and_self_profile_update(client, two_s
     assert t_row["country"] == "Zambia"
     assert t_row["date_of_entry"] == "2024-01-15"
 
-    # Teacher logs in and updates own profile
+    # Teacher logs in and views own profile read-only; self-edits are rejected (Phase 0012)
     client.post("/api/auth/logout")
     _login(client, staff_no, "teacher123", "lusakaunity")
 
     prof = client.get("/api/profile").get_json()
     assert prof["profile"]["full_name"] == "Chipo Lombe Banda"
     assert prof["profile"]["city"] == "Lusaka"
+    assert prof["can_edit_profile"] is False
 
-    upd = client.put(
+    upd_forbidden = client.put(
         "/api/profile",
         json={
             "middle_name": "Kunda",
@@ -241,10 +242,27 @@ def test_1_teacher_registration_admin_edit_and_self_profile_update(client, two_s
             "subject_specialization": "Organic Chemistry",
         },
     )
-    assert upd.status_code == 200, upd.get_json()
-    assert upd.get_json()["profile"]["full_name"] == "Chipo Kunda Banda"
-    assert upd.get_json()["profile"]["city"] == "Ndola"
+    assert upd_forbidden.status_code == 403
 
+    # Authorized school administrator updates the teacher's profile
+    client.post("/api/auth/logout")
+    _login(client, "admin_a", "AdminPass123", "lusakaunity")
+    adm_upd = client.put(
+        f"/api/admin/teachers/{t_row['id']}",
+        json={
+            "first_name": "Chipo",
+            "middle_name": "Kunda",
+            "last_name": "Banda",
+            "phone": "0977111222",
+            "city": "Ndola",
+            "street_address": "12 Broadway",
+            "subject_specialization": "Organic Chemistry",
+        },
+    )
+    assert adm_upd.status_code == 200, adm_upd.get_json()
+
+    client.post("/api/auth/logout")
+    _login(client, staff_no, "teacher123", "lusakaunity")
     t_ov = client.get("/api/teacher/overview").get_json()
     assert t_ov["teacher"]["city"] == "Ndola"
     assert t_ov["teacher"]["specialization"] == "Organic Chemistry"
@@ -417,10 +435,11 @@ def test_4_parent_linked_to_multiple_children_and_portal_profiles(client, two_sc
     assert p_prof["profile"]["city"] == "Lusaka"
     assert len(p_prof["role_details"]["linked_students"]) == 2
 
-    # Student logs in, sees own profile + guardian, and cannot alter admission_no/date_of_entry
+    # Student logs in, sees own profile + guardian read-only, and cannot self-edit profile (Phase 0012)
     client.post("/api/auth/logout")
     _login(client, "LU-M1", "student123", "lusakaunity")
     s_prof = client.get("/api/profile").get_json()
+    assert s_prof["can_edit_profile"] is False
     assert len(s_prof["role_details"]["guardians"]) == 1
     assert s_prof["role_details"]["guardians"][0]["full_name"] == "Benson Chileshe Mulenga"
 
@@ -432,9 +451,10 @@ def test_4_parent_linked_to_multiple_children_and_portal_profiles(client, two_sc
             "date_of_entry": "2020-01-01",
         },
     )
-    assert s_upd.status_code == 200
-    assert s_upd.get_json()["profile"]["city"] == "Livingstone"
-    assert s_upd.get_json()["profile"]["identifier"] == "LU-M1"  # Read-only preserved!
+    assert s_upd.status_code == 403
+    s_after = client.get("/api/profile").get_json()
+    assert s_after["profile"]["city"] == ""
+    assert s_after["profile"]["identifier"] == "LU-M1"
 
 
 def test_5_and_7_profile_picture_blob_lifecycle_validation_and_tenant_isolation(app, client, two_schools, monkeypatch):

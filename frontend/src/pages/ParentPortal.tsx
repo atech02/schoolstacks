@@ -48,6 +48,7 @@ export const ParentPortal: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notesSearch, setNotesSearch] = useState('');
+  const [selectedReportTerm, setSelectedReportTerm] = useState('');
   const [notifications, setNotifications] = useState<any[]>([]);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
 
@@ -649,17 +650,48 @@ export const ParentPortal: React.FC = () => {
           {activeTab === 'results' && child && (
             <Card
               title={`Academic Results — ${child.first_name} ${child.last_name}`}
-              subtitle="Published and approved examination marks"
+              subtitle="Published examination marks and official term report card"
               actions={
-                child.terms?.[0]?.id ? (
-                  <a
-                    href={`/student/report-card/${child.id}/${child.terms[0].id}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="edu-btn edu-btn-accent edu-btn-sm text-decoration-none"
-                  >
-                    <i className="bi bi-file-earmark-pdf-fill me-1" /> Download Report Card
-                  </a>
+                (child.terms?.length > 0 || child.fee_balances?.length > 0) ? (
+                  <div className="d-flex flex-wrap align-items-center gap-2">
+                    <select
+                      className="edu-select py-1"
+                      style={{ width: 'auto' }}
+                      value={
+                        selectedReportTerm ||
+                        (child.terms?.[0]?.id
+                          ? String(child.terms[0].id)
+                          : child.fee_balances?.[0]?.term_id
+                          ? String(child.fee_balances[0].term_id)
+                          : '')
+                      }
+                      onChange={(e) => setSelectedReportTerm(e.target.value)}
+                    >
+                      {(child.terms?.length > 0 ? child.terms : child.fee_balances || []).map((t: any) => (
+                        <option key={t.id || t.term_id} value={t.id || t.term_id}>
+                          {t.name || t.term_name}
+                        </option>
+                      ))}
+                    </select>
+                    <a
+                      href={`/student/report-card/${child.id}/${
+                        selectedReportTerm || child.terms?.[0]?.id || child.fee_balances?.[0]?.term_id
+                      }?download=1`}
+                      className="edu-btn edu-btn-accent edu-btn-sm text-decoration-none"
+                    >
+                      <i className="bi bi-download me-1" /> Download
+                    </a>
+                    <a
+                      href={`/student/report-card/${child.id}/${
+                        selectedReportTerm || child.terms?.[0]?.id || child.fee_balances?.[0]?.term_id
+                      }?print=1`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="edu-btn edu-btn-outline edu-btn-sm text-decoration-none"
+                    >
+                      <i className="bi bi-printer me-1" /> Print
+                    </a>
+                  </div>
                 ) : undefined
               }
             >
@@ -670,11 +702,20 @@ export const ParentPortal: React.FC = () => {
                   { header: 'Exam', render: (r) => r.exam },
                   { header: 'Score', render: (r) => <span className="fw-bold">{r.marks}%</span> },
                   {
-                    header: 'Grade',
+                    header: 'ECZ Grade',
                     render: (r) => (
-                      <Badge variant={r.marks >= 50 ? 'success' : 'danger'}>{r.grade}</Badge>
+                      <Badge variant={r.marks >= 40 ? 'success' : 'danger'}>{r.grade}</Badge>
                     ),
                   },
+                  {
+                    header: 'Description',
+                    render: (r) => (
+                      <span className={`fw-semibold ${r.marks >= 40 ? 'text-dark' : 'text-danger'}`}>
+                        {r.grade_description || '—'}
+                      </span>
+                    ),
+                  },
+                  { header: 'Remarks', render: (r) => r.remarks || '—' },
                 ]}
               />
             </Card>
@@ -991,49 +1032,81 @@ export const ParentPortal: React.FC = () => {
           {/* ══ 10. FEES & PAYMENTS ══ */}
           {activeTab === 'fees' && child && (
             <div className="row g-4">
-              <div className="col-lg-5">
-                <Card title={`Fee Balances — ${child.first_name} ${child.last_name}`}>
-                  <DataTable
-                    rows={child.fee_balances || []}
-                    columns={[
-                      { header: 'Term', render: (b) => <span className="fw-bold">{b.term_name}</span> },
-                      {
-                        header: 'Balance (ZMW)',
-                        render: (b) => (
-                          <span className={`fw-bold ${b.balance > 0 ? 'text-danger' : 'text-success'}`}>
-                            K{Number(b.balance || 0).toFixed(2)}
-                          </span>
-                        ),
-                      },
-                      {
-                        header: 'Action',
-                        render: (b) =>
-                          b.balance > 0 ? (
-                            <Button
-                              size="sm"
-                              variant="accent"
-                              onClick={() => {
-                                setCheckoutItem({
-                                  studentId: child.id,
-                                  studentName: `${child.first_name} ${child.last_name}`,
-                                  termId: b.term_id,
-                                  termName: b.term_name,
-                                  balance: b.balance,
-                                });
-                                setPayAmount(String(b.balance));
-                              }}
-                            >
-                              Pay Now
-                            </Button>
+              <div className="col-lg-6">
+                <Card
+                  title={`Fee Breakdown & Balances — ${child.first_name} ${child.last_name}`}
+                  subtitle="Itemized school fee categories and total payable per term"
+                >
+                  {(child.fee_balances || []).length === 0 ? (
+                    <div className="text-muted small py-3 text-center">No fee statements available yet.</div>
+                  ) : (
+                    <div className="d-flex flex-column gap-3">
+                      {(child.fee_balances || []).map((b: any) => (
+                        <div key={b.term_id} className="border rounded-3 p-3 bg-light">
+                          <div className="d-flex justify-content-between align-items-center mb-2">
+                            <span className="fw-bold text-dark">{b.term_name}</span>
+                            {b.balance > 0 ? (
+                              <Button
+                                size="sm"
+                                variant="accent"
+                                onClick={() => {
+                                  setCheckoutItem({
+                                    studentId: child.id,
+                                    studentName: `${child.first_name} ${child.last_name}`,
+                                    termId: b.term_id,
+                                    termName: b.term_name,
+                                    balance: b.balance,
+                                  });
+                                  setPayAmount(String(b.balance));
+                                }}
+                              >
+                                Pay Now
+                              </Button>
+                            ) : (
+                              <Badge variant="success">Cleared</Badge>
+                            )}
+                          </div>
+
+                          {Array.isArray(b.categories) && b.categories.length > 0 ? (
+                            <div className="bg-white border rounded p-2 mb-2 small">
+                              {b.categories.map((cat: any) => (
+                                <div
+                                  key={cat.id || cat.category}
+                                  className="d-flex justify-content-between py-1 border-bottom"
+                                >
+                                  <span>
+                                    <strong>{cat.category}</strong>
+                                    {cat.name && cat.name !== `${cat.category} Fee` ? ` — ${cat.name}` : ''}
+                                  </span>
+                                  <span className="fw-semibold">K{Number(cat.amount || 0).toFixed(2)}</span>
+                                </div>
+                              ))}
+                              <div className="d-flex justify-content-between pt-2 fw-bold text-dark">
+                                <span>Total School Fees</span>
+                                <span>K{Number(b.total_fees || 0).toFixed(2)}</span>
+                              </div>
+                              <div className="d-flex justify-content-between pt-1 text-success">
+                                <span>Completed Payments</span>
+                                <span>- K{Number(b.amount_paid || 0).toFixed(2)}</span>
+                              </div>
+                            </div>
                           ) : (
-                            <Badge variant="success">Cleared</Badge>
-                          ),
-                      },
-                    ]}
-                  />
+                            <div className="small text-muted mb-2">No fee categories assigned for this term.</div>
+                          )}
+
+                          <div className="d-flex justify-content-between align-items-center small fw-bold">
+                            <span>Outstanding Balance</span>
+                            <span className={b.balance > 0 ? 'text-danger fs-6' : 'text-success fs-6'}>
+                              K{Number(b.balance || 0).toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </Card>
               </div>
-              <div className="col-lg-7">
+              <div className="col-lg-6">
                 <Card title="Payment History & Receipts">
                   <DataTable
                     rows={childPayments}
@@ -1137,7 +1210,7 @@ export const ParentPortal: React.FC = () => {
           {/* ══ 13. PROFILE & SETTINGS ══ */}
           {activeTab === 'profile' && (
             <div className="d-flex flex-column gap-3">
-              <UnifiedProfilePanel onProfileSaved={loadOverview} />
+              <UnifiedProfilePanel readOnly onProfileSaved={loadOverview} />
               <div className="d-flex justify-content-end">
                 <Button variant="outline" icon="bi-shield-lock" onClick={() => navigate('/change-password')}>
                   Change Account Password

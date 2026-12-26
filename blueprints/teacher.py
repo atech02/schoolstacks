@@ -36,6 +36,7 @@ from utils import (
     teacher_required,
     get_current_school_id,
     calculate_grade,
+    validate_exam_score,
     send_notification,
     allowed_file,
 )
@@ -409,9 +410,9 @@ def enter_marks(class_id, subject_id, exam_id):
                 return redirect(url_for("teacher.enter_results"))
 
             try:
-                marks_val = float(marks)
+                marks_val = validate_exam_score(marks)
             except (ValueError, TypeError):
-                flash("Invalid marks entered", "danger")
+                flash("Marks must be a valid number between 0 and 100", "danger")
                 return redirect(url_for("teacher.enter_results"))
 
             existing = Result.query.filter_by(

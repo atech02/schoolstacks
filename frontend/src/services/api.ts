@@ -17,6 +17,8 @@ export interface UserInfo {
   has_avatar?: boolean;
   avatar_url?: string | null;
   role: 'superadmin' | 'admin' | 'teacher' | 'student' | 'parent';
+  is_librarian?: boolean;
+  has_library_access?: boolean;
   school_id: number | null;
   school_name?: string | null;
   student_id: number | null;
@@ -34,6 +36,8 @@ export interface SchoolInfo {
   address: string | null;
   plan: 'free' | 'starter' | 'growth' | 'enterprise';
   billing_cycle: 'monthly' | 'yearly';
+  currency?: string;
+  boarding_enabled?: boolean;
   is_active: boolean;
   on_trial: boolean;
   subscription_active: boolean;

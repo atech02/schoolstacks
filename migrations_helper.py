@@ -17,6 +17,8 @@ REQUIRED_COLUMNS = {
         ("suspended_at", "TIMESTAMP"),
         ("suspension_reason", "TEXT"),
         ("currency", "VARCHAR(10) DEFAULT 'ZMW'"),
+        ("grading_scale", "VARCHAR(20) DEFAULT 'ECZ_CBC'"),
+        ("boarding_enabled", "BOOLEAN DEFAULT FALSE"),
     ],
     "users": [
         ("last_login_at", "TIMESTAMP"),
@@ -94,6 +96,7 @@ REQUIRED_COLUMNS = {
         ("grade_level", "VARCHAR(50)"),
         ("academic_year", "VARCHAR(50)"),
         ("class_teacher_id", "INTEGER"),
+        ("grading_scale", "VARCHAR(20)"),
     ],
     "subjects": [
         ("is_active", "BOOLEAN DEFAULT TRUE"),
@@ -109,6 +112,7 @@ REQUIRED_COLUMNS = {
         ("status", "VARCHAR(30) DEFAULT 'scheduled'"),
         ("start_date", "DATE"),
         ("end_date", "DATE"),
+        ("grading_scale", "VARCHAR(20)"),
     ],
     "timetables": [
         ("room", "VARCHAR(50)"),
@@ -131,6 +135,7 @@ REQUIRED_COLUMNS = {
         ("category", "VARCHAR(50) DEFAULT 'Tuition'"),
         ("description", "TEXT"),
         ("due_date", "DATE"),
+        ("is_active", "BOOLEAN DEFAULT TRUE"),
     ],
     "assignments": [
         ("assignment_date", "DATE"),
@@ -176,7 +181,29 @@ REQUIRED_COLUMNS = {
 def ensure_schema_columns(db):
     """Add missing tables/columns to existing databases safely without destructive operations."""
     try:
-        from models import AttendanceSession, CalendarEvent, ClassroomNote, SubmissionAttachment
+        from models import (
+            AttendanceSession,
+            BoardingAllocation,
+            BoardingBed,
+            BoardingHouse,
+            BoardingRoom,
+            CalendarEvent,
+            ClassroomNote,
+            LibraryAccessionSequence,
+            LibraryBook,
+            LibraryBookCopy,
+            LibraryCategory,
+            LibraryShelf,
+            LibraryStaffPermission,
+            LibraryStocktake,
+            LibraryStocktakeScan,
+            ReportCardRemark,
+            StaffAttendanceAuditLog,
+            StaffAttendanceRecord,
+            StaffMember,
+            StaffRollCallSession,
+            SubmissionAttachment,
+        )
         db.Model.metadata.create_all(
             db.engine,
             tables=[
@@ -184,6 +211,23 @@ def ensure_schema_columns(db):
                 ClassroomNote.__table__,
                 SubmissionAttachment.__table__,
                 CalendarEvent.__table__,
+                ReportCardRemark.__table__,
+                LibraryStaffPermission.__table__,
+                LibraryAccessionSequence.__table__,
+                LibraryCategory.__table__,
+                LibraryShelf.__table__,
+                LibraryBook.__table__,
+                LibraryBookCopy.__table__,
+                LibraryStocktake.__table__,
+                LibraryStocktakeScan.__table__,
+                BoardingHouse.__table__,
+                BoardingRoom.__table__,
+                BoardingBed.__table__,
+                BoardingAllocation.__table__,
+                StaffMember.__table__,
+                StaffRollCallSession.__table__,
+                StaffAttendanceRecord.__table__,
+                StaffAttendanceAuditLog.__table__,
             ],
             checkfirst=True,
         )
@@ -245,6 +289,28 @@ def ensure_schema_columns(db):
         except Exception as exc:
             db.session.rollback()
             logger.debug("Could not backfill result status: %s", exc)
+
+    # Non-destructive partial unique index on active fee categories (local/dev parity with migration 0012)
+    if "fee_structures" in existing_tables:
+        try:
+            dialect = db.engine.dialect.name
+            if dialect == "postgresql":
+                norm_expr = "lower(coalesce(nullif(regexp_replace(btrim(coalesce(category, '')), '\\s+', ' ', 'g'), ''), 'tuition'))"
+                active_pred = "(is_active IS TRUE OR is_active IS NULL) AND class_id IS NOT NULL AND term_id IS NOT NULL"
+            else:
+                norm_expr = "lower(coalesce(nullif(trim(coalesce(category, '')), ''), 'tuition'))"
+                active_pred = "(is_active = 1 OR is_active IS NULL) AND class_id IS NOT NULL AND term_id IS NOT NULL"
+            db.session.execute(
+                text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS uq_fee_structures_active_category "
+                    f"ON fee_structures (school_id, class_id, term_id, ({norm_expr})) "
+                    f"WHERE {active_pred}"
+                )
+            )
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.debug("Could not ensure uq_fee_structures_active_category index: %s", exc)
 
     # NOTE: Do NOT modify or overwrite alembic_version during application startup.
     # Alembic revision state is managed exclusively by `flask db upgrade`.
