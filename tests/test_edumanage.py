@@ -732,6 +732,7 @@ def test_superadmin_school_inspection_activity_and_audit_controls(client, seed_t
     )
     assert sa_login.status_code == 200
     assert sa_login.get_json()["user"]["role"] == "superadmin"
+    sa_csrf = client.get("/api/bootstrap").get_json()["csrf_token"]
 
     # 3. Verify Superadmin Overview metrics & revenue separation
     ov_resp = client.get("/api/superadmin/overview")
@@ -771,6 +772,7 @@ def test_superadmin_school_inspection_activity_and_audit_controls(client, seed_t
     unpaid_upgrade = client.post(
         f"/api/superadmin/schools/{ids['school_b_id']}/plan",
         json={"plan": "enterprise", "reason": "Try unpaid upgrade"},
+        headers={"X-CSRFToken": sa_csrf},
     )
     assert unpaid_upgrade.status_code == 400
     assert "verified subscription payment" in unpaid_upgrade.get_json()["error"].lower()
@@ -779,6 +781,7 @@ def test_superadmin_school_inspection_activity_and_audit_controls(client, seed_t
     susp_resp = client.post(
         f"/api/superadmin/schools/{ids['school_a_id']}/status",
         json={"action": "suspend", "reason": "Compliance review test"},
+        headers={"X-CSRFToken": sa_csrf},
     )
     assert susp_resp.status_code == 200
     assert susp_resp.get_json()["school"]["is_active"] is False
@@ -807,9 +810,11 @@ def test_superadmin_school_inspection_activity_and_audit_controls(client, seed_t
         "/api/auth/login",
         json={"username": "superadmin", "password": "SuperAdmin123!"},
     )
+    sa_csrf_2 = client.get("/api/bootstrap").get_json()["csrf_token"]
     react_resp = client.post(
         f"/api/superadmin/schools/{ids['school_a_id']}/status",
         json={"action": "activate", "reason": "Compliance review cleared"},
+        headers={"X-CSRFToken": sa_csrf_2},
     )
     assert react_resp.status_code == 200
     assert react_resp.get_json()["school"]["is_active"] is True
@@ -1260,8 +1265,9 @@ def test_teacher_permissions_attendance_once_per_day_and_assignment_attachment(c
     assert ids["class_a_id"] in assigned_class_ids
     assert class_b_id not in assigned_class_ids
 
-    # 3. Attendance once-per-day enforcement
-    today_str = "2026-06-15"
+    # 3. Attendance once-per-day enforcement (must use current school date)
+    from utils import get_school_today
+    today_str = get_school_today().isoformat()
     # First roll call
     att1 = client.post(
         f"/api/teacher/attendance/{ids['class_a_id']}",

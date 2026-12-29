@@ -1,15 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../services/api';
+import { useSaveState } from '../hooks/useSaveState';
 import { AlertBanner, Badge, Button, Card, FormField, LoadingState, Modal, StatCard } from './ui';
+import { SaveStateIndicator } from './ui/SaveStateIndicator';
 
 interface StaffRollCallPanelProps {
   schoolName: string;
+  onUnsavedChange?: (hasUnsaved: boolean) => void;
 }
 
 type StaffTab = 'daily' | 'directory' | 'summaries' | 'history' | 'audit';
+type StaffDraftEntry = { status: string; arrival_time: string; remarks: string };
+type StaffRollCallDraftMap = Record<number, StaffDraftEntry>;
 const ATTENDANCE_STATUSES = ['Present', 'Absent', 'Late', 'Excused', 'Sick'] as const;
 
-export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolName }) => {
+export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({
+  schoolName,
+  onUnsavedChange,
+}) => {
   const [subTab, setSubTab] = useState<StaffTab>('daily');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -20,7 +28,8 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
   const [dailyData, setDailyData] = useState<any>(null);
   const [searchQ, setSearchQ] = useState('');
   const [unmarkedOnly, setUnmarkedOnly] = useState(false);
-  const [draftMarks, setDraftMarks] = useState<Record<number, { status: string; arrival_time: string; remarks: string }>>({});
+  const [corrSaving, setCorrSaving] = useState(false);
+  const [staffSaving, setStaffSaving] = useState(false);
 
   // Directory & sync state
   const [staffList, setStaffList] = useState<any[]>([]);
@@ -64,27 +73,96 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
     reason: string;
   }>({ open: false, record: null, status: 'Present', arrival_time: '', remarks: '', reason: '' });
 
-  const loadDaily = useCallback(async (targetDate: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiFetch(`/api/staff-roll-call/daily?date=${targetDate}`);
-      setDailyData(res);
-      const nextDraft: Record<number, { status: string; arrival_time: string; remarks: string }> = {};
-      for (const row of res.rows || []) {
-        nextDraft[row.staff.id] = {
-          status: row.record?.status || '',
-          arrival_time: row.record?.arrival_time || '',
-          remarks: row.record?.remarks || '',
-        };
+  const rollCallSave = useSaveState<StaffRollCallDraftMap>({
+    initialValue: {},
+    enabled: true,
+    warnOnUnload: true,
+    onSave: async (submitted) => {
+      setError(null);
+      setMessage(null);
+      const entries: any[] = [];
+      for (const row of dailyData?.rows || []) {
+        if (row.is_self || row.record) continue; // Only bulk-save newly unmarked non-self rows; existing marks use Correction modal
+        const d = submitted[row.staff.id];
+        if (d && d.status) {
+          entries.push({
+            staff_member_id: row.staff.id,
+            status: d.status,
+            arrival_time: d.arrival_time || undefined,
+            remarks: d.remarks || undefined,
+          });
+        }
       }
-      setDraftMarks(nextDraft);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load daily staff roll call.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      if (entries.length === 0) {
+        throw new Error(
+          'Select a status for at least one unmarked staff member before saving. Use Correct on already marked staff.'
+        );
+      }
+      const res = await apiFetch('/api/staff-roll-call/daily', {
+        method: 'POST',
+        body: JSON.stringify({ attendance_date: attDate, entries }),
+      });
+      setMessage(res.message || 'Daily roll call saved.');
+      const refreshedDraft = await loadDaily(attDate, { syncDraft: false });
+      return refreshedDraft ?? submitted;
+    },
+  });
+
+  const draftMarks = rollCallSave.draft;
+  const syncRollCallFromServer = rollCallSave.syncFromServer;
+
+  const updateStaffDraft = (staffId: number, patch: Partial<StaffDraftEntry>) => {
+    rollCallSave.setDraft((prev) => ({
+      ...prev,
+      [staffId]: {
+        ...(prev[staffId] || { status: '', arrival_time: '', remarks: '' }),
+        ...patch,
+      },
+    }));
+  };
+
+  useEffect(() => {
+    onUnsavedChange?.(rollCallSave.isDirty || rollCallSave.isSaving);
+  }, [onUnsavedChange, rollCallSave.isDirty, rollCallSave.isSaving]);
+
+  useEffect(() => {
+    return () => {
+      onUnsavedChange?.(false);
+    };
+  }, [onUnsavedChange]);
+
+  const loadDaily = useCallback(
+    async (
+      targetDate: string,
+      options?: { syncDraft?: boolean }
+    ): Promise<StaffRollCallDraftMap | null> => {
+      const shouldSyncDraft = options?.syncDraft !== false;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await apiFetch(`/api/staff-roll-call/daily?date=${targetDate}`);
+        setDailyData(res);
+        const nextDraft: StaffRollCallDraftMap = {};
+        for (const row of res.rows || []) {
+          nextDraft[row.staff.id] = {
+            status: row.record?.status || '',
+            arrival_time: row.record?.arrival_time || '',
+            remarks: row.record?.remarks || '',
+          };
+        }
+        if (shouldSyncDraft) {
+          syncRollCallFromServer(nextDraft, { force: true });
+        }
+        return nextDraft;
+      } catch (err: any) {
+        setError(err?.message || 'Failed to load daily staff roll call.');
+        return null;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [syncRollCallFromServer]
+  );
 
   const loadDirectory = useCallback(async (pageNum: number = dirPage) => {
     try {
@@ -130,41 +208,38 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
     if (subTab === 'history' || subTab === 'audit') loadHistoryAndAudit();
   }, [subTab, summaryPeriod, attDate, loadDirectory, loadSummary, loadHistoryAndAudit]);
 
+  const handleChangeAttDate = (nextDate: string) => {
+    if (nextDate === attDate) return;
+    if (rollCallSave.isDirty || rollCallSave.isSaving) {
+      const leave = window.confirm(
+        'You have unsaved staff roll call entries. Change date and discard your unsaved changes?'
+      );
+      if (!leave) return;
+      rollCallSave.resetToSaved();
+    }
+    setAttDate(nextDate);
+  };
+
+  const handleSelectSubTab = (nextTab: StaffTab) => {
+    if (nextTab === subTab) return;
+    if (subTab === 'daily' && (rollCallSave.isDirty || rollCallSave.isSaving)) {
+      const leave = window.confirm(
+        'You have unsaved staff roll call entries. Switch tab and discard your unsaved changes?'
+      );
+      if (!leave) return;
+      rollCallSave.resetToSaved();
+    }
+    setSubTab(nextTab);
+  };
+
   const handleSaveDaily = async () => {
-    setError(null);
-    setMessage(null);
-    const entries: any[] = [];
-    for (const row of dailyData?.rows || []) {
-      if (row.is_self || row.record) continue; // Only bulk-save newly unmarked non-self rows; existing marks use Correction modal
-      const d = draftMarks[row.staff.id];
-      if (d && d.status) {
-        entries.push({
-          staff_member_id: row.staff.id,
-          status: d.status,
-          arrival_time: d.arrival_time || undefined,
-          remarks: d.remarks || undefined,
-        });
-      }
-    }
-    if (entries.length === 0) {
-      setError('Select a status for at least one unmarked staff member before saving. Use Correct on already marked staff.');
-      return;
-    }
-    try {
-      const res = await apiFetch('/api/staff-roll-call/daily', {
-        method: 'POST',
-        body: JSON.stringify({ attendance_date: attDate, entries }),
-      });
-      setMessage(res.message || 'Daily roll call saved.');
-      await loadDaily(attDate);
-    } catch (err: any) {
-      setError(err?.message || 'Could not save daily roll call.');
-    }
+    await rollCallSave.save();
   };
 
   const handleCorrectRecord = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!corrModal.record) return;
+    if (corrSaving || !corrModal.record) return;
+    setCorrSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -179,14 +254,18 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
       });
       setMessage(res.message || 'Attendance corrected and logged.');
       setCorrModal({ open: false, record: null, status: 'Present', arrival_time: '', remarks: '', reason: '' });
-      await loadDaily(attDate);
+      await loadDaily(attDate, { syncDraft: !rollCallSave.isDirty });
     } catch (err: any) {
       setError(err?.message || 'Could not save correction.');
+    } finally {
+      setCorrSaving(false);
     }
   };
 
   const handleSaveStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (staffSaving) return;
+    setStaffSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -211,6 +290,8 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
       await Promise.all([loadDirectory(), loadDaily(attDate)]);
     } catch (err: any) {
       setError(err?.message || 'Could not save staff member.');
+    } finally {
+      setStaffSaving(false);
     }
   };
 
@@ -342,7 +423,7 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
               background: subTab === t.id ? '#002583' : undefined,
               borderColor: subTab === t.id ? '#002583' : undefined,
             }}
-            onClick={() => setSubTab(t.id)}
+            onClick={() => handleSelectSubTab(t.id)}
           >
             <i className={`bi ${t.icon} me-1`} />
             {t.label}
@@ -364,14 +445,45 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
           <Card>
             <div className="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-3">
               <div className="d-flex flex-wrap gap-2 align-items-center">
-                <input type="date" className="edu-input" style={{ width: 'auto' }} value={attDate} onChange={(e) => setAttDate(e.target.value)} />
+                <input
+                  type="date"
+                  className="edu-input"
+                  style={{ width: 'auto' }}
+                  value={attDate}
+                  onChange={(e) => handleChangeAttDate(e.target.value)}
+                />
                 <input className="edu-input" style={{ maxWidth: '220px' }} placeholder="Search staff..." value={searchQ} onChange={(e) => setSearchQ(e.target.value)} />
                 <label className="form-check-label small d-flex align-items-center gap-1">
                   <input type="checkbox" className="form-check-input mt-0" checked={unmarkedOnly} onChange={(e) => setUnmarkedOnly(e.target.checked)} />
                   Unmarked only
                 </label>
               </div>
-              <Button variant="primary" icon="bi-save-fill" onClick={handleSaveDaily}>Save All Unmarked</Button>
+              <div className="d-flex flex-wrap gap-2 align-items-center">
+                <SaveStateIndicator
+                  status={rollCallSave.status}
+                  error={rollCallSave.error}
+                  lastSavedAt={rollCallSave.lastSavedAt}
+                />
+                {rollCallSave.isDirty && (
+                  <Button
+                    variant="outline"
+                    icon="bi-x-circle"
+                    disabled={rollCallSave.isSaving}
+                    onClick={rollCallSave.resetToSaved}
+                  >
+                    Cancel
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  icon="bi-save-fill"
+                  disabled={rollCallSave.isSaving || !rollCallSave.isDirty}
+                  aria-busy={rollCallSave.isSaving}
+                  onClick={handleSaveDaily}
+                >
+                  {rollCallSave.isSaving ? 'Saving Roll Call...' : 'Save All Unmarked'}
+                </Button>
+              </div>
             </div>
 
             {loading ? <LoadingState message="Loading register..." /> : filteredRows.length === 0 ? (
@@ -433,8 +545,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                             <select
                               className="form-select"
                               style={{ minHeight: '40px' }}
+                              disabled={rollCallSave.isSaving}
                               value={draft.status}
-                              onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, status: e.target.value } })}
+                              onChange={(e) => updateStaffDraft(sm.id, { status: e.target.value })}
                             >
                               <option value="">— Select Status —</option>
                               {ATTENDANCE_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}
@@ -445,8 +558,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                                   type="time"
                                   className="form-control"
                                   style={{ minHeight: '40px' }}
+                                  disabled={rollCallSave.isSaving}
                                   value={draft.arrival_time}
-                                  onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, arrival_time: e.target.value } })}
+                                  onChange={(e) => updateStaffDraft(sm.id, { arrival_time: e.target.value })}
                                 />
                               </div>
                               <div className="col-7">
@@ -454,8 +568,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                                   className="form-control"
                                   style={{ minHeight: '40px' }}
                                   placeholder="Remarks"
+                                  disabled={rollCallSave.isSaving}
                                   value={draft.remarks}
-                                  onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, remarks: e.target.value } })}
+                                  onChange={(e) => updateStaffDraft(sm.id, { remarks: e.target.value })}
                                 />
                               </div>
                             </div>
@@ -499,8 +614,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                               ) : (
                                 <select
                                   className="form-select form-select-sm"
+                                  disabled={rollCallSave.isSaving}
                                   value={draft.status}
-                                  onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, status: e.target.value } })}
+                                  onChange={(e) => updateStaffDraft(sm.id, { status: e.target.value })}
                                 >
                                   <option value="">— Mark —</option>
                                   {ATTENDANCE_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}
@@ -512,8 +628,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                                 <input
                                   type="time"
                                   className="form-control form-control-sm"
+                                  disabled={rollCallSave.isSaving}
                                   value={draft.arrival_time}
-                                  onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, arrival_time: e.target.value } })}
+                                  onChange={(e) => updateStaffDraft(sm.id, { arrival_time: e.target.value })}
                                 />
                               )}
                             </td>
@@ -522,8 +639,9 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                                 <input
                                   className="form-control form-control-sm"
                                   placeholder="Remarks"
+                                  disabled={rollCallSave.isSaving}
                                   value={draft.remarks}
-                                  onChange={(e) => setDraftMarks({ ...draftMarks, [sm.id]: { ...draft, remarks: e.target.value } })}
+                                  onChange={(e) => updateStaffDraft(sm.id, { remarks: e.target.value })}
                                 />
                               )}
                             </td>
@@ -611,8 +729,10 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
                   Eligible for Daily Full-Time Roll Call
                 </label>
                 <div className="d-flex gap-2 mt-1">
-                  <Button type="submit" variant="primary">{staffForm.id ? 'Update Staff' : 'Register Staff'}</Button>
-                  {staffForm.id && <Button type="button" variant="outline" onClick={() => setStaffForm({ id: null, staff_no: '', first_name: '', last_name: '', email: '', phone: '', staff_category: 'support', job_title: '', employment_type: 'full_time', employment_status: 'active', roll_call_eligible: true, hire_date: '' })}>Cancel</Button>}
+                  <Button type="submit" variant="primary" disabled={staffSaving} aria-busy={staffSaving}>
+                    {staffSaving ? 'Saving...' : staffForm.id ? 'Update Staff' : 'Register Staff'}
+                  </Button>
+                  {staffForm.id && <Button type="button" variant="outline" disabled={staffSaving} onClick={() => setStaffForm({ id: null, staff_no: '', first_name: '', last_name: '', email: '', phone: '', staff_category: 'support', job_title: '', employment_type: 'full_time', employment_status: 'active', roll_call_eligible: true, hire_date: '' })}>Cancel</Button>}
                 </div>
               </form>
             </Card>
@@ -795,23 +915,25 @@ export const StaffRollCallPanel: React.FC<StaffRollCallPanelProps> = ({ schoolNa
         </Card>
       )}
 
-      <Modal open={corrModal.open} title="Correct Staff Attendance Record" onClose={() => setCorrModal({ ...corrModal, open: false })}>
+      <Modal open={corrModal.open} title="Correct Staff Attendance Record" onClose={() => { if (!corrSaving) setCorrModal({ ...corrModal, open: false }); }}>
         <form onSubmit={handleCorrectRecord} className="d-flex flex-column gap-2">
           <FormField label="New Status">
-            <select className="edu-select" value={corrModal.status} onChange={(e) => setCorrModal({ ...corrModal, status: e.target.value })}>
+            <select className="edu-select" disabled={corrSaving} value={corrModal.status} onChange={(e) => setCorrModal({ ...corrModal, status: e.target.value })}>
               {ATTENDANCE_STATUSES.map((st) => <option key={st} value={st}>{st}</option>)}
             </select>
           </FormField>
           <FormField label="Arrival Time (HH:MM)">
-            <input className="edu-input" type="time" value={corrModal.arrival_time} onChange={(e) => setCorrModal({ ...corrModal, arrival_time: e.target.value })} />
+            <input className="edu-input" type="time" disabled={corrSaving} value={corrModal.arrival_time} onChange={(e) => setCorrModal({ ...corrModal, arrival_time: e.target.value })} />
           </FormField>
           <FormField label="Remarks">
-            <input className="edu-input" value={corrModal.remarks} onChange={(e) => setCorrModal({ ...corrModal, remarks: e.target.value })} />
+            <input className="edu-input" disabled={corrSaving} value={corrModal.remarks} onChange={(e) => setCorrModal({ ...corrModal, remarks: e.target.value })} />
           </FormField>
           <FormField label="Mandatory Reason for Correction">
-            <input className="edu-input" required value={corrModal.reason} onChange={(e) => setCorrModal({ ...corrModal, reason: e.target.value })} placeholder="Explain why this attendance record is being changed" />
+            <input className="edu-input" required disabled={corrSaving} value={corrModal.reason} onChange={(e) => setCorrModal({ ...corrModal, reason: e.target.value })} placeholder="Explain why this attendance record is being changed" />
           </FormField>
-          <Button type="submit" variant="primary">Save Audited Correction</Button>
+          <Button type="submit" variant="primary" disabled={corrSaving} aria-busy={corrSaving}>
+            {corrSaving ? 'Saving Correction...' : 'Save Audited Correction'}
+          </Button>
         </form>
       </Modal>
     </div>

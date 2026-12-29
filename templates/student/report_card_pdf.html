@@ -299,20 +299,68 @@
             margin-top: 20px;
             padding-top: 10px;
             border-top: 1px solid #e2e8f0;
+            page-break-inside: avoid;
+            break-inside: avoid;
         }
         .sign-box {
             text-align: center;
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+        }
+        .sign-visual {
+            min-height: 48px;
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+            margin-bottom: 2px;
+        }
+        .sign-visual.stamp-visual {
+            min-height: 66px;
+            align-items: center;
+        }
+        .sign-img {
+            max-width: 150px;
+            max-height: 44px;
+            width: auto;
+            height: auto;
+            object-fit: contain;
+            display: block;
+            margin: 0 auto;
+        }
+        .stamp-img {
+            max-width: 110px;
+            max-height: 64px;
+            width: auto;
+            height: auto;
+            object-fit: contain;
+            display: block;
+            margin: 0 auto;
         }
         .sign-line {
-            height: 32px;
+            height: 6px;
             border-bottom: 1px solid #94a3b8;
             margin-bottom: 4px;
+        }
+        .sign-line.sign-line-blank {
+            height: 32px;
         }
         .sign-label {
             font-size: 9px;
             font-weight: 600;
             color: #64748b;
             text-transform: uppercase;
+        }
+        .sign-meta-name {
+            font-size: 9.5px;
+            font-weight: 700;
+            color: #0f172a;
+            margin-top: 2px;
+        }
+        .sign-meta-title {
+            font-size: 8.5px;
+            color: #64748b;
+            margin-top: 1px;
         }
         .footer {
             margin-top: 16px;
@@ -509,18 +557,52 @@
         </div>
         {% endif %}
 
+        {% set _rc = rc_assets if rc_assets is defined and rc_assets else {} %}
         <div class="signatures">
             <div class="sign-box">
+                {% if _rc.get('class_teacher_signature_uri') %}
+                <div class="sign-visual">
+                    <img src="{{ _rc.get('class_teacher_signature_uri') }}" alt="Class Teacher Signature" class="sign-img" />
+                </div>
                 <div class="sign-line"></div>
+                {% else %}
+                <div class="sign-line sign-line-blank"></div>
+                {% endif %}
                 <div class="sign-label">Class Teacher Signature</div>
+                {% if _rc.get('class_teacher_name') %}
+                <div class="sign-meta-name">{{ _rc.get('class_teacher_name') }}</div>
+                {% endif %}
+                {% if _rc.get('class_teacher_title') %}
+                <div class="sign-meta-title">{{ _rc.get('class_teacher_title') }}</div>
+                {% endif %}
             </div>
             <div class="sign-box">
+                {% if _rc.get('school_stamp_uri') %}
+                <div class="sign-visual stamp-visual">
+                    <img src="{{ _rc.get('school_stamp_uri') }}" alt="School Official Stamp" class="stamp-img" />
+                </div>
                 <div class="sign-line"></div>
+                {% else %}
+                <div class="sign-line sign-line-blank"></div>
+                {% endif %}
                 <div class="sign-label">School Official Stamp</div>
             </div>
             <div class="sign-box">
+                {% if _rc.get('headteacher_signature_uri') %}
+                <div class="sign-visual">
+                    <img src="{{ _rc.get('headteacher_signature_uri') }}" alt="Headteacher Signature" class="sign-img" />
+                </div>
                 <div class="sign-line"></div>
+                {% else %}
+                <div class="sign-line sign-line-blank"></div>
+                {% endif %}
                 <div class="sign-label">Headteacher Signature</div>
+                {% if _rc.get('headteacher_name') %}
+                <div class="sign-meta-name">{{ _rc.get('headteacher_name') }}</div>
+                {% endif %}
+                {% if _rc.get('headteacher_title') %}
+                <div class="sign-meta-title">{{ _rc.get('headteacher_title') }}</div>
+                {% endif %}
             </div>
         </div>
 

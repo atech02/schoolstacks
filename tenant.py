@@ -102,12 +102,18 @@ def init_tenant(app):
             abort(404)
 
         # If school exists but subscription expired → redirect to billing (or 402 JSON for /api)
-        if g.school and not g.school.subscription_active():
+        # Superadmins retain access to inspect and administer expired schools.
+        if (
+            g.school
+            and not g.school.subscription_active()
+            and not (current_user.is_authenticated and current_user.is_superadmin)
+        ):
             exempt_prefixes = (
                 "/billing",
                 "/auth",
                 "/login",
                 "/logout",
+                "/superadmin",
                 "/static",
                 "/assets",
                 "/images",
@@ -119,9 +125,14 @@ def init_tenant(app):
                 "/api/auth",
                 "/api/billing",
                 "/api/onboarding",
+                "/api/superadmin",
             )
             if not any(request.path.startswith(p) for p in exempt_prefixes):
                 if request.path.startswith("/api/"):
                     from flask import jsonify
-                    return jsonify({"error": "School subscription has expired.", "subscription_expired": True}), 402
+                    return jsonify({
+                        "error": "School subscription has expired.",
+                        "code": "SUBSCRIPTION_EXPIRED",
+                        "subscription_expired": True,
+                    }), 402
                 return redirect(url_for("billing.expired"))

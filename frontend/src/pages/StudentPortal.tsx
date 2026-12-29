@@ -24,6 +24,7 @@ import { getDeadlineStatus } from '../utils/deadlines';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { StudentAssignmentsPanel } from '../components/StudentAssignmentsPanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
+import { StudentBoardingPanel } from '../components/PortalBoardingView';
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'My Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -68,6 +69,26 @@ export const StudentPortal: React.FC = () => {
       setLoading(false);
     }
   }, []);
+
+  const isBoardingEnabled = Boolean(school?.boarding_enabled);
+  const studentNavItems: NavItem[] = isBoardingEnabled
+    ? [
+        ...STUDENT_NAV.slice(0, STUDENT_NAV.length - 1),
+        {
+          id: 'boarding',
+          label: 'My Boarding Accommodation',
+          icon: 'bi-house-door-fill',
+          section: 'CAMPUS',
+        },
+        STUDENT_NAV[STUDENT_NAV.length - 1],
+      ]
+    : STUDENT_NAV;
+
+  useEffect(() => {
+    if (!isBoardingEnabled && activeTab === 'boarding') {
+      setActiveTab('dashboard');
+    }
+  }, [isBoardingEnabled, activeTab]);
 
   useEffect(() => {
     loadOverview();
@@ -145,7 +166,7 @@ export const StudentPortal: React.FC = () => {
     <AppLayout
       title="Student Portal"
       subtitle={`Class: ${student.class_name || '—'} • Admission No: ${student.admission_no || '—'}`}
-      navItems={STUDENT_NAV}
+      navItems={studentNavItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
     >
@@ -779,6 +800,7 @@ export const StudentPortal: React.FC = () => {
           ) : (
             <DataTable
               rows={filteredNotes}
+              resetKey={notesSearch}
               columns={[
                 {
                   header: 'Title & Topic',
@@ -891,6 +913,10 @@ export const StudentPortal: React.FC = () => {
           title="Academic Calendar"
           subtitle="Upcoming holidays, examinations, school events, and assignment deadlines"
         />
+      )}
+
+      {!loading && isBoardingEnabled && activeTab === 'boarding' && (
+        <StudentBoardingPanel />
       )}
 
       {!loading && activeTab === 'profile' && (

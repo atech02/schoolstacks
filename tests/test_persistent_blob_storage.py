@@ -62,7 +62,8 @@ class FakePrivateVercelBlobStoreV12:
     def _check_rw_auth(self, headers):
         return (headers or {}).get("Authorization") == f"Bearer {self.expected_token}"
 
-    def handle_put(self, url, data=None, headers=None, timeout=30):
+    def handle_put(self, url, data=None, headers=None, timeout=30, allow_redirects=False):
+        assert allow_redirects is False, "Private Blob PUT must set allow_redirects=False"
         resp = MagicMock()
         resp.headers = {"x-vercel-id": "iad1::test-req-123"}
         h = headers or {}
@@ -94,7 +95,8 @@ class FakePrivateVercelBlobStoreV12:
         resp.json.return_value = {"url": private_url, "pathname": pathname, "contentType": ctype}
         return resp
 
-    def handle_get(self, url, headers=None, timeout=30):
+    def handle_get(self, url, headers=None, timeout=30, allow_redirects=False):
+        assert allow_redirects is False, "Private Blob GET must set allow_redirects=False"
         resp = MagicMock()
         h = headers or {}
         if not self._check_rw_auth(h):
@@ -129,7 +131,8 @@ class FakePrivateVercelBlobStoreV12:
         resp.headers = {"Content-Type": ctype}
         return resp
 
-    def handle_post(self, url, json=None, headers=None, timeout=20):
+    def handle_post(self, url, json=None, headers=None, timeout=20, allow_redirects=False):
+        assert allow_redirects is False, "Private Blob POST must set allow_redirects=False"
         resp = MagicMock()
         if not self._check_rw_auth(headers):
             resp.status_code = 403

@@ -687,7 +687,9 @@ def test_08_portal_ui_report_card_buttons_and_readonly_profile_wiring():
     assert "<UnifiedProfilePanel readOnly" in student_tsx
     assert "<UnifiedProfilePanel readOnly" in parent_tsx
     assert "<UnifiedProfilePanel readOnly" in teacher_tsx
-    assert "<UnifiedProfilePanel onProfileSaved={loadOverview} />" in admin_tsx
+    assert "<UnifiedProfilePanel" in admin_tsx
+    assert "onProfileSaved={loadOverview}" in admin_tsx
+    assert "<UnifiedProfilePanel readOnly" not in admin_tsx
 
     # AdminPortal has Edit (/api/admin/report-cards/), Download (?download=1), and Print (?print=1)
     assert "/api/admin/report-cards/" in admin_tsx

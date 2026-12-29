@@ -29,7 +29,7 @@ from models import (
     User,
     utc_now,
 )
-from utils import get_current_school_id, record_activity
+from utils import get_current_school_id, record_activity, sanitize_csv_cell
 
 staff_roll_call = Blueprint("staff_roll_call", __name__, url_prefix="/api/staff-roll-call")
 csrf.exempt(staff_roll_call)
@@ -91,7 +91,7 @@ def _csv_response(filename: str, headers: list[str], rows: list[list]) -> Respon
     writer = csv.writer(buf)
     writer.writerow(headers)
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([sanitize_csv_cell(v) for v in row])
     return Response(
         buf.getvalue(),
         mimetype="text/csv; charset=utf-8",

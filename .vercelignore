@@ -1,0 +1,6 @@
+# Exclude prebuilt frontend/dist from Vercel build inputs so parallel Flask (app)
+# and Vite (frontend) service builds cannot race on stale hashed assets.
+frontend/dist
+tests
+docs
+.agents

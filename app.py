@@ -6,7 +6,7 @@ import logging
 from flask import Flask, jsonify, render_template, send_from_directory, request
 from flask_login import current_user
 from werkzeug.security import generate_password_hash
-from config import Config
+from config import Config, EnvironmentConfigurationError, VALID_APP_ENVS
 from extensions import db, migrate, login_manager, csrf, limiter, mail
 from models import User, School
 from tenant import init_tenant
@@ -223,25 +223,109 @@ def create_app(config_class=Config):
             pass
 
     # ── DB init, non-destructive column migrations + superadmin ───
-    # Safety guard: NEVER auto-mutate Production PostgreSQL schema on cold start.
-    # Production schema changes must be executed explicitly via Alembic migrations.
-    db_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
-    is_prod_postgres = bool(app.config.get("IS_PRODUCTION")) and db_uri.startswith("postgresql")
-    allow_auto_schema = os.environ.get("AUTO_SCHEMA_SYNC", "0").strip() == "1"
+    # Safety guards (WP-8C-3):
+    # - Production NEVER runs db.create_all() or ensure_schema_columns() automatically.
+    # - Staging disables automatic schema sync by default; requires explicit
+    #   STAGING_ALLOW_AUTO_SCHEMA_SYNC=1 AND verified STAGING_DATABASE_URL source.
+    # - Conflicting environment flags fail safely before touching any database.
+    run_schema_sync = should_run_auto_schema_sync(app)
 
     with app.app_context():
-        if not is_prod_postgres or allow_auto_schema:
+        if run_schema_sync:
             db.create_all()
             ensure_schema_columns(db)
         else:
-            logger.info("Production PostgreSQL detected: skipping automatic db.create_all() / ensure_schema_columns() on startup.")
+            logger.info(
+                "Automatic schema sync skipped on startup (app_env=%s, is_production=%s, is_staging=%s).",
+                app.config.get("APP_ENV"),
+                bool(app.config.get("IS_PRODUCTION")),
+                bool(app.config.get("IS_STAGING")),
+            )
         _create_superadmin(app)
 
-    # ── Scheduler (skip during unit tests) ────────────────────────
-    if not app.config.get("TESTING"):
+    # ── Scheduler (disabled in TESTING and by default in staging) ─
+    if should_start_scheduler(app):
         _start_scheduler(app)
+    else:
+        logger.info(
+            "Background scheduler not started (app_env=%s, testing=%s, enable_scheduler=%s).",
+            app.config.get("APP_ENV"),
+            bool(app.config.get("TESTING")),
+            bool(app.config.get("ENABLE_SCHEDULER")),
+        )
 
     return app
+
+
+def _validate_app_environment_consistency(app) -> tuple[str, bool, bool]:
+    """Verify APP_ENV, IS_PRODUCTION, and IS_STAGING do not contradict each other."""
+    app_env = str(app.config.get("APP_ENV") or app.config.get("ENV") or "development").strip().lower()
+    if app_env not in VALID_APP_ENVS:
+        raise EnvironmentConfigurationError(f"Invalid APP_ENV '{app_env}'.")
+    is_prod = bool(app.config.get("IS_PRODUCTION"))
+    is_staging = bool(app.config.get("IS_STAGING"))
+
+    if is_prod and is_staging:
+        raise EnvironmentConfigurationError("Conflicting config: IS_PRODUCTION and IS_STAGING cannot both be True.")
+    if app_env == "development" and is_prod:
+        raise EnvironmentConfigurationError("Conflicting config: APP_ENV='development' cannot have IS_PRODUCTION=True.")
+    if app_env == "development" and is_staging:
+        raise EnvironmentConfigurationError("Conflicting config: APP_ENV='development' cannot have IS_STAGING=True.")
+    if app_env == "staging" and is_prod:
+        raise EnvironmentConfigurationError("Conflicting config: APP_ENV='staging' cannot have IS_PRODUCTION=True.")
+    if app_env == "production" and is_staging:
+        raise EnvironmentConfigurationError("Conflicting config: APP_ENV='production' cannot have IS_STAGING=True.")
+
+    return app_env, (is_prod or app_env == "production"), (is_staging or app_env == "staging")
+
+
+def should_run_auto_schema_sync(app) -> bool:
+    """
+    Determine whether startup may run db.create_all() and ensure_schema_columns().
+    - Production: NEVER automatic (returns False, except isolated SQLite unit tests).
+    - Staging: disabled by default; requires explicit STAGING_ALLOW_AUTO_SCHEMA_SYNC=True
+      AND DATABASE_URL_SOURCE == 'STAGING_DATABASE_URL'. AUTO_SCHEMA_SYNC cannot enable staging sync.
+    - Development: controlled by AUTO_SCHEMA_SYNC (defaults to True when unset).
+    """
+    app_env, is_prod, is_staging = _validate_app_environment_consistency(app)
+    db_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI") or "")
+
+    # Isolated local SQLite unit tests always initialize their ephemeral in-memory/temp schema
+    if app.config.get("TESTING") and db_uri.startswith("sqlite:"):
+        return True
+
+    if is_prod:
+        return False
+
+    if is_staging:
+        allow_staging_sync = bool(app.config.get("STAGING_ALLOW_AUTO_SCHEMA_SYNC"))
+        db_source = str(app.config.get("DATABASE_URL_SOURCE") or "")
+        if not allow_staging_sync:
+            return False
+        if app_env != "staging" or db_source != "STAGING_DATABASE_URL":
+            raise EnvironmentConfigurationError(
+                "Refusing staging schema sync: environment must be unambiguously 'staging' "
+                "with STAGING_DATABASE_URL selected."
+            )
+        return True
+
+    auto_sync = app.config.get("AUTO_SCHEMA_SYNC")
+    return True if auto_sync is None else bool(auto_sync)
+
+
+def should_start_scheduler(app) -> bool:
+    """
+    Determine whether the background scheduler may start on app initialization.
+    - Disabled when TESTING=True.
+    - Disabled by default in staging unless explicitly opted in via ENABLE_SCHEDULER=true.
+    """
+    _, _, is_staging = _validate_app_environment_consistency(app)
+    if app.config.get("TESTING"):
+        return False
+    enable_flag = app.config.get("ENABLE_SCHEDULER")
+    if enable_flag is None:
+        return not is_staging
+    return bool(enable_flag)
 
 
 logger = logging.getLogger(__name__)
@@ -258,6 +342,18 @@ def _create_superadmin(app):
     - In production, if SUPERADMIN_PASSWORD (or legacy ADMIN_PASSWORD) is missing, account creation
       is skipped with explicit setup instructions rather than creating an insecure default account.
     """
+    from sqlalchemy import inspect as sa_inspect
+
+    # Guard against pre-migration startup (e.g., `flask db upgrade` on an empty staging DB):
+    # inspect table readiness first without catching/swallowing genuine connectivity errors.
+    inspector = sa_inspect(db.engine)
+    if not inspector.has_table(User.__tablename__):
+        logger.info(
+            "Skipping initial superadmin bootstrap: table '%s' does not exist yet (awaiting migrations).",
+            User.__tablename__,
+        )
+        return
+
     sa_email = (
         os.environ.get("SUPERADMIN_EMAIL")
         or app.config.get("SUPERADMIN_EMAIL")

@@ -3,22 +3,27 @@ blueprints/api.py — Comprehensive JSON API layer for the React + TypeScript fr
 Preserves all Flask business logic, SQLAlchemy models, multi-tenant school isolation,
 role/ownership authorization, and Lipila payment workflows.
 """
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import random
+import re
 import secrets
 import datetime
 from flask import Blueprint, jsonify, request, current_app, session, g, abort, send_file, Response
 from flask_login import login_user, logout_user, login_required, current_user
-from flask_wtf.csrf import generate_csrf
+from flask_wtf.csrf import generate_csrf, validate_csrf
+from wtforms.validators import ValidationError as CsrfValidationError
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
-from extensions import db, csrf
+from extensions import db, csrf, limiter
 from models import (
     School,
     Subscription,
@@ -57,6 +62,7 @@ from models import (
     SMSDeliveryEvent,
     ParentCommunicationLog,
     AbsenteeismIntervention,
+    BoardingAllocation,
     utc_now,
 )
 from utils import (
@@ -65,6 +71,8 @@ from utils import (
     STANDARD_FEE_CATEGORIES,
     SUPPORTED_GRADING_SCALES,
     get_current_school_id,
+    get_school_today,
+    validate_teacher_attendance_date,
     calculate_balance,
     calculate_grade,
     calculate_overall_performance,
@@ -85,6 +93,7 @@ from utils import (
     generate_unique_reference,
     allowed_file,
     check_plan_limit,
+    plan_feature_required,
     record_activity,
     find_user_for_login,
     handle_superadmin_recovery,
@@ -97,10 +106,14 @@ from services.sms_service import (
     send_test_sms,
     normalise_phone_number,
     normalize_phone_number,
-    EasySendSMSClient,
+    phone_lookup_variants,
+    render_sms_template,
+    SpindleSMSClient,
+    get_sms_client,
     get_sms_balance,
-    process_delivery_report,
-    SMSToClient,
+    get_sms_account_info,
+    validate_sender_id,
+    SPINDLE_MAX_CHARS,
 )
 from blueprints.billing import (
     _authorize_student_fee_access,
@@ -869,6 +882,9 @@ def api_admin_overview():
         "plan": current_school_rec.plan,
     }
 
+    teacher_assigned_classes_map = _build_teacher_assigned_classes_map(school_id, classes=classes)
+    parent_links_map = _build_parent_linked_students_map(school_id, class_map=class_map)
+
     return jsonify({
         "metrics": {
             "total_students": len(students),
@@ -988,6 +1004,7 @@ def api_admin_overview():
                 "date_of_entry": (t.date_of_entry or t.hire_date).isoformat() if (t.date_of_entry or t.hire_date) else "",
                 "hire_date": t.hire_date.isoformat() if t.hire_date else "",
                 "subject_specialization": t.subject_specialization or "General",
+                "assigned_classes": teacher_assigned_classes_map.get(t.id, []),
                 "avatar_url": _avatar_url_for("teacher", t.id, _record_avatar_path(t)),
                 "has_avatar": bool(_record_avatar_path(t)),
                 "is_active": t.is_active if t.is_active is not None else True,
@@ -1080,19 +1097,19 @@ def api_admin_overview():
                 "username": p.user.username if p.user else "",
                 "linked_students": [
                     {
-                        "id": ps.student.id,
-                        "name": ps.student.full_name,
-                        "first_name": ps.student.first_name,
-                        "last_name": ps.student.last_name,
-                        "admission_no": ps.student.admission_no,
-                        "class_name": class_map.get(ps.student.class_id, "—"),
-                        "relationship_type": ps.relationship_type or "Parent / Guardian",
+                        "id": stu.id,
+                        "name": stu.full_name,
+                        "full_name": stu.full_name,
+                        "first_name": stu.first_name,
+                        "last_name": stu.last_name,
+                        "admission_no": stu.admission_no,
+                        "class_name": class_map.get(stu.class_id, "—"),
+                        "relationship_type": rel_type,
                     }
-                    for ps in ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
-                    if ps.student
+                    for stu, rel_type in parent_links_map.get(p.id, [])
                 ],
             }
-            for p in Parent.query.filter_by(school_id=school_id).all()
+            for p in Parent.query.options(joinedload(Parent.user)).filter_by(school_id=school_id).all()
         ],
     })
 
@@ -2077,6 +2094,197 @@ def api_admin_delete_teacher(teacher_id: int):
         }), 500
 
 
+class ClassTeacherAssignmentError(Exception):
+    """Structured error raised by assign_class_teacher() for consistent API responses."""
+
+    def __init__(self, message: str, status_code: int = 400, payload: dict | None = None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.payload = payload or {}
+
+    def to_response(self):
+        body = {"error": self.message}
+        body.update(self.payload)
+        return jsonify(body), self.status_code
+
+
+def assign_class_teacher(
+    school_id: int,
+    school_class: SchoolClass,
+    teacher_id,
+    assigned_by_user_id: int | None,
+    academic_year: str | None = None,
+    is_override: bool = False,
+    override_reason: str | None = None,
+    *,
+    reject_same_teacher: bool = False,
+    unassign_status: str = "revoked",
+    record_activity_log: bool = True,
+) -> dict:
+    """
+    Transactional helper that synchronizes SchoolClass.class_teacher_id and
+    ClassTeacherAllocation records for a class without committing the session.
+    The caller is responsible for db.session.commit() / db.session.rollback().
+    """
+    today = datetime.date.today()
+    active_class_allocs = (
+        ClassTeacherAllocation.query.filter_by(
+            school_id=school_id,
+            class_id=school_class.id,
+            status="active",
+        )
+        .order_by(ClassTeacherAllocation.id.desc())
+        .all()
+    )
+
+    # Case 1: Clear / unassign class teacher
+    if teacher_id in (None, "", 0, "0"):
+        had_teacher = bool(active_class_allocs or school_class.class_teacher_id is not None)
+        for alloc in active_class_allocs:
+            alloc.status = unassign_status
+            alloc.ended_date = today
+        school_class.class_teacher_id = None
+        if had_teacher and record_activity_log:
+            record_activity(
+                "class_teacher_allocation",
+                "revoked",
+                f"Class Teacher unassigned from {school_class.name}",
+                school_id=school_id,
+                metadata={"class_id": school_class.id},
+                commit=False,
+            )
+        return {"changed": had_teacher, "allocation": None, "action": "unassigned"}
+
+    # Case 2: Parse & validate teacher in same school and active
+    try:
+        tid = int(teacher_id)
+        if tid <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ClassTeacherAssignmentError(
+            "Invalid class teacher ID.",
+            400,
+            {"code": "INVALID_TEACHER_ID"},
+        )
+
+    teacher = Teacher.query.filter_by(id=tid, school_id=school_id).first()
+    if not teacher:
+        raise ClassTeacherAssignmentError(
+            "Selected teacher was not found in your school.",
+            404,
+            {"code": "TEACHER_NOT_FOUND"},
+        )
+    if not bool(teacher.is_active):
+        raise ClassTeacherAssignmentError(
+            f"{teacher.first_name} {teacher.last_name} is inactive and cannot be assigned as a Class Teacher.",
+            400,
+            {"code": "INACTIVE_TEACHER"},
+        )
+
+    # Case 3: Prevent unnecessary same-teacher reassignment
+    matching_active = [a for a in active_class_allocs if a.teacher_id == tid]
+    if matching_active:
+        keeper = matching_active[0]
+        # Clean up any stale duplicate active rows if they exist
+        for extra in active_class_allocs:
+            if extra.id != keeper.id:
+                extra.status = "reassigned"
+                extra.ended_date = today
+        school_class.class_teacher_id = tid
+        if reject_same_teacher:
+            raise ClassTeacherAssignmentError(
+                f"{teacher.first_name} {teacher.last_name} is already the active Class Teacher for {school_class.name}.",
+                400,
+                {"code": "ALREADY_ASSIGNED"},
+            )
+        return {"changed": False, "allocation": keeper, "action": "unchanged"}
+
+    resolved_year = (academic_year or school_class.academic_year or "2025/2026").strip() or "2025/2026"
+    clean_override_reason = (override_reason or "").strip()
+
+    # Case 4: Enforce 1-class-per-teacher policy across active allocations
+    existing_teacher_alloc = ClassTeacherAllocation.query.filter(
+        ClassTeacherAllocation.school_id == school_id,
+        ClassTeacherAllocation.teacher_id == tid,
+        ClassTeacherAllocation.status == "active",
+        ClassTeacherAllocation.class_id != school_class.id,
+    ).first()
+
+    if existing_teacher_alloc:
+        other_class = SchoolClass.query.filter_by(
+            id=existing_teacher_alloc.class_id,
+            school_id=school_id,
+        ).first()
+        other_class_name = other_class.name if other_class else "another class"
+        if not is_override:
+            raise ClassTeacherAssignmentError(
+                f"{teacher.first_name} {teacher.last_name} is already assigned as Class Teacher for {other_class_name}.",
+                409,
+                {
+                    "conflict_class": other_class_name,
+                    "conflict_class_id": existing_teacher_alloc.class_id,
+                    "requires_override": True,
+                    "code": "CLASS_TEACHER_CONFLICT",
+                },
+            )
+        if not clean_override_reason:
+            raise ClassTeacherAssignmentError(
+                "An administrative override reason is required when assigning a teacher to more than one class.",
+                400,
+                {
+                    "conflict_class": other_class_name,
+                    "conflict_class_id": existing_teacher_alloc.class_id,
+                    "requires_override": True,
+                    "code": "OVERRIDE_REASON_REQUIRED",
+                },
+            )
+
+    # Case 5: Retire ALL previous active allocations for this class with ended_date
+    previous_tid = None
+    for alloc in active_class_allocs:
+        if previous_tid is None:
+            previous_tid = alloc.teacher_id
+        alloc.status = "reassigned"
+        alloc.ended_date = today
+
+    if previous_tid is None and school_class.class_teacher_id and school_class.class_teacher_id != tid:
+        previous_tid = school_class.class_teacher_id
+
+    effective_override_reason = clean_override_reason if (is_override and existing_teacher_alloc) else None
+    new_alloc = ClassTeacherAllocation(
+        school_id=school_id,
+        class_id=school_class.id,
+        teacher_id=tid,
+        academic_year=resolved_year,
+        assignment_date=today,
+        status="active",
+        previous_teacher_id=previous_tid,
+        override_reason=effective_override_reason,
+        created_by_id=assigned_by_user_id,
+    )
+    db.session.add(new_alloc)
+    school_class.class_teacher_id = tid
+
+    action_name = "reassigned" if previous_tid else "assigned"
+    if record_activity_log:
+        record_activity(
+            "class_teacher_allocation",
+            action_name,
+            f"Class Teacher {action_name} for {school_class.name}",
+            school_id=school_id,
+            metadata={
+                "class_id": school_class.id,
+                "teacher_id": tid,
+                "previous_teacher_id": previous_tid,
+                "is_override": bool(effective_override_reason),
+            },
+            commit=False,
+        )
+
+    return {"changed": True, "allocation": new_alloc, "action": action_name}
+
+
 @api.route("/admin/classes", methods=["POST"])
 @login_required
 def api_admin_create_class():
@@ -2090,6 +2298,8 @@ def api_admin_create_class():
     grade_level = (data.get("grade_level") or "").strip()
     academic_year = (data.get("academic_year") or "").strip()
     class_teacher_id = data.get("class_teacher_id")
+    is_override = bool(data.get("is_override", False))
+    override_reason = (data.get("override_reason") or "").strip()
 
     if not name or not capacity:
         return jsonify({"error": "Class name and capacity are required."}), 400
@@ -2103,15 +2313,6 @@ def api_admin_create_class():
     if SchoolClass.query.filter_by(school_id=school_id, name=name).first():
         return jsonify({"error": f"A class with name '{name}' already exists in your school."}), 400
 
-    teacher_fk = None
-    if class_teacher_id:
-        try:
-            tid = int(class_teacher_id)
-            if Teacher.query.filter_by(id=tid, school_id=school_id).first():
-                teacher_fk = tid
-        except (ValueError, TypeError):
-            pass
-
     try:
         cls_scale = normalize_grading_scale(data.get("grading_scale"), allow_none=True, strict=True)
     except ValueError as ve:
@@ -2124,10 +2325,28 @@ def api_admin_create_class():
         grade_level=grade_level or None,
         academic_year=academic_year or None,
         grading_scale=cls_scale,
-        class_teacher_id=teacher_fk,
+        class_teacher_id=None,
         is_active=True,
     )
     db.session.add(c)
+    db.session.flush()
+
+    if class_teacher_id not in (None, "", 0, "0"):
+        try:
+            assign_class_teacher(
+                school_id=school_id,
+                school_class=c,
+                teacher_id=class_teacher_id,
+                assigned_by_user_id=current_user.id,
+                academic_year=academic_year or None,
+                is_override=is_override,
+                override_reason=override_reason,
+                reject_same_teacher=False,
+            )
+        except ClassTeacherAssignmentError as cte:
+            db.session.rollback()
+            return cte.to_response()
+
     record_activity(
         "academic",
         "class_created",
@@ -2155,7 +2374,10 @@ def api_admin_update_class(class_id: int):
     capacity_val = data.get("capacity")
     grade_level = (data.get("grade_level") or c.grade_level or "").strip()
     academic_year = (data.get("academic_year") or c.academic_year or "").strip()
+    has_class_teacher_field = "class_teacher_id" in data
     class_teacher_id = data.get("class_teacher_id")
+    is_override = bool(data.get("is_override", False))
+    override_reason = (data.get("override_reason") or "").strip()
 
     if not name:
         return jsonify({"error": "Class name is required."}), 400
@@ -2178,17 +2400,6 @@ def api_admin_update_class(class_id: int):
         except (ValueError, TypeError):
             return jsonify({"error": "Capacity must be a positive number."}), 400
 
-    if class_teacher_id is not None:
-        if class_teacher_id == "" or class_teacher_id == 0 or class_teacher_id == "0":
-            c.class_teacher_id = None
-        else:
-            try:
-                tid = int(class_teacher_id)
-                if Teacher.query.filter_by(id=tid, school_id=school_id).first():
-                    c.class_teacher_id = tid
-            except (ValueError, TypeError):
-                pass
-
     if "grading_scale" in data:
         try:
             c.grading_scale = normalize_grading_scale(data.get("grading_scale"), allow_none=True, strict=True)
@@ -2198,6 +2409,22 @@ def api_admin_update_class(class_id: int):
     c.name = name
     c.grade_level = grade_level or None
     c.academic_year = academic_year or None
+
+    if has_class_teacher_field:
+        try:
+            assign_class_teacher(
+                school_id=school_id,
+                school_class=c,
+                teacher_id=class_teacher_id,
+                assigned_by_user_id=current_user.id,
+                academic_year=academic_year or None,
+                is_override=is_override,
+                override_reason=override_reason,
+                reject_same_teacher=False,
+            )
+        except ClassTeacherAssignmentError as cte:
+            db.session.rollback()
+            return cte.to_response()
 
     record_activity(
         "academic",
@@ -3614,12 +3841,12 @@ def api_admin_list_parents():
     if err:
         return err
     school_id = get_current_school_id()
-    parents = Parent.query.filter_by(school_id=school_id).order_by(Parent.id.desc()).all()
+    parents = Parent.query.options(joinedload(Parent.user)).filter_by(school_id=school_id).order_by(Parent.id.desc()).all()
     class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    parent_links_map = _build_parent_linked_students_map(school_id, class_map=class_map)
 
     payload = []
     for p in parents:
-        links = ParentStudent.query.filter_by(school_id=school_id, parent_id=p.id).all()
         av_path = p.avatar_path or (p.user.avatar_path if p.user else None)
         payload.append({
             "id": p.id,
@@ -3642,15 +3869,15 @@ def api_admin_list_parents():
             "username": p.user.username if p.user else "",
             "linked_students": [
                 {
-                    "id": lk.student.id,
-                    "first_name": lk.student.first_name,
-                    "last_name": lk.student.last_name,
-                    "full_name": lk.student.full_name,
-                    "admission_no": lk.student.admission_no,
-                    "class_name": class_map.get(lk.student.class_id, "—"),
-                    "relationship_type": lk.relationship_type or "Parent / Guardian",
+                    "id": stu.id,
+                    "first_name": stu.first_name,
+                    "last_name": stu.last_name,
+                    "full_name": stu.full_name,
+                    "admission_no": stu.admission_no,
+                    "class_name": class_map.get(stu.class_id, "—"),
+                    "relationship_type": rel_type,
                 }
-                for lk in links if lk.student
+                for stu, rel_type in parent_links_map.get(p.id, [])
             ],
         })
     return jsonify({"parents": payload})
@@ -4178,7 +4405,10 @@ def api_teacher_overview():
     all_teachers = Teacher.query.filter_by(school_id=school_id).all()
     teacher_name_map = {t.id: f"{t.first_name} {t.last_name}".strip() for t in all_teachers}
 
+    school_today = get_school_today(db.session.get(School, school_id))
+
     return jsonify({
+        "school_today": school_today.isoformat(),
         "teacher": {
             "id": teacher_rec.id if teacher_rec else None,
             "staff_no": teacher_rec.staff_no if teacher_rec else current_user.username,
@@ -4305,20 +4535,34 @@ def api_teacher_attendance(class_id):
     if err:
         return err
     school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+    school_today = get_school_today(school)
     school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
 
+    post_data = (request.get_json(silent=True) or {}) if request.method == "POST" else None
+    if request.method == "POST":
+        raw_date_str = post_data.get("date")
+        if raw_date_str is None or str(raw_date_str).strip() == "":
+            target_date = school_today
+        else:
+            try:
+                target_date = datetime.datetime.strptime(str(raw_date_str).strip(), "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid date format.", "code": "INVALID_ATTENDANCE_DATE"}), 400
+    else:
+        req_date_str = request.args.get("date")
+        try:
+            target_date = datetime.datetime.strptime(req_date_str, "%Y-%m-%d").date() if req_date_str else school_today
+        except (ValueError, TypeError):
+            target_date = school_today
+
     teacher_rec = None
+    is_designated = False
+    is_substitute = False
     if current_user.role == "teacher":
         teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
         if not teacher_rec:
             return jsonify({"error": "No teacher profile found for your account."}), 403
-
-        # Class teacher or active substitute authorization check
-        req_date_str = request.args.get("date") if request.method == "GET" else ((request.get_json(silent=True) or {}).get("date"))
-        try:
-            target_date = datetime.datetime.strptime(req_date_str, "%Y-%m-%d").date() if req_date_str else datetime.date.today()
-        except (ValueError, TypeError):
-            target_date = datetime.date.today()
 
         designated_alloc = ClassTeacherAllocation.query.filter_by(
             school_id=school_id, class_id=class_id, status="active"
@@ -4326,7 +4570,6 @@ def api_teacher_attendance(class_id):
         designated_tid = designated_alloc.teacher_id if designated_alloc else school_class.class_teacher_id
         is_designated = bool(designated_tid is not None and designated_tid == teacher_rec.id)
 
-        is_substitute = False
         sub = SubstituteAllocation.query.filter(
             SubstituteAllocation.school_id == school_id,
             SubstituteAllocation.class_id == class_id,
@@ -4347,22 +4590,20 @@ def api_teacher_attendance(class_id):
                 return jsonify({"error": "You are not the designated class teacher or active substitute for this class."}), 403
 
         if request.method == "POST":
-            settings = SMSSettings.query.filter_by(school_id=school_id).first()
-            window_hours = settings.attendance_correction_window_hours if settings else 24
-            days_diff = (datetime.date.today() - target_date).days
-            if not current_app.config.get("TESTING") and days_diff > 0 and (days_diff * 24) > window_hours:
+            allowed, err_code, err_msg, err_status, effective_today = validate_teacher_attendance_date(
+                target_date, school=school
+            )
+            if not allowed:
                 return jsonify({
-                    "error": "The daily attendance register for this date is closed (past the allowed correction window). Please contact a school administrator to request an attendance correction."
-                }), 403
+                    "error": err_msg,
+                    "code": err_code,
+                    "school_today": effective_today.isoformat(),
+                }), err_status
 
     students = Student.query.filter_by(school_id=school_id, class_id=class_id).order_by(Student.first_name.asc()).all()
 
     if request.method == "GET":
-        date_str = request.args.get("date") or datetime.date.today().isoformat()
-        try:
-            date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-            date_obj = datetime.date.today()
+        date_obj = target_date
 
         att_session = AttendanceSession.query.filter_by(
             school_id=school_id, class_id=class_id, date=date_obj
@@ -4392,10 +4633,14 @@ def api_teacher_attendance(class_id):
         elif existing_records and existing_records[0].updated_at:
             updated_at_str = existing_records[0].updated_at.isoformat()
 
+        can_mark_date = bool(current_user.role != "teacher" or date_obj == school_today)
+
         return jsonify({
             "class_id": school_class.id,
             "class_name": school_class.name,
             "date": date_obj.isoformat(),
+            "school_today": school_today.isoformat(),
+            "can_mark_date": can_mark_date,
             "already_recorded": already_recorded,
             "session_id": att_session.id if att_session else None,
             "present_count": present_count,
@@ -4415,15 +4660,10 @@ def api_teacher_attendance(class_id):
             ],
         })
 
-    data = request.get_json(silent=True) or {}
-    date_str = data.get("date") or datetime.date.today().isoformat()
+    data = post_data or {}
+    date_obj = target_date
     records = data.get("records") or data.get("attendance") or {}
     allow_edit = bool(data.get("allow_edit", False))
-
-    try:
-        date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        return jsonify({"error": "Invalid date format."}), 400
 
     att_session = AttendanceSession.query.filter_by(
         school_id=school_id, class_id=class_id, date=date_obj
@@ -7389,7 +7629,12 @@ def api_checkout_subscription():
     )
     db.session.commit()
 
-    callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or request.host_url.rstrip("/") + "/billing/webhook/lipila"
+    is_prod_lipila = bool(current_app.config.get("IS_PRODUCTION")) or (
+        str(current_app.config.get("LIPILA_ENV") or "").strip().lower() == "production"
+    )
+    callback_url = str(current_app.config.get("LIPILA_CALLBACK_URL") or "").strip()
+    if not callback_url and not is_prod_lipila:
+        callback_url = request.host_url.rstrip("/") + "/billing/webhook/lipila"
     back_url = request.host_url.rstrip("/") + f"/billing/status/{reference_id}"
     narration = f"EduManage {plan.title()} ({cycle}) - {school.name}"
 
@@ -7446,6 +7691,7 @@ def api_checkout_subscription():
 
 @api.route("/billing/checkout-fee", methods=["POST"])
 @login_required
+@plan_feature_required("starter")
 def api_checkout_fee():
     from decimal import Decimal
 
@@ -7546,7 +7792,12 @@ def api_checkout_fee():
         db.session.rollback()
         raise
 
-    callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or request.host_url.rstrip("/") + "/billing/webhook/lipila"
+    is_prod_lipila = bool(current_app.config.get("IS_PRODUCTION")) or (
+        str(current_app.config.get("LIPILA_ENV") or "").strip().lower() == "production"
+    )
+    callback_url = str(current_app.config.get("LIPILA_CALLBACK_URL") or "").strip()
+    if not callback_url and not is_prod_lipila:
+        callback_url = request.host_url.rstrip("/") + "/billing/webhook/lipila"
     back_url = request.host_url.rstrip("/") + f"/billing/status/{reference_id}"
 
     try:
@@ -8441,6 +8692,9 @@ def api_superadmin_overview():
     err = _require_role("superadmin")
     if err:
         return err
+    origin_err = _validate_superadmin_get_origin_or_referer()
+    if origin_err:
+        return origin_err
 
     now = utc_now()
     cutoff_24h = now - datetime.timedelta(hours=24)
@@ -8520,7 +8774,7 @@ def api_superadmin_overview():
 
     recent_activity_feed = _build_activity_feed(page=1, per_page=15)
 
-    return jsonify({
+    resp = jsonify({
         "metrics": {
             "total_schools": len(schools),
             "active_schools": sum(1 for s in schools if s.is_active),
@@ -8576,6 +8830,8 @@ def api_superadmin_overview():
         "recent_activity": recent_activity_feed["items"],
         "audit_logging_notice": recent_activity_feed["audit_logging_notice"],
     })
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
 
 
 @api.route("/superadmin/schools/<int:school_id>", methods=["GET"])
@@ -8584,10 +8840,15 @@ def api_superadmin_school_detail(school_id):
     err = _require_role("superadmin")
     if err:
         return err
+    origin_err = _validate_superadmin_get_origin_or_referer()
+    if origin_err:
+        return origin_err
 
     school = db.session.get(School, school_id)
     if not school:
-        return jsonify({"error": "School not found."}), 404
+        resp_nf = jsonify({"error": "School not found."})
+        resp_nf.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        return resp_nf, 404
 
     school_summary = _serialize_school_for_superadmin(school)
 
@@ -8741,7 +9002,7 @@ def api_superadmin_school_detail(school_id):
         per_page=per_page,
     )
 
-    return jsonify({
+    resp = jsonify({
         "school": school_summary,
         "administrators": administrators,
         "usage": {
@@ -8814,6 +9075,8 @@ def api_superadmin_school_detail(school_id):
         },
         "activity": timeline,
     })
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
 
 
 @api.route("/superadmin/activity", methods=["GET"])
@@ -8822,6 +9085,9 @@ def api_superadmin_activity():
     err = _require_role("superadmin")
     if err:
         return err
+    origin_err = _validate_superadmin_get_origin_or_referer()
+    if origin_err:
+        return origin_err
 
     school_id = request.args.get("school_id", type=int)
     category = request.args.get("category")
@@ -8855,7 +9121,215 @@ def api_superadmin_activity():
         page=page,
         per_page=per_page,
     )
-    return jsonify(feed)
+    resp = jsonify(feed)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
+
+
+@api.route("/superadmin/readiness", methods=["GET"])
+@login_required
+def api_superadmin_readiness():
+    """
+    Strictly read-only Production Readiness Diagnostics (Stage 8C / WP-8C-1).
+    Superadmin-only; ignores any client-supplied environment/tenant parameters;
+    performs zero DB writes or external network calls.
+    """
+    err = _require_role("superadmin")
+    if err:
+        return err
+
+    # Enforce same-origin (and HTTPS in production) whenever Origin or Referer is sent.
+    # Origin takes precedence when present; a valid Referer never overrides an invalid Origin.
+    origin = (request.headers.get("Origin") or "").strip()
+    referer = (request.headers.get("Referer") or "").strip()
+    if origin or referer:
+        from urllib.parse import urlparse
+
+        is_prod = bool(current_app.config.get("IS_PRODUCTION"))
+        req_scheme = "https" if is_prod else (request.scheme or "http").lower()
+        req_parsed = urlparse(f"{req_scheme}://{request.host}")
+        try:
+            req_norm = _normalize_origin_host_port(req_scheme, req_parsed.hostname, req_parsed.port)
+        except ValueError:
+            req_norm = None
+        allowed_hosts: set[str] = set()
+        if req_norm:
+            allowed_hosts.add(req_norm)
+        if not is_prod:
+            allowed_hosts.update({"localhost:5173", "127.0.0.1:5173"})
+
+        if origin:
+            if not _is_allowed_wp3_origin_url(origin, is_prod=is_prod, allowed_hosts=allowed_hosts):
+                return jsonify({"error": "Origin not allowed.", "code": "ORIGIN_FORBIDDEN"}), 403
+        elif referer:
+            if not _is_allowed_wp3_origin_url(referer, is_prod=is_prod, allowed_hosts=allowed_hosts):
+                return jsonify({"error": "Referer not allowed.", "code": "REFERER_FORBIDDEN"}), 403
+
+    from services.readiness import evaluate_production_readiness
+
+    payload = evaluate_production_readiness(current_app)
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
+
+
+# ── Stage 8C / WP-8C-2: Superadmin Reconciliation Endpoints ──────────────────
+
+
+def _validate_superadmin_get_origin_or_referer():
+    """Enforce Origin (precedence) or Referer same-origin & prod-HTTPS on superadmin GET routes."""
+    origin = (request.headers.get("Origin") or "").strip()
+    referer = (request.headers.get("Referer") or "").strip()
+    if not (origin or referer):
+        return None
+    from urllib.parse import urlparse
+
+    is_prod = bool(current_app.config.get("IS_PRODUCTION"))
+    req_scheme = "https" if is_prod else (request.scheme or "http").lower()
+    req_parsed = urlparse(f"{req_scheme}://{request.host}")
+    try:
+        req_norm = _normalize_origin_host_port(req_scheme, req_parsed.hostname, req_parsed.port)
+    except ValueError:
+        req_norm = None
+    allowed_hosts: set[str] = set()
+    if req_norm:
+        allowed_hosts.add(req_norm)
+    if not is_prod:
+        allowed_hosts.update({"localhost:5173", "127.0.0.1:5173"})
+
+    if origin:
+        if not _is_allowed_wp3_origin_url(origin, is_prod=is_prod, allowed_hosts=allowed_hosts):
+            return jsonify({"error": "Origin not allowed.", "code": "ORIGIN_FORBIDDEN"}), 403
+    elif referer:
+        if not _is_allowed_wp3_origin_url(referer, is_prod=is_prod, allowed_hosts=allowed_hosts):
+            return jsonify({"error": "Referer not allowed.", "code": "REFERER_FORBIDDEN"}), 403
+    return None
+
+
+@api.route("/superadmin/reconciliation/sms-reservations", methods=["GET"])
+@login_required
+def api_superadmin_list_uncertain_sms_reservations():
+    err = _require_role("superadmin")
+    if err:
+        return err
+    origin_err = _validate_superadmin_get_origin_or_referer()
+    if origin_err:
+        return origin_err
+
+    school_id = request.args.get("school_id", type=int)
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 25, type=int)
+
+    from services.reconciliation import list_uncertain_sms_reservations
+
+    data = list_uncertain_sms_reservations(school_id=school_id, page=page, per_page=per_page)
+    resp = jsonify(data)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
+
+
+@api.route("/superadmin/reconciliation/sms-reservations/<int:reservation_id>", methods=["POST"])
+@login_required
+def api_superadmin_reconcile_sms_reservation(reservation_id):
+    err = _require_role("superadmin")
+    if err:
+        return err
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
+
+    body = request.get_json(silent=True) or {}
+    raw_school_id = body.get("school_id")
+    if raw_school_id is None or isinstance(raw_school_id, bool):
+        return jsonify({"error": "school_id is required.", "code": "SCHOOL_ID_REQUIRED"}), 400
+    try:
+        school_id = int(raw_school_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "school_id must be a valid integer.", "code": "INVALID_SCHOOL_ID"}), 400
+    if school_id <= 0:
+        return jsonify({"error": "school_id must be a positive integer.", "code": "INVALID_SCHOOL_ID"}), 400
+
+    action = body.get("action")
+    reason_code = body.get("reason_code")
+    note = body.get("note")
+
+    from services.reconciliation import ReconciliationError, reconcile_uncertain_sms_reservation
+
+    try:
+        result = reconcile_uncertain_sms_reservation(
+            school_id=school_id,
+            reservation_id=reservation_id,
+            action=action,
+            reason_code=reason_code,
+            actor_user=current_user,
+            note=note,
+        )
+        return jsonify({"success": True, **result}), 200
+    except ReconciliationError as exc:
+        return jsonify({"success": False, "error": exc.message, "code": exc.code}), exc.http_status
+
+
+@api.route("/superadmin/reconciliation/email-dispatches", methods=["GET"])
+@login_required
+def api_superadmin_list_uncertain_email_dispatches():
+    err = _require_role("superadmin")
+    if err:
+        return err
+    origin_err = _validate_superadmin_get_origin_or_referer()
+    if origin_err:
+        return origin_err
+
+    school_id = request.args.get("school_id", type=int)
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 25, type=int)
+
+    from services.reconciliation import list_uncertain_email_dispatches
+
+    data = list_uncertain_email_dispatches(school_id=school_id, page=page, per_page=per_page)
+    resp = jsonify(data)
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
+
+
+@api.route("/superadmin/reconciliation/email-dispatches/<int:dispatch_id>", methods=["POST"])
+@login_required
+def api_superadmin_reconcile_email_dispatch(dispatch_id):
+    err = _require_role("superadmin")
+    if err:
+        return err
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
+
+    body = request.get_json(silent=True) or {}
+    raw_school_id = body.get("school_id")
+    if raw_school_id is None or isinstance(raw_school_id, bool):
+        return jsonify({"error": "school_id is required.", "code": "SCHOOL_ID_REQUIRED"}), 400
+    try:
+        school_id = int(raw_school_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "school_id must be a valid integer.", "code": "INVALID_SCHOOL_ID"}), 400
+    if school_id <= 0:
+        return jsonify({"error": "school_id must be a positive integer.", "code": "INVALID_SCHOOL_ID"}), 400
+
+    action = body.get("action")
+    reason_code = body.get("reason_code")
+    note = body.get("note")
+
+    from services.reconciliation import ReconciliationError, reconcile_uncertain_email_dispatch
+
+    try:
+        result = reconcile_uncertain_email_dispatch(
+            school_id=school_id,
+            dispatch_id=dispatch_id,
+            action=action,
+            reason_code=reason_code,
+            actor_user=current_user,
+            note=note,
+        )
+        return jsonify({"success": True, **result}), 200
+    except ReconciliationError as exc:
+        return jsonify({"success": False, "error": exc.message, "code": exc.code}), exc.http_status
 
 
 @api.route("/superadmin/schools/<int:school_id>/status", methods=["POST"])
@@ -8865,55 +9339,71 @@ def api_superadmin_toggle_school(school_id):
     err = _require_role("superadmin")
     if err:
         return err
-
-    school = db.session.get(School, school_id)
-    if not school:
-        return jsonify({"error": "School not found."}), 404
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
 
     data = request.get_json(silent=True) or request.form or {}
     requested_action = (data.get("action") or "").strip().lower()
     reason = (data.get("reason") or "").strip()
 
-    if requested_action == "suspend":
-        new_active = False
-    elif requested_action in ("activate", "reactivate"):
-        new_active = True
-    else:
-        new_active = not school.is_active
+    try:
+        school = (
+            db.session.query(School)
+            .filter_by(id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not school:
+            db.session.rollback()
+            return jsonify({"error": "School not found."}), 404
 
-    if not new_active and not reason:
-        reason = "Administrative suspension by platform superadmin"
-    elif new_active and not reason:
-        reason = "Account reactivated by platform superadmin"
+        if requested_action == "suspend":
+            new_active = False
+        elif requested_action in ("activate", "reactivate"):
+            new_active = True
+        else:
+            new_active = not school.is_active
 
-    now = utc_now()
-    school.is_active = new_active
-    if not new_active:
-        school.suspended_at = now
-        school.suspension_reason = reason
-    else:
-        school.suspended_at = None
-        school.suspension_reason = None
+        if not new_active and not reason:
+            reason = "Administrative suspension by platform superadmin"
+        elif new_active and not reason:
+            reason = "Account reactivated by platform superadmin"
 
-    action_word = "reactivated" if new_active else "suspended"
-    record_activity(
-        "school_status",
-        "school_reactivated" if new_active else "school_suspended",
-        f"School '{school.name}' (/s/{school.subdomain}) {action_word} by '{current_user.username}'. Reason: {reason}",
-        school_id=school.id,
-        actor_user=current_user,
-        status="success" if new_active else "warning",
-        target_type="school",
-        target_id=school.id,
-        metadata={"action": action_word, "reason": reason},
-        commit=False,
-    )
-    db.session.commit()
+        now = utc_now()
+        school.is_active = new_active
+        if not new_active:
+            school.suspended_at = now
+            school.suspension_reason = reason
+        else:
+            school.suspended_at = None
+            school.suspension_reason = None
 
-    return jsonify({
+        action_word = "reactivated" if new_active else "suspended"
+        record_activity(
+            "school_status",
+            "school_reactivated" if new_active else "school_suspended",
+            f"School '{school.name}' (/s/{school.subdomain}) {action_word} by '{current_user.username}'. Reason: {reason}",
+            school_id=school.id,
+            actor_user=current_user,
+            status="success" if new_active else "warning",
+            target_type="school",
+            target_id=school.id,
+            metadata={"action": action_word, "reason": reason},
+            commit=False,
+        )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+
+    resp = jsonify({
         "message": f"School '{school.name}' has been {action_word}.",
         "school": _serialize_school_for_superadmin(school),
     })
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
 
 
 @api.route("/superadmin/schools/<int:school_id>/plan", methods=["POST"])
@@ -8922,10 +9412,9 @@ def api_superadmin_override_plan(school_id):
     err = _require_role("superadmin")
     if err:
         return err
-
-    school = db.session.get(School, school_id)
-    if not school:
-        return jsonify({"error": "School not found."}), 404
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
 
     data = request.get_json(silent=True) or request.form or {}
     new_plan = (data.get("plan") or "").strip().lower()
@@ -8934,71 +9423,92 @@ def api_superadmin_override_plan(school_id):
     if new_plan not in ("free", "starter", "growth", "enterprise"):
         return jsonify({"error": "Invalid plan selected."}), 400
 
-    old_plan = school.plan or "free"
-    if new_plan == old_plan:
-        return jsonify({
-            "message": f"School '{school.name}' is already on the {new_plan.title()} plan.",
-            "school": _serialize_school_for_superadmin(school),
-        })
-
-    # Payment integrity guard: Superadmin cannot bypass billing or falsely mark a paid plan active
-    # unless the school has a verified active/completed Subscription record for that paid plan.
-    if new_plan in ("starter", "growth", "enterprise"):
-        verified_sub = (
-            Subscription.query.filter(
-                Subscription.school_id == school.id,
-                Subscription.plan == new_plan,
-                Subscription.status.in_(["active", "completed"]),
-            )
-            .order_by(Subscription.created_at.desc())
+    try:
+        school = (
+            db.session.query(School)
+            .filter_by(id=school_id)
+            .with_for_update()
+            .populate_existing()
             .first()
         )
-        if not verified_sub:
-            record_activity(
-                "subscription",
-                "plan_change_blocked_unpaid",
-                f"Blocked unpaid plan upgrade to '{new_plan.title()}' for '{school.name}' (no verified Lipila subscription payment).",
-                school_id=school.id,
-                actor_user=current_user,
-                status="failed",
-                target_type="school",
-                target_id=school.id,
-                metadata={"requested_plan": new_plan, "old_plan": old_plan, "reason": reason},
-                commit=True,
-            )
-            return jsonify({
-                "error": (
-                    f"Cannot assign paid plan '{new_plan.title()}' without a verified subscription payment. "
-                    "Schools must complete checkout via Lipila Billing, or you may sync a plan that has a verified payment."
+        if not school:
+            db.session.rollback()
+            return jsonify({"error": "School not found."}), 404
+
+        old_plan = school.plan or "free"
+        if new_plan == old_plan:
+            db.session.rollback()
+            resp_same = jsonify({
+                "message": f"School '{school.name}' is already on the {new_plan.title()} plan.",
+                "school": _serialize_school_for_superadmin(school),
+            })
+            resp_same.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            return resp_same, 200
+
+        # Payment integrity guard: Superadmin cannot bypass billing or falsely mark a paid plan active
+        # unless the school has a verified active/completed Subscription record for that paid plan.
+        if new_plan in ("starter", "growth", "enterprise"):
+            verified_sub = (
+                Subscription.query.filter(
+                    Subscription.school_id == school.id,
+                    Subscription.plan == new_plan,
+                    Subscription.status.in_(["active", "completed"]),
                 )
-            }), 400
+                .order_by(Subscription.created_at.desc())
+                .first()
+            )
+            if not verified_sub:
+                record_activity(
+                    "subscription",
+                    "plan_change_blocked_unpaid",
+                    f"Blocked unpaid plan upgrade to '{new_plan.title()}' for '{school.name}' (no verified Lipila subscription payment).",
+                    school_id=school.id,
+                    actor_user=current_user,
+                    status="failed",
+                    target_type="school",
+                    target_id=school.id,
+                    metadata={"requested_plan": new_plan, "old_plan": old_plan, "reason": reason},
+                    commit=False,
+                )
+                db.session.commit()
+                return jsonify({
+                    "error": (
+                        f"Cannot assign paid plan '{new_plan.title()}' without a verified subscription payment. "
+                        "Schools must complete checkout via Lipila Billing, or you may sync a plan that has a verified payment."
+                    )
+                }), 400
 
-        school.plan = new_plan
-        school.billing_cycle = verified_sub.billing_cycle or school.billing_cycle
-        if verified_sub.period_end:
-            school.subscription_ends_at = verified_sub.period_end
-    else:
-        # Downgrading to 'free' tier is permitted (e.g., after expiry/cancellation)
-        school.plan = "free"
+            school.plan = new_plan
+            school.billing_cycle = verified_sub.billing_cycle or school.billing_cycle
+            if verified_sub.period_end:
+                school.subscription_ends_at = verified_sub.period_end
+        else:
+            # Downgrading to 'free' tier is permitted (e.g., after expiry/cancellation)
+            school.plan = "free"
 
-    record_activity(
-        "subscription",
-        "subscription_plan_changed",
-        f"School '{school.name}' plan changed from {old_plan.title()} to {new_plan.title()} by '{current_user.username}'. Reason: {reason}",
-        school_id=school.id,
-        actor_user=current_user,
-        status="info",
-        target_type="school",
-        target_id=school.id,
-        metadata={"old_plan": old_plan, "new_plan": new_plan, "reason": reason},
-        commit=False,
-    )
-    db.session.commit()
+        record_activity(
+            "subscription",
+            "subscription_plan_changed",
+            f"School '{school.name}' plan changed from {old_plan.title()} to {new_plan.title()} by '{current_user.username}'. Reason: {reason}",
+            school_id=school.id,
+            actor_user=current_user,
+            status="info",
+            target_type="school",
+            target_id=school.id,
+            metadata={"old_plan": old_plan, "new_plan": new_plan, "reason": reason},
+            commit=False,
+        )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
 
-    return jsonify({
+    resp = jsonify({
         "message": f"School '{school.name}' plan updated to {new_plan.title()}.",
         "school": _serialize_school_for_superadmin(school),
     })
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    return resp, 200
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -9952,6 +10462,259 @@ def api_admin_report_cards():
     })
 
 
+# ── Stage 8B WP3: Report-Card Signatures & Official School Stamp ──────────────
+def _resolve_report_card_asset_school_id():
+    """
+    Strictly resolve the authorized school_id for WP3 report-card asset endpoints.
+    - School admins: authoritative current_user.school_id only.
+    - Superadmins: requires an explicitly selected active school (g.school); never falls back.
+    - Teachers, students, parents: rejected with 403.
+    """
+    err = _require_role("admin", "superadmin")
+    if err:
+        return None, err
+
+    if current_user.is_superadmin:
+        active_school = getattr(g, "school", None)
+        if not active_school or not getattr(active_school, "is_active", False):
+            return None, (
+                jsonify({
+                    "error": "Please select an active school workspace before managing report-card assets.",
+                    "code": "SCHOOL_CONTEXT_REQUIRED",
+                }),
+                400,
+            )
+        return int(active_school.id), None
+
+    if not current_user.school_id:
+        return None, (jsonify({"error": "School workspace required.", "code": "SCHOOL_REQUIRED"}), 403)
+    return int(current_user.school_id), None
+
+
+def _normalize_origin_host_port(scheme: str, hostname: str | None, port: int | None) -> str | None:
+    host = (hostname or "").strip().lower()
+    if not host:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    if port is None or port == default_port:
+        return host
+    return f"{host}:{port}"
+
+
+def _is_allowed_wp3_origin_url(raw_url: str, *, is_prod: bool, allowed_hosts: set[str]) -> bool:
+    from urllib.parse import urlparse
+
+    if not raw_url or any(ord(ch) < 32 or ch in ("\x7f", "\\") for ch in raw_url):
+        return False
+    parsed = urlparse(raw_url)
+    scheme = (parsed.scheme or "").lower()
+    if is_prod:
+        if scheme != "https":
+            return False
+    else:
+        if scheme not in ("http", "https"):
+            return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    norm = _normalize_origin_host_port(scheme, parsed.hostname, port)
+    return bool(norm and norm in allowed_hosts)
+
+
+def _validate_wp3_csrf_and_origin():
+    """
+    Server-side CSRF + same-origin verification for WP3 mutating endpoints
+    (required because the shared `api` blueprint is globally csrf.exempt).
+    In production (`IS_PRODUCTION=True`), Origin and Referer must use HTTPS.
+    """
+    from urllib.parse import urlparse
+
+    token = (
+        request.headers.get("X-CSRFToken")
+        or request.headers.get("X-CSRF-Token")
+        or request.form.get("csrf_token")
+        or ""
+    ).strip()
+    if not token:
+        return jsonify({"error": "Missing CSRF token.", "code": "CSRF_REQUIRED"}), 403
+
+    try:
+        validate_csrf(token)
+    except CsrfValidationError:
+        return jsonify({"error": "Invalid or expired CSRF token.", "code": "CSRF_INVALID"}), 403
+
+    is_prod = bool(current_app.config.get("IS_PRODUCTION"))
+    req_scheme = "https" if is_prod else (request.scheme or "http").lower()
+    req_parsed = urlparse(f"{req_scheme}://{request.host}")
+    try:
+        req_norm = _normalize_origin_host_port(req_scheme, req_parsed.hostname, req_parsed.port)
+    except ValueError:
+        req_norm = None
+
+    allowed_hosts: set[str] = set()
+    if req_norm:
+        allowed_hosts.add(req_norm)
+    if not is_prod:
+        allowed_hosts.update({"localhost:5173", "127.0.0.1:5173"})
+
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        if not _is_allowed_wp3_origin_url(origin, is_prod=is_prod, allowed_hosts=allowed_hosts):
+            return jsonify({"error": "Cross-origin request rejected.", "code": "CSRF_ORIGIN_MISMATCH"}), 403
+    else:
+        referer = (request.headers.get("Referer") or "").strip()
+        if referer:
+            if not _is_allowed_wp3_origin_url(referer, is_prod=is_prod, allowed_hosts=allowed_hosts):
+                return jsonify({"error": "Cross-origin request rejected.", "code": "CSRF_ORIGIN_MISMATCH"}), 403
+
+    return None
+
+
+@api.route("/admin/report-card-assets", methods=["GET"])
+@login_required
+def api_get_report_card_assets():
+    from services import report_card_assets
+
+    school_id, err = _resolve_report_card_asset_school_id()
+    if err:
+        return err
+    return jsonify(report_card_assets.get_school_report_card_assets(school_id))
+
+
+@api.route("/admin/report-card-assets/<string:slot>", methods=["POST"])
+@login_required
+def api_upload_report_card_asset(slot: str):
+    from services import report_card_assets
+
+    school_id, err = _resolve_report_card_asset_school_id()
+    if err:
+        return err
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
+
+    file_obj = request.files.get("file") or request.files.get("image")
+    if not file_obj or not file_obj.filename:
+        return jsonify({"error": "Please select a PNG, JPEG, or WEBP image file to upload."}), 400
+
+    try:
+        payload = report_card_assets.upload_or_replace_report_card_asset(
+            school_id,
+            slot,
+            file_obj,
+            actor_user=current_user,
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except report_card_assets.ReportCardAssetConflictError as ce:
+        return jsonify({"error": str(ce), "code": "CONCURRENT_ASSET_CONFLICT"}), 409
+    except storage_service.StorageConfigurationError as sce:
+        return jsonify({"error": str(sce), "code": "STORAGE_NOT_CONFIGURED"}), 503
+    except storage_service.StorageError as se:
+        return jsonify({"error": str(se), "code": "STORAGE_UPLOAD_FAILED"}), 502
+    except Exception as exc:
+        current_app.logger.error(
+            "report_card_asset_upload_error school_id=%s slot=%s error_type=%s",
+            school_id,
+            slot,
+            type(exc).__name__,
+        )
+        return jsonify({"error": "Failed to save report-card asset."}), 500
+
+    return jsonify({
+        "message": "Report-card asset saved successfully.",
+        **payload,
+    })
+
+
+@api.route("/admin/report-card-assets/<string:slot>", methods=["DELETE"])
+@login_required
+def api_delete_report_card_asset(slot: str):
+    from services import report_card_assets
+
+    school_id, err = _resolve_report_card_asset_school_id()
+    if err:
+        return err
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
+
+    try:
+        payload = report_card_assets.delete_report_card_asset(
+            school_id,
+            slot,
+            actor_user=current_user,
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    return jsonify({
+        "message": "Report-card asset removed.",
+        **payload,
+    })
+
+
+@api.route("/admin/report-card-assets/metadata", methods=["PUT"])
+@login_required
+def api_update_report_card_asset_metadata():
+    from services import report_card_assets
+
+    school_id, err = _resolve_report_card_asset_school_id()
+    if err:
+        return err
+    csrf_err = _validate_wp3_csrf_and_origin()
+    if csrf_err:
+        return csrf_err
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload."}), 400
+
+    try:
+        payload = report_card_assets.update_report_card_metadata(
+            school_id,
+            data,
+            actor_user=current_user,
+        )
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except report_card_assets.ReportCardAssetConflictError as ce:
+        return jsonify({"error": str(ce), "code": "CONCURRENT_ASSET_CONFLICT"}), 409
+
+    return jsonify({
+        "message": "Report-card signature details saved.",
+        **payload,
+    })
+
+
+@api.route("/admin/report-card-assets/<string:slot>/image", methods=["GET"])
+@login_required
+def api_preview_report_card_asset_image(slot: str):
+    import io
+    from services import report_card_assets
+
+    school_id, err = _resolve_report_card_asset_school_id()
+    if err:
+        return err
+
+    try:
+        raw_bytes, detected_mime = report_card_assets.fetch_report_card_asset_bytes(school_id, slot)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except storage_service.StorageFileNotFoundError:
+        return jsonify({"error": "Report-card asset not found."}), 404
+    except storage_service.StorageError:
+        return jsonify({"error": "Unable to retrieve report-card asset from storage."}), 502
+
+    resp = send_file(io.BytesIO(raw_bytes), mimetype=detected_mime, as_attachment=False)
+    resp.headers["Cache-Control"] = "private, no-store, max-age=0"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
 @api.route("/admin/settings", methods=["GET", "POST"])
 @login_required
 def api_admin_settings():
@@ -10246,8 +11009,27 @@ def api_teacher_subject_attendance(class_id, subject_id):
     if err:
         return err
     school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+    school_today = get_school_today(school)
     school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
     subject = Subject.query.filter_by(id=subject_id, school_id=school_id).first_or_404()
+
+    post_data = (request.get_json(silent=True) or {}) if request.method == "POST" else None
+    if request.method == "POST":
+        raw_date_str = post_data.get("date")
+        if raw_date_str is None or str(raw_date_str).strip() == "":
+            date_obj = school_today
+        else:
+            try:
+                date_obj = datetime.datetime.strptime(str(raw_date_str).strip(), "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid date format.", "code": "INVALID_ATTENDANCE_DATE"}), 400
+    else:
+        date_str = request.args.get("date") or school_today.isoformat()
+        try:
+            date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            date_obj = school_today
 
     teacher_rec = None
     if current_user.role == "teacher":
@@ -10255,20 +11037,41 @@ def api_teacher_subject_attendance(class_id, subject_id):
         if not teacher_rec:
             return jsonify({"error": "No teacher profile found."}), 403
 
+        assigned_cids, _, class_subj_map = get_teacher_assigned_classes_and_subjects(teacher_rec.id, school_id)
+        is_subject_assigned = bool(class_id in assigned_cids and subject_id in class_subj_map.get(class_id, []))
+        is_substitute = bool(
+            SubstituteAllocation.query.filter(
+                SubstituteAllocation.school_id == school_id,
+                SubstituteAllocation.class_id == class_id,
+                SubstituteAllocation.substitute_teacher_id == teacher_rec.id,
+                SubstituteAllocation.is_active.is_(True),
+                SubstituteAllocation.start_date <= date_obj,
+                SubstituteAllocation.end_date >= date_obj,
+            ).first()
+        )
+        if not is_subject_assigned and not is_substitute:
+            return jsonify({"error": "You are not assigned to teach this subject for this class."}), 403
+
+        if request.method == "POST":
+            allowed, err_code, err_msg, err_status, effective_today = validate_teacher_attendance_date(
+                date_obj, school=school
+            )
+            if not allowed:
+                return jsonify({
+                    "error": err_msg,
+                    "code": err_code,
+                    "school_today": effective_today.isoformat(),
+                }), err_status
+
     students = Student.query.filter_by(school_id=school_id, class_id=class_id, status="active").order_by(Student.first_name.asc()).all()
 
     if request.method == "GET":
-        date_str = request.args.get("date") or datetime.date.today().isoformat()
-        try:
-            date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-            date_obj = datetime.date.today()
-
         records = SubjectAttendance.query.filter_by(
             school_id=school_id, class_id=class_id, subject_id=subject_id, date=date_obj
         ).all()
         rec_map = {r.student_id: r.status for r in records}
         remarks_map = {r.student_id: r.remarks for r in records}
+        can_mark_date = bool(current_user.role != "teacher" or date_obj == school_today)
 
         return jsonify({
             "class_id": school_class.id,
@@ -10276,6 +11079,8 @@ def api_teacher_subject_attendance(class_id, subject_id):
             "subject_id": subject.id,
             "subject_name": subject.name,
             "date": date_obj.isoformat(),
+            "school_today": school_today.isoformat(),
+            "can_mark_date": can_mark_date,
             "already_recorded": len(records) > 0,
             "students": [
                 {
@@ -10290,16 +11095,10 @@ def api_teacher_subject_attendance(class_id, subject_id):
             ],
         })
 
-    data = request.get_json(silent=True) or {}
-    date_str = data.get("date") or datetime.date.today().isoformat()
+    data = post_data or {}
     raw_records = data.get("records") or {}
     remarks_dict = data.get("remarks") or {}
     period_val = data.get("period")
-
-    try:
-        date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-    except ValueError:
-        return jsonify({"error": "Invalid date format."}), 400
 
     now_utc = utc_now()
     for s in students:
@@ -10316,8 +11115,7 @@ def api_teacher_subject_attendance(class_id, subject_id):
             rec.status = st
             rec.remarks = rem
             rec.period = period_val
-            rec.recorded_by_id = teacher_rec.id if teacher_rec else current_user.id
-            rec.updated_at = now_utc
+            rec.recorded_by_id = current_user.id
         else:
             db.session.add(
                 SubjectAttendance(
@@ -10329,8 +11127,7 @@ def api_teacher_subject_attendance(class_id, subject_id):
                     period=period_val,
                     status=st,
                     remarks=rem,
-                    recorded_by_id=teacher_rec.id if teacher_rec else current_user.id,
-                    updated_at=now_utc,
+                    recorded_by_id=current_user.id,
                 )
             )
 
@@ -10386,7 +11183,7 @@ def api_admin_class_teachers():
         ]
         unallocated_teachers = [
             {"id": t.id, "name": f"{t.first_name} {t.last_name}", "staff_no": t.staff_no, "specialization": t.subject_specialization}
-            for t in teachers if t.id not in allocated_teacher_ids
+            for t in teachers if t.is_active and t.id not in allocated_teacher_ids
         ]
 
         return jsonify({
@@ -10400,6 +11197,7 @@ def api_admin_class_teachers():
                     "teacher_name": teacher_map.get(a.teacher_id, "—"),
                     "staff_no": staff_no_map.get(a.teacher_id, "—"),
                     "assignment_date": a.assignment_date.isoformat() if a.assignment_date else None,
+                    "ended_date": a.ended_date.isoformat() if a.ended_date else None,
                     "status": a.status,
                     "previous_teacher_id": a.previous_teacher_id,
                     "previous_teacher_name": teacher_map.get(a.previous_teacher_id) if a.previous_teacher_id else None,
@@ -10412,15 +11210,20 @@ def api_admin_class_teachers():
             "unallocated_classes": unallocated_classes,
             "unallocated_teachers": unallocated_teachers,
             "classes": [{"id": c.id, "name": c.name} for c in classes],
-            "teachers": [{"id": t.id, "name": f"{t.first_name} {t.last_name}", "staff_no": t.staff_no} for t in teachers],
+            "teachers": [
+                {"id": t.id, "name": f"{t.first_name} {t.last_name}", "staff_no": t.staff_no, "is_active": bool(t.is_active)}
+                for t in teachers if t.is_active
+            ],
             "history": [
                 {
                     "id": h.id,
                     "academic_year": h.academic_year,
                     "class_name": class_map.get(h.class_id, "—"),
                     "teacher_name": teacher_map.get(h.teacher_id, "—"),
+                    "previous_teacher_name": teacher_map.get(h.previous_teacher_id) if h.previous_teacher_id else None,
                     "status": h.status,
                     "assignment_date": h.assignment_date.isoformat() if h.assignment_date else None,
+                    "ended_date": h.ended_date.isoformat() if h.ended_date else None,
                     "is_override": h.is_override,
                     "override_reason": h.override_reason,
                 }
@@ -10436,65 +11239,28 @@ def api_admin_class_teachers():
         return jsonify({"error": "Class ID and Teacher ID are required."}), 400
 
     school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
-    teacher = Teacher.query.filter_by(id=teacher_id, school_id=school_id).first_or_404()
-
-    academic_year = (data.get("academic_year") or "2025/2026").strip()
+    academic_year = (data.get("academic_year") or school_class.academic_year or "2025/2026").strip()
     is_override = bool(data.get("is_override", False))
     override_reason = (data.get("override_reason") or "").strip()
 
-    # 1-class-per-teacher rule enforcement
-    existing_teacher_alloc = ClassTeacherAllocation.query.filter_by(
-        school_id=school_id, teacher_id=teacher_id, academic_year=academic_year, status="active"
-    ).first()
+    try:
+        result = assign_class_teacher(
+            school_id=school_id,
+            school_class=school_class,
+            teacher_id=teacher_id,
+            assigned_by_user_id=current_user.id,
+            academic_year=academic_year,
+            is_override=is_override,
+            override_reason=override_reason,
+            reject_same_teacher=True,
+        )
+    except ClassTeacherAssignmentError as cte:
+        db.session.rollback()
+        return cte.to_response()
 
-    if existing_teacher_alloc and existing_teacher_alloc.class_id != class_id:
-        other_class = db.session.get(SchoolClass, existing_teacher_alloc.class_id)
-        other_class_name = other_class.name if other_class else "another class"
-        if not is_override:
-            return jsonify({
-                "error": f"{teacher.first_name} {teacher.last_name} is already assigned as Class Teacher for {other_class_name}.",
-                "conflict_class": other_class_name,
-                "requires_override": True,
-            }), 409
-        if not override_reason:
-            return jsonify({
-                "error": "An administrative override reason is required when assigning a teacher to more than one class."
-            }), 400
-
-    # Deactivate existing active allocation for this class
-    current_class_alloc = ClassTeacherAllocation.query.filter_by(
-        school_id=school_id, class_id=class_id, status="active"
-    ).first()
-    previous_tid = None
-    if current_class_alloc:
-        previous_tid = current_class_alloc.teacher_id
-        current_class_alloc.status = "reassigned"
-
-    new_alloc = ClassTeacherAllocation(
-        school_id=school_id,
-        class_id=class_id,
-        teacher_id=teacher_id,
-        academic_year=academic_year,
-        assignment_date=datetime.date.today(),
-        status="active",
-        previous_teacher_id=previous_tid,
-        is_override=is_override,
-        override_reason=override_reason if is_override else None,
-        created_by_id=current_user.id,
-    )
-    db.session.add(new_alloc)
-    school_class.class_teacher_id = teacher_id
-
-    record_activity(
-        "class_teacher_allocation",
-        "assigned",
-        f"Class Teacher assigned to {school_class.name}",
-        school_id=school_id,
-        metadata={"class_id": class_id, "teacher_id": teacher_id, "is_override": is_override},
-    )
     db.session.commit()
-
-    return jsonify({"message": f"Class Teacher successfully assigned to {school_class.name}."}), 201
+    action_label = "reassigned" if result["action"] == "reassigned" else "assigned"
+    return jsonify({"message": f"Class Teacher successfully {action_label} to {school_class.name}."}), 201
 
 
 @api.route("/admin/class-teachers/<int:allocation_id>", methods=["DELETE"])
@@ -10507,8 +11273,9 @@ def api_admin_class_teacher_revoke(allocation_id):
 
     alloc = ClassTeacherAllocation.query.filter_by(id=allocation_id, school_id=school_id).first_or_404()
     alloc.status = "revoked"
+    alloc.ended_date = datetime.date.today()
 
-    school_class = db.session.get(SchoolClass, alloc.class_id)
+    school_class = SchoolClass.query.filter_by(id=alloc.class_id, school_id=school_id).first()
     if school_class and school_class.class_teacher_id == alloc.teacher_id:
         school_class.class_teacher_id = None
 
@@ -10518,6 +11285,7 @@ def api_admin_class_teacher_revoke(allocation_id):
         f"Class Teacher allocation revoked for class {alloc.class_id}",
         school_id=school_id,
         metadata={"class_id": alloc.class_id, "teacher_id": alloc.teacher_id},
+        commit=False,
     )
     db.session.commit()
     return jsonify({"message": "Class Teacher allocation revoked successfully."}), 200
@@ -10620,9 +11388,10 @@ def api_admin_sms_settings():
         db.session.commit()
 
     if request.method == "GET":
+        client = get_sms_client()
         return jsonify({
             "sms_enabled": settings.sms_enabled,
-            "sender_id": settings.sender_id or "SchoolStacks",
+            "sender_id": settings.sender_id or client.default_sender_id,
             "fee_reminders_enabled": settings.fee_reminders_enabled,
             "fee_reminder_intervals": settings.fee_reminder_intervals or [7, 0, -7],
             "fee_reminder_template": settings.fee_reminder_template,
@@ -10632,15 +11401,30 @@ def api_admin_sms_settings():
             "absenteeism_template": settings.absenteeism_template,
             "enable_subject_attendance": settings.enable_subject_attendance,
             "attendance_correction_window_hours": settings.attendance_correction_window_hours or 24,
-            "provider": "EasySendSMS",
-            "is_dry_run": os.getenv("EASYSENDSMS_DRY_RUN", os.getenv("SMS_TO_DRY_RUN", "true")).lower() in ("true", "1", "yes"),
+            "provider": client.display_name,
+            "provider_key": client.provider_key,
+            "supports_dlr": False,
+            "is_dry_run": client.dry_run,
+            "global_enabled": client.is_enabled,
+            "api_key_configured": bool(client.api_key),
+            "live_sending_active": bool(client.is_enabled and settings.sms_enabled and not client.dry_run and client.api_key),
+            "currency": "Credits",
+            "zmw_per_credit": client.zmw_per_credit,
+            "max_message_length": SPINDLE_MAX_CHARS,
         })
 
     data = request.get_json(silent=True) or request.form
     if "sms_enabled" in data:
         settings.sms_enabled = bool(data["sms_enabled"])
     if "sender_id" in data:
-        settings.sender_id = (data["sender_id"] or "").strip()
+        raw_sid = (data["sender_id"] or "").strip()
+        if raw_sid:
+            sid_ok, sid_or_err = validate_sender_id(raw_sid)
+            if not sid_ok:
+                return jsonify({"error": sid_or_err, "code": "INVALID_SENDER_ID"}), 400
+            settings.sender_id = sid_or_err
+        else:
+            settings.sender_id = None
     if "fee_reminders_enabled" in data:
         settings.fee_reminders_enabled = bool(data["fee_reminders_enabled"])
     if "fee_reminder_intervals" in data:
@@ -10660,24 +11444,61 @@ def api_admin_sms_settings():
     if "attendance_correction_window_hours" in data:
         settings.attendance_correction_window_hours = int(data["attendance_correction_window_hours"])
 
+    settings.provider = "spindle"
     settings.updated_at = utc_now()
     db.session.commit()
     return jsonify({"message": "SMS settings saved successfully."}), 200
 
 
+def _serialize_monthly_sms_summary(summary: dict | None) -> dict | None:
+    if not summary:
+        return None
+    return {
+        "period_key": summary["period_key"],
+        "plan": summary["plan"],
+        "subscription_active": bool(summary["subscription_active"]),
+        "allowance_credits": float(summary["allowance_credits"]),
+        "bonus_credits": float(summary["bonus_credits"]),
+        "reserved_credits": float(summary["reserved_credits"]),
+        "consumed_credits": float(summary["consumed_credits"]),
+        "released_credits": float(summary["released_credits"]),
+        "available_credits": float(summary["available_credits"]),
+    }
+
+
 @api.route("/admin/sms/balance", methods=["GET"])
 @login_required
 def api_admin_sms_balance():
+    from services.sms_service import get_school_monthly_sms_summary
+
     err = _require_role("admin", "superadmin")
     if err:
         return err
+
+    if current_user.is_superadmin:
+        active_school = getattr(g, "school", None)
+        school_id = int(active_school.id) if (active_school and getattr(active_school, "is_active", False)) else None
+    else:
+        school_id = int(current_user.school_id) if current_user.school_id else None
+
     force = request.args.get("refresh", "").lower() in ("true", "1")
-    bal_data = get_sms_balance(force_refresh=force)
+    bal_data = dict(get_sms_balance(force_refresh=force))
+    acct_data = get_sms_account_info(force_refresh=force)
+    bal_data["low_balance"] = bool(acct_data.get("low_balance", False))
+    bal_data["sender_ids"] = acct_data.get("sender_ids", [])
+    bal_data["approved_sender_ids"] = acct_data.get("approved_sender_ids", [])
+    bal_data["shared_sender"] = acct_data.get("shared_sender")
+    bal_data["monthly_sms_usage"] = (
+        _serialize_monthly_sms_summary(get_school_monthly_sms_summary(school_id))
+        if school_id is not None
+        else None
+    )
     return jsonify(bal_data), 200
 
 
 @api.route("/admin/sms/send-test", methods=["POST"])
 @login_required
+@limiter.limit("10 per minute")
 def api_admin_sms_send_test():
     err = _require_role("admin", "superadmin")
     if err:
@@ -10685,13 +11506,13 @@ def api_admin_sms_send_test():
     school_id = get_current_school_id()
     data = request.get_json(silent=True) or request.form
     phone = (data.get("phone_number") or "").strip()
-    msg = (data.get("message") or "This is a test notification from SchoolStacks SMS integration.").strip()
+    msg = (data.get("message") or "This is a test notification from SchoolStacks Spindle SMS integration.").strip()
 
     if not phone:
         return jsonify({"error": "Phone number is required."}), 400
 
     settings = SMSSettings.query.filter_by(school_id=school_id).first()
-    sender_id = settings.sender_id if settings else "SchoolStacks"
+    sender_id = (settings.sender_id if settings and settings.sender_id else None)
 
     result = send_school_sms(
         school_id=school_id,
@@ -10705,8 +11526,10 @@ def api_admin_sms_send_test():
         "success": result.get("success", False),
         "status": result.get("status"),
         "error": result.get("error"),
+        "provider": result.provider,
         "provider_message_id": result.get("provider_message_id"),
         "cost": result.get("cost"),
+        "credits_used": result.get("cost"),
         "dry_run": result.get("dry_run", False),
     }), 200 if result.get("success") else 400
 
@@ -10732,76 +11555,54 @@ def api_admin_sms_history():
 
     all_school_msgs = SMSMessage.query.filter_by(school_id=school_id).all()
     total_sent = len(all_school_msgs)
-    delivered = sum(1 for m in all_school_msgs if m.status in ("delivered", "sent"))
-    failed = sum(1 for m in all_school_msgs if m.status in ("failed", "undelivered"))
+    accepted = sum(1 for m in all_school_msgs if m.status == "sent")
+    held_for_review = sum(1 for m in all_school_msgs if m.status == "held_for_review")
+    blocked = sum(1 for m in all_school_msgs if m.status == "blocked")
+    delivered = sum(1 for m in all_school_msgs if m.status == "delivered")
+    failed = sum(1 for m in all_school_msgs if m.status in ("failed", "undelivered", "expired", "rejected"))
     pending = sum(1 for m in all_school_msgs if m.status in ("pending", "queued"))
     total_cost = sum(m.cost or 0.0 for m in all_school_msgs)
+    client = get_sms_client()
 
     return jsonify({
         "metrics": {
             "total_sent": total_sent,
+            "accepted": accepted,
+            "sent": accepted,
+            "held_for_review": held_for_review,
+            "blocked": blocked,
             "delivered": delivered,
             "failed": failed,
             "pending": pending,
             "total_cost": round(total_cost, 4),
+            "total_credits": round(total_cost, 4),
+            "currency": "Credits",
+            "supports_dlr": False,
+            "provider": client.display_name,
+            "is_dry_run": client.dry_run,
         },
         "messages": [
             {
                 "id": m.id,
+                "provider": m.provider or "spindle",
                 "recipient_phone": m.recipient_phone,
                 "recipient_name": m.recipient_name,
-                "recipient_type": m.recipient_type,
+                "recipient_type": "parent" if (m.student_id or m.category in ("fee_reminder", "absenteeism")) else "staff",
                 "message_type": m.message_type,
                 "message_body": m.message_body,
                 "status": m.status,
                 "cost": m.cost,
+                "currency": "Credits" if (m.provider or "spindle") == "spindle" else "Legacy",
+                "error_message": m.error_message,
+                "retry_count": m.retry_count or 0,
                 "provider_message_id": m.provider_message_id,
                 "created_at": m.created_at.isoformat() if m.created_at else None,
                 "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+                "delivered_at": m.delivered_at.isoformat() if m.delivered_at else None,
             }
             for m in all_msgs
         ],
     })
-
-
-@api.route("/sms/easysendsms/dlr", methods=["GET", "POST", "HEAD"])
-@api.route("/api/sms/easysendsms/dlr", methods=["GET", "POST", "HEAD"])
-@api.route("/sms/webhook", methods=["GET", "POST", "HEAD"])
-@api.route("/api/sms/webhook", methods=["GET", "POST", "HEAD"])
-@api.route("/billing/webhook/sms-to", methods=["GET", "POST", "HEAD"])
-def api_easysendsms_dlr():
-    # EasySendSMS uses unauthenticated GET and HEAD to validate webhook URL
-    if request.method in ("GET", "HEAD"):
-        return "OK", 200, {"Content-Type": "text/plain"}
-
-    # Optional webhook secret verification if configured
-    expected_secret = os.getenv("EASYSENDSMS_WEBHOOK_SECRET", "").strip()
-    if expected_secret:
-        provided_secret = (
-            request.args.get("secret")
-            or request.headers.get("X-Webhook-Secret")
-            or request.headers.get("X-Easysendsms-Secret")
-            or ""
-        ).strip()
-        if provided_secret and provided_secret != expected_secret:
-            logger.warning("EasySendSMS DLR secret mismatch.")
-            return jsonify({"error": "Unauthorized webhook callback."}), 401
-
-    # Extract raw body (URL-encoded or JSON)
-    raw_text = request.get_data(as_text=True)
-    if raw_text and ("=" in raw_text or "&" in raw_text):
-        result = process_delivery_report(raw_text)
-    elif request.form:
-        result = process_delivery_report(request.form.to_dict())
-    else:
-        json_payload = request.get_json(silent=True) or {}
-        result = process_delivery_report(json_payload)
-
-    return jsonify({
-        "status": "received",
-        "provider": "EasySendSMS",
-        "result": result,
-    }), 200
 
 
 def _get_due_fee_reminders(school_id, filter_due_only=False):
@@ -10839,10 +11640,19 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
         if not phone:
             continue
 
-        try:
-            norm_phone = normalize_phone_number(phone)
-        except ValueError:
+        norm_phone = normalize_phone_number(phone)
+        if not norm_phone.is_valid:
             continue
+
+        configured_intervals = (settings.fee_reminder_intervals if settings else None) or [7, 0, -7]
+        allowed_diffs = set()
+        for iv in configured_intervals:
+            try:
+                allowed_diffs.add(-int(iv))
+            except (ValueError, TypeError):
+                continue
+        if not allowed_diffs:
+            allowed_diffs = {-7, 0, 7}
 
         for t in terms:
             fee_summary = get_student_term_fee_summary(stu.id, t.id, school_id=school_id)
@@ -10865,14 +11675,14 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
                 stage = "Overdue Notice"
 
             if filter_due_only:
-                # 7 days before, due date (0), or 7 days after
-                if days_diff not in (-7, 0, 7):
+                if days_diff not in allowed_diffs:
                     continue
 
-            # Check cooldown
+            # Check cooldown (matches both +260... legacy and 260... Spindle formats)
+            phone_variants = phone_lookup_variants(str(norm_phone))
             recent = SMSMessage.query.filter(
                 SMSMessage.school_id == school_id,
-                SMSMessage.recipient_phone == norm_phone,
+                SMSMessage.recipient_phone.in_(phone_variants),
                 SMSMessage.message_type == "fee_reminder",
                 SMSMessage.created_at >= cooldown_cutoff,
             ).first()
@@ -10880,11 +11690,19 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
             if recent:
                 continue
 
-            msg_text = template.format(
-                school_name=school_name,
-                student_name=f"{stu.first_name} {stu.last_name}",
-                balance=balance,
-                due_date=due_date.isoformat(),
+            default_fee_tpl = (
+                "Dear Parent/Guardian, this is a reminder from {school_name} that the outstanding fee balance "
+                "for {student_name} is ZMW {balance:.2f}. Due date: {due_date}. Please pay promptly."
+            )
+            msg_text = render_sms_template(
+                template,
+                {
+                    "school_name": school_name,
+                    "student_name": f"{stu.first_name} {stu.last_name}",
+                    "balance": balance,
+                    "due_date": due_date.isoformat(),
+                },
+                default_template=default_fee_tpl,
             )
 
             reminders.append({
@@ -10906,6 +11724,7 @@ def _get_due_fee_reminders(school_id, filter_due_only=False):
 
 @api.route("/admin/sms/fee-reminders/preview", methods=["GET"])
 @login_required
+@plan_feature_required("growth")
 def api_admin_fee_reminders_preview():
     err = _require_role("admin", "superadmin")
     if err:
@@ -10922,13 +11741,14 @@ def api_admin_fee_reminders_preview():
 
 @api.route("/admin/sms/fee-reminders/run", methods=["POST"])
 @login_required
+@plan_feature_required("growth")
 def api_admin_fee_reminders_run():
     err = _require_role("admin", "superadmin")
     if err:
         return err
     school_id = get_current_school_id()
     settings = SMSSettings.query.filter_by(school_id=school_id).first()
-    sender_id = settings.sender_id if settings else "SchoolStacks"
+    sender_id = (settings.sender_id if settings and settings.sender_id else None)
 
     reminders = _get_due_fee_reminders(school_id, filter_due_only=False)
     sent_count = 0
@@ -10943,11 +11763,14 @@ def api_admin_fee_reminders_run():
             recipient_name=r["parent_name"],
             recipient_type="parent",
             sender_id=sender_id,
+            pace=True,
         )
         if res.get("success"):
             sent_count += 1
         else:
             failed_count += 1
+            if "HTTP 429" in (res.error_message or "") or "rate limit" in (res.error_message or "").lower():
+                break
 
     return jsonify({
         "message": f"Fee reminders executed: {sent_count} sent, {failed_count} failed/skipped.",
@@ -10957,11 +11780,20 @@ def api_admin_fee_reminders_run():
 
 
 def _analyze_absenteeism(school_id):
-    today = datetime.date.today()
-    thirty_days_ago = today - datetime.timedelta(days=30)
     settings = SMSSettings.query.filter_by(school_id=school_id).first()
     school = db.session.get(School, school_id)
     school_name = school.name if school else "SchoolStacks"
+
+    window_days = max(1, int(getattr(settings, "absenteeism_window_days", None) or 30))
+    consec_threshold = max(1, int(getattr(settings, "absenteeism_consecutive_days", None) or 2))
+    urgent_threshold = max(
+        consec_threshold,
+        int(getattr(settings, "absenteeism_urgent_threshold", None) or max(3, consec_threshold + 1)),
+    )
+    cumulative_threshold = max(1, int(getattr(settings, "absenteeism_cumulative_days", None) or 5))
+
+    today = get_school_today(school)
+    window_start = today - datetime.timedelta(days=window_days)
 
     template = settings.absenteeism_template if (settings and settings.absenteeism_template) else (
         "Dear Parent/Guardian, {student_name} has {days} unexplained absences from {school_name}. Please contact the school."
@@ -10976,7 +11808,7 @@ def _analyze_absenteeism(school_id):
             Attendance.query.filter(
                 Attendance.school_id == school_id,
                 Attendance.student_id == stu.id,
-                Attendance.date >= thirty_days_ago,
+                Attendance.date >= window_start,
                 Attendance.date <= today,
             )
             .order_by(Attendance.date.desc())
@@ -10994,7 +11826,7 @@ def _analyze_absenteeism(school_id):
             elif r.status in ("Present", "Late", "Excused", "Sick"):
                 break
 
-        if consecutive_absent < 2 and cumulative_absent < 5:
+        if consecutive_absent < consec_threshold and cumulative_absent < cumulative_threshold:
             continue
 
         parent = None
@@ -11008,21 +11840,28 @@ def _analyze_absenteeism(school_id):
         phone = parent.phone if parent else None
         norm_phone = None
         if phone:
-            try:
-                norm_phone = normalize_phone_number(phone)
-            except ValueError:
-                norm_phone = None
+            parsed_phone = normalize_phone_number(phone)
+            if parsed_phone.is_valid:
+                norm_phone = str(parsed_phone)
 
         level = "Notice"
-        if consecutive_absent >= 3:
+        if consecutive_absent >= urgent_threshold:
             level = "Urgent Follow-up"
-        elif cumulative_absent >= 5:
+        elif cumulative_absent >= cumulative_threshold:
             level = "Admin Intervention"
 
-        msg_text = template.format(
-            school_name=school_name,
-            student_name=f"{stu.first_name} {stu.last_name}",
-            days=f"{consecutive_absent} consecutive" if consecutive_absent >= 2 else f"{cumulative_absent} cumulative",
+        default_abs_tpl = (
+            "Dear Parent/Guardian, {student_name} has {days} unexplained absences from {school_name}. "
+            "Please contact the school."
+        )
+        msg_text = render_sms_template(
+            template,
+            {
+                "school_name": school_name,
+                "student_name": f"{stu.first_name} {stu.last_name}",
+                "days": f"{consecutive_absent} consecutive" if consecutive_absent >= consec_threshold else f"{cumulative_absent} cumulative",
+            },
+            default_template=default_abs_tpl,
         )
 
         results.append({
@@ -11032,11 +11871,11 @@ def _analyze_absenteeism(school_id):
             "class_name": class_map.get(stu.class_id, "—"),
             "parent_id": parent.id if parent else None,
             "parent_name": f"{parent.first_name} {parent.last_name}" if parent else "Parent",
-            "phone": norm_phone or phone,
+            "phone": norm_phone,
             "consecutive_absences": consecutive_absent,
             "cumulative_absences": cumulative_absent,
             "level": level,
-            "flagged_for_intervention": cumulative_absent >= 5,
+            "flagged_for_intervention": cumulative_absent >= cumulative_threshold,
             "message": msg_text,
         })
 
@@ -11045,6 +11884,7 @@ def _analyze_absenteeism(school_id):
 
 @api.route("/admin/sms/absenteeism/preview", methods=["GET"])
 @login_required
+@plan_feature_required("growth")
 def api_admin_absenteeism_preview():
     err = _require_role("admin", "superadmin")
     if err:
@@ -11056,13 +11896,14 @@ def api_admin_absenteeism_preview():
 
 @api.route("/admin/sms/absenteeism/run", methods=["POST"])
 @login_required
+@plan_feature_required("growth")
 def api_admin_absenteeism_run():
     err = _require_role("admin", "superadmin")
     if err:
         return err
     school_id = get_current_school_id()
     settings = SMSSettings.query.filter_by(school_id=school_id).first()
-    sender_id = settings.sender_id if settings else "SchoolStacks"
+    sender_id = (settings.sender_id if settings and settings.sender_id else None)
 
     data = _analyze_absenteeism(school_id)
     sent_count = 0
@@ -11089,9 +11930,10 @@ def api_admin_absenteeism_run():
                 flagged_count += 1
 
         if item.get("phone"):
+            abs_phone_variants = phone_lookup_variants(item["phone"])
             recent = SMSMessage.query.filter(
                 SMSMessage.school_id == school_id,
-                SMSMessage.recipient_phone == item["phone"],
+                SMSMessage.recipient_phone.in_(abs_phone_variants),
                 SMSMessage.message_type == "absenteeism",
                 SMSMessage.created_at >= seven_days_ago,
             ).first()
@@ -11104,9 +11946,12 @@ def api_admin_absenteeism_run():
                     recipient_name=item["parent_name"],
                     recipient_type="parent",
                     sender_id=sender_id,
+                    pace=True,
                 )
                 if res.get("success"):
                     sent_count += 1
+                elif "HTTP 429" in (res.error_message or "") or "rate limit" in (res.error_message or "").lower():
+                    break
 
     db.session.commit()
     return jsonify({
@@ -11218,69 +12063,181 @@ def _verify_cron_request():
     return None
 
 
+def _extract_cron_sms_outcome(res) -> tuple[str, str]:
+    """
+    Safely classify an SMS dispatch result from either a dict or SMSMessage (ACT-S1 / ACT-S1-F2).
+    Returns `(outcome, error_text)` where `outcome` is one of:
+      - "delivered"       : explicitly confirmed delivered
+      - "accepted"        : accepted/sent/queued/dry_run by provider (not proof of handset delivery)
+      - "held_for_review" : Spindle HTTP 202 accepted and held for review (counted separately)
+      - "uncertain"       : uncertain provider outcome (timeout/network ambiguity)
+      - "failed"          : rejected, blocked, disabled, or None
+    """
+    if res is None:
+        return "failed", ""
+
+    if isinstance(res, dict) or hasattr(res, "get"):
+        status_val = str(res.get("status") or "").strip().lower()
+        err = str(res.get("error") or res.get("error_message") or getattr(res, "error_message", None) or "")
+        if status_val == "held_for_review" or bool(res.get("held_for_review")):
+            return "held_for_review", err
+        if status_val == "uncertain" or bool(res.get("uncertain")):
+            return "uncertain", err
+        if status_val == "delivered":
+            return "delivered", err
+        if status_val in ("sent", "accepted", "queued", "dry_run") or bool(res.get("success")):
+            return "accepted", err
+        return "failed", err
+
+    status_val = str(getattr(res, "status", "") or "").strip().lower()
+    err = str(getattr(res, "error_message", None) or "")
+    if status_val == "held_for_review":
+        return "held_for_review", err
+    if status_val == "uncertain":
+        return "uncertain", err
+    if status_val == "delivered":
+        return "delivered", err
+    if status_val in ("sent", "accepted", "queued", "dry_run"):
+        return "accepted", err
+    return "failed", err
+
+
 @api.route("/cron/daily-sms-tasks", methods=["GET", "POST"])
 def api_cron_daily_sms_tasks():
     auth_err = _verify_cron_request()
     if auth_err:
         return auth_err
 
-    schools = School.query.all()
+    schools = School.query.filter_by(is_active=True).all()
     results = []
+    schools_succeeded = 0
+    schools_failed = 0
+    total_held_for_review = 0
 
     for s in schools:
-        settings = SMSSettings.query.filter_by(school_id=s.id).first()
-        if not settings or not settings.sms_enabled:
-            continue
-
+        school_id = s.id
+        school_name = s.name
         fee_reminders_sent = 0
-        if settings.fee_reminders_enabled:
-            reminders = _get_due_fee_reminders(s.id, filter_due_only=True)
-            for r in reminders:
-                res = send_school_sms(
-                    school_id=s.id,
-                    recipient_phone=r["phone"],
-                    message_text=r["message"],
-                    message_type="fee_reminder",
-                    recipient_name=r["parent_name"],
-                    recipient_type="parent",
-                    sender_id=settings.sender_id or "SchoolStacks",
-                )
-                if res.get("success"):
-                    fee_reminders_sent += 1
-
+        fee_reminders_held_for_review = 0
         absenteeism_sent = 0
-        if settings.absenteeism_alerts_enabled:
-            alerts = _analyze_absenteeism(s.id)
-            seven_days_ago = utc_now() - datetime.timedelta(days=7)
-            for a in alerts:
-                if a.get("phone"):
-                    recent = SMSMessage.query.filter(
-                        SMSMessage.school_id == s.id,
-                        SMSMessage.recipient_phone == a["phone"],
-                        SMSMessage.message_type == "absenteeism",
-                        SMSMessage.created_at >= seven_days_ago,
-                    ).first()
-                    if not recent:
-                        res = send_school_sms(
-                            school_id=s.id,
-                            recipient_phone=a["phone"],
-                            message_text=a["message"],
-                            message_type="absenteeism",
-                            recipient_name=a["parent_name"],
-                            recipient_type="parent",
-                            sender_id=settings.sender_id or "SchoolStacks",
-                        )
-                        if res.get("success"):
-                            absenteeism_sent += 1
+        absenteeism_held_for_review = 0
+        try:
+            if not s.subscription_active():
+                continue
+            plan_key = (s.plan or "free").strip().lower()
+            if plan_key not in ("growth", "enterprise"):
+                continue
+            settings = SMSSettings.query.filter_by(school_id=school_id).first()
+            if not settings or not settings.sms_enabled:
+                continue
 
-        results.append({
-            "school_id": s.id,
-            "school_name": s.name,
-            "fee_reminders_sent": fee_reminders_sent,
-            "absenteeism_sent": absenteeism_sent,
-        })
+            if settings.fee_reminders_enabled:
+                reminders = _get_due_fee_reminders(school_id, filter_due_only=True)
+                for r in reminders:
+                    res = send_school_sms(
+                        school_id=school_id,
+                        recipient_phone=r["phone"],
+                        message_text=r["message"],
+                        message_type="fee_reminder",
+                        recipient_name=r["parent_name"],
+                        recipient_type="parent",
+                        sender_id=settings.sender_id or None,
+                        pace=True,
+                    )
+                    outcome, err_text = _extract_cron_sms_outcome(res)
+                    if outcome in ("delivered", "accepted"):
+                        fee_reminders_sent += 1
+                    elif outcome == "held_for_review":
+                        fee_reminders_held_for_review += 1
+                        total_held_for_review += 1
+                    elif "HTTP 429" in err_text or "rate limit" in err_text.lower():
+                        break
 
-    return jsonify({"status": "completed", "schools_processed": len(results), "summary": results}), 200
+            if settings.absenteeism_alerts_enabled:
+                alerts = _analyze_absenteeism(school_id)
+                seven_days_ago = utc_now() - datetime.timedelta(days=7)
+                for a in alerts:
+                    if a.get("phone"):
+                        cron_abs_variants = phone_lookup_variants(a["phone"])
+                        recent = SMSMessage.query.filter(
+                            SMSMessage.school_id == school_id,
+                            SMSMessage.recipient_phone.in_(cron_abs_variants),
+                            SMSMessage.message_type == "absenteeism",
+                            SMSMessage.created_at >= seven_days_ago,
+                        ).first()
+                        if not recent:
+                            res = send_school_sms(
+                                school_id=school_id,
+                                recipient_phone=a["phone"],
+                                message_text=a["message"],
+                                message_type="absenteeism",
+                                recipient_name=a["parent_name"],
+                                recipient_type="parent",
+                                sender_id=settings.sender_id or None,
+                                pace=True,
+                            )
+                            outcome, err_text = _extract_cron_sms_outcome(res)
+                            if outcome in ("delivered", "accepted"):
+                                absenteeism_sent += 1
+                            elif outcome == "held_for_review":
+                                absenteeism_held_for_review += 1
+                                total_held_for_review += 1
+                            elif "HTTP 429" in err_text or "rate limit" in err_text.lower():
+                                break
+
+            schools_succeeded += 1
+            results.append({
+                "school_id": school_id,
+                "school_name": school_name,
+                "status": "completed",
+                "fee_reminders_sent": fee_reminders_sent,
+                "fee_reminders_held_for_review": fee_reminders_held_for_review,
+                "absenteeism_sent": absenteeism_sent,
+                "absenteeism_held_for_review": absenteeism_held_for_review,
+            })
+        except Exception as exc:
+            db.session.rollback()
+            schools_failed += 1
+            current_app.logger.error(
+                "Daily SMS cron failed for school_id=%s (%s)",
+                school_id,
+                exc.__class__.__name__,
+            )
+            results.append({
+                "school_id": school_id,
+                "school_name": school_name,
+                "status": "failed",
+                "fee_reminders_sent": fee_reminders_sent,
+                "fee_reminders_held_for_review": fee_reminders_held_for_review,
+                "absenteeism_sent": absenteeism_sent,
+                "absenteeism_held_for_review": absenteeism_held_for_review,
+            })
+
+    overall_status = "completed_with_errors" if schools_failed > 0 else "completed"
+    return jsonify({
+        "status": overall_status,
+        "schools_processed": len(results),
+        "schools_succeeded": schools_succeeded,
+        "schools_failed": schools_failed,
+        "total_held_for_review": total_held_for_review,
+        "summary": results,
+    }), 200
+
+
+@api.route("/cron/subscription-expiry-warnings", methods=["GET", "POST"])
+def api_cron_subscription_expiry_warnings():
+    """
+    Protected daily cron endpoint for Stage 8B WP2 subscription expiry warnings
+    (7-day paid & 3-day Free Trial warnings via in-app notification + email only).
+    """
+    auth_err = _verify_cron_request()
+    if auth_err:
+        return auth_err
+
+    from services.subscription_warnings import process_subscription_expiry_warnings
+
+    report = process_subscription_expiry_warnings()
+    return jsonify(report), 200
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -12476,6 +13433,9 @@ def api_process_calendar_reminders():
     exam_reminders_created = 0
     assignment_students_notified = 0
 
+    # Skip schools with expired or inactive subscriptions (zero grace period on paid, 14-day trial cap)
+    target_schools = [sch for sch in target_schools if sch.subscription_active()]
+
     for sch in target_schools:
         sid = sch.id
 
@@ -12548,4 +13508,641 @@ def api_process_calendar_reminders():
         "exam_reminders_created": exam_reminders_created,
         "assignment_students_notified": assignment_students_notified,
     }), 200
+
+
+# ==============================================================================
+#  PHASE 0015 (STAGE 4) — READ-ONLY BOARDING VISIBILITY (STUDENT & PARENT)
+# ==============================================================================
+
+def _require_boarding_enabled_for_portal(school_id: int):
+    """Ensure the authenticated user's school has boarding enabled."""
+    school = db.session.get(School, school_id) if school_id else None
+    if not school or not bool(getattr(school, "boarding_enabled", False)):
+        return None, (
+            jsonify({
+                "error": "Boarding Accommodation is not enabled for this school.",
+                "code": "BOARDING_DISABLED",
+            }),
+            403,
+        )
+    return school, None
+
+
+def _resolve_parent_linked_students(school_id: int, user_id: int) -> list[Student]:
+    """
+    Resolve all Student records linked to the authenticated parent within school_id.
+    Checks both ParentStudent association table and legacy Student.parent_id FK.
+    Strictly scoped to school_id for tenant isolation.
+    """
+    parent = Parent.query.filter_by(school_id=school_id, user_id=user_id).first()
+    if not parent:
+        return []
+
+    seen_ids: set[int] = set()
+    students: list[Student] = []
+
+    links = (
+        ParentStudent.query.options(joinedload(ParentStudent.student))
+        .filter_by(school_id=school_id, parent_id=parent.id)
+        .all()
+    )
+    for link in links:
+        stu = link.student
+        if stu and stu.school_id == school_id and stu.id not in seen_ids:
+            seen_ids.add(stu.id)
+            students.append(stu)
+
+    legacy_students = Student.query.filter_by(school_id=school_id, parent_id=parent.id).all()
+    for stu in legacy_students:
+        if stu.school_id == school_id and stu.id not in seen_ids:
+            seen_ids.add(stu.id)
+            students.append(stu)
+
+    students.sort(key=lambda s: ((s.first_name or "").lower(), (s.last_name or "").lower(), s.id))
+    return students
+
+
+def _serialize_portal_boarding_allocation(a: BoardingAllocation) -> dict:
+    """
+    Privacy-safe, read-only serializer for Student and Parent portals.
+    Excludes internal administrative fields (allocated_by, checked_out_by)
+    and never exposes other students or room occupancy lists.
+    """
+    return {
+        "id": a.id,
+        "house_name": a.house.name if a.house else None,
+        "house_code": a.house.code if a.house else None,
+        "gender_policy": a.house.gender_policy if a.house else None,
+        "warden_name": a.house.warden_name if a.house else None,
+        "room_number": a.room.room_number if a.room else None,
+        "floor": a.room.floor if a.room else None,
+        "bed_code": a.bed.bed_code if a.bed else None,
+        "status": a.status,
+        "check_in_date": a.check_in_date.isoformat() if a.check_in_date else None,
+        "check_out_date": a.check_out_date.isoformat() if a.check_out_date else None,
+        "academic_year_name": a.academic_year.year if a.academic_year else None,
+        "term_name": a.term.name if a.term else None,
+        "notes": a.notes,
+    }
+
+
+def _fetch_portal_allocations_by_student(
+    school_id: int, student_ids: list[int]
+) -> dict[int, list[BoardingAllocation]]:
+    """Batch-fetch boarding allocations with joined relationships to avoid N+1 queries."""
+    if not student_ids:
+        return {}
+    rows = (
+        BoardingAllocation.query.options(
+            joinedload(BoardingAllocation.house),
+            joinedload(BoardingAllocation.room),
+            joinedload(BoardingAllocation.bed),
+            joinedload(BoardingAllocation.academic_year),
+            joinedload(BoardingAllocation.term),
+        )
+        .filter(
+            BoardingAllocation.school_id == school_id,
+            BoardingAllocation.student_id.in_(student_ids),
+        )
+        .order_by(BoardingAllocation.check_in_date.desc(), BoardingAllocation.id.desc())
+        .all()
+    )
+    grouped: dict[int, list[BoardingAllocation]] = {sid: [] for sid in student_ids}
+    for row in rows:
+        grouped.setdefault(row.student_id, []).append(row)
+    return grouped
+
+
+@api.route("/student/boarding", methods=["GET"])
+@login_required
+def api_student_boarding():
+    """Read-only boarding accommodation view for the authenticated student."""
+    err = _require_role("student")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    _, gate_err = _require_boarding_enabled_for_portal(school_id)
+    if gate_err:
+        return gate_err
+
+    student = _resolve_current_student(school_id)
+    if not student:
+        return jsonify({
+            "boarding_enabled": True,
+            "student": None,
+            "active_allocation": None,
+            "history": [],
+        }), 200
+
+    class_name = None
+    if student.class_id:
+        cls = SchoolClass.query.filter_by(id=student.class_id, school_id=school_id).first()
+        class_name = cls.name if cls else None
+
+    allocs = _fetch_portal_allocations_by_student(school_id, [student.id]).get(student.id, [])
+    active_row = next((a for a in allocs if a.status == "active"), None)
+    history_rows = [a for a in allocs if a.status != "active"]
+
+    return jsonify({
+        "boarding_enabled": True,
+        "student": {
+            "id": student.id,
+            "full_name": f"{student.first_name or ''} {student.last_name or ''}".strip(),
+            "admission_no": student.admission_no,
+            "class_name": class_name,
+        },
+        "active_allocation": _serialize_portal_boarding_allocation(active_row) if active_row else None,
+        "history": [_serialize_portal_boarding_allocation(a) for a in history_rows],
+    }), 200
+
+
+@api.route("/parent/boarding", methods=["GET"])
+@login_required
+def api_parent_boarding():
+    """Read-only boarding accommodation view for all children linked to the authenticated parent."""
+    err = _require_role("parent")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    _, gate_err = _require_boarding_enabled_for_portal(school_id)
+    if gate_err:
+        return gate_err
+
+    linked_students = _resolve_parent_linked_students(school_id, current_user.id)
+    if not linked_students:
+        return jsonify({
+            "boarding_enabled": True,
+            "children": [],
+        }), 200
+
+    student_ids = [s.id for s in linked_students]
+    class_ids = list({s.class_id for s in linked_students if s.class_id})
+    class_map = (
+        {
+            c.id: c.name
+            for c in SchoolClass.query.filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.id.in_(class_ids),
+            ).all()
+        }
+        if class_ids
+        else {}
+    )
+    allocs_by_student = _fetch_portal_allocations_by_student(school_id, student_ids)
+
+    children_payload = []
+    for stu in linked_students:
+        allocs = allocs_by_student.get(stu.id, [])
+        active_row = next((a for a in allocs if a.status == "active"), None)
+        history_rows = [a for a in allocs if a.status != "active"]
+        children_payload.append({
+            "student_id": stu.id,
+            "student_name": f"{stu.first_name or ''} {stu.last_name or ''}".strip(),
+            "admission_no": stu.admission_no,
+            "class_name": class_map.get(stu.class_id) if stu.class_id else None,
+            "active_allocation": _serialize_portal_boarding_allocation(active_row) if active_row else None,
+            "history": [_serialize_portal_boarding_allocation(a) for a in history_rows],
+        })
+
+    return jsonify({
+        "boarding_enabled": True,
+        "children": children_payload,
+    }), 200
+
+
+@api.route("/parent/children/<int:student_id>/boarding", methods=["GET"])
+@login_required
+def api_parent_child_boarding(student_id: int):
+    """Read-only boarding accommodation view for a single verified linked child."""
+    err = _require_role("parent")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    _, gate_err = _require_boarding_enabled_for_portal(school_id)
+    if gate_err:
+        return gate_err
+
+    linked_students = _resolve_parent_linked_students(school_id, current_user.id)
+    target = next((s for s in linked_students if s.id == student_id), None)
+    if not target:
+        return jsonify({
+            "error": "You are not authorized to view boarding accommodation for this student.",
+            "code": "FORBIDDEN_STUDENT",
+        }), 403
+
+    class_name = None
+    if target.class_id:
+        cls = SchoolClass.query.filter_by(id=target.class_id, school_id=school_id).first()
+        class_name = cls.name if cls else None
+
+    allocs = _fetch_portal_allocations_by_student(school_id, [target.id]).get(target.id, [])
+    active_row = next((a for a in allocs if a.status == "active"), None)
+    history_rows = [a for a in allocs if a.status != "active"]
+
+    return jsonify({
+        "boarding_enabled": True,
+        "student_id": target.id,
+        "student_name": f"{target.first_name or ''} {target.last_name or ''}".strip(),
+        "admission_no": target.admission_no,
+        "class_name": class_name,
+        "active_allocation": _serialize_portal_boarding_allocation(active_row) if active_row else None,
+        "history": [_serialize_portal_boarding_allocation(a) for a in history_rows],
+    }), 200
+
+
+# ==============================================================================
+#  PHASE 0015 (STAGE 5) — ADMIN REGISTER CSV EXPORTS (TEACHERS, STUDENTS, PARENTS)
+# ==============================================================================
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _build_teacher_assigned_classes_map(
+    school_id: int, classes: list[SchoolClass] | None = None
+) -> dict[int, list[str]]:
+    """
+    Build a deduplicated, sorted mapping of teacher_id -> list[class_name] for school_id
+    combining both SchoolClass.class_teacher_id and TeacherAssignment (no N+1).
+    """
+    cls_list = classes if classes is not None else SchoolClass.query.filter_by(school_id=school_id).all()
+    class_map = {c.id: c.name for c in cls_list if c.school_id == school_id}
+    raw_map: dict[int, set[str]] = {}
+    for c in cls_list:
+        if c.school_id == school_id and c.class_teacher_id and c.name:
+            raw_map.setdefault(c.class_teacher_id, set()).add(c.name)
+    for ta in TeacherAssignment.query.filter_by(school_id=school_id).all():
+        if ta.teacher_id and ta.class_id in class_map:
+            raw_map.setdefault(ta.teacher_id, set()).add(class_map[ta.class_id])
+    return {tid: sorted(names) for tid, names in raw_map.items()}
+
+
+def _build_parent_linked_students_map(
+    school_id: int, class_map: dict[int, str] | None = None
+) -> dict[int, list[tuple[Student, str]]]:
+    """
+    Build a deduplicated mapping of parent_id -> list[(Student, relationship_type)]
+    scoped strictly to school_id, merging ParentStudent and legacy Student.parent_id (no N+1).
+    """
+    links_by_parent: dict[int, list[tuple[Student, str]]] = {}
+    seen_pairs: set[tuple[int, int]] = set()
+    for lk in (
+        ParentStudent.query.options(joinedload(ParentStudent.student))
+        .filter_by(school_id=school_id)
+        .all()
+    ):
+        if lk.student and lk.student.school_id == school_id:
+            pair = (lk.parent_id, lk.student.id)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                links_by_parent.setdefault(lk.parent_id, []).append(
+                    (lk.student, lk.relationship_type or "Parent / Guardian")
+                )
+    for stu in (
+        Student.query.filter_by(school_id=school_id)
+        .filter(Student.parent_id.isnot(None))
+        .all()
+    ):
+        pair = (stu.parent_id, stu.id)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            links_by_parent.setdefault(stu.parent_id, []).append((stu, "Parent / Guardian"))
+    return links_by_parent
+
+
+def _csv_safe_cell(value) -> str:
+    """
+    Format a value safely for CSV output and neutralize spreadsheet formula injection
+    for values beginning with '=', '+', '-', '@', tab, or carriage return.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (datetime.date, datetime.datetime)):
+        text = value.date().isoformat() if isinstance(value, datetime.datetime) else value.isoformat()
+    else:
+        text = str(value)
+    if not text:
+        return ""
+    stripped = text.lstrip(" ")
+    if text[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
+def _build_register_csv_response(
+    headers: list[str],
+    rows: list[list],
+    school: School | None,
+    register_slug: str,
+) -> Response:
+    """Serialize headers and rows into a UTF-8 (with BOM) CSV download response."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL)
+    writer.writerow([_csv_safe_cell(h) for h in headers])
+    for row in rows:
+        writer.writerow([_csv_safe_cell(cell) for cell in row])
+
+    raw_slug = (school.subdomain if school and school.subdomain else (school.name if school and school.name else "school"))
+    safe_school_slug = re.sub(r"[^a-z0-9]+", "-", raw_slug.lower()).strip("-") or "school"
+    today_iso = get_school_today(school).isoformat()
+    filename = f"{safe_school_slug}-{register_slug}-register-{today_iso}.csv"
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    resp = Response(csv_bytes, status=200, mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Type"] = "text/csv; charset=utf-8"
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@api.route("/admin/teachers/export.csv", methods=["GET"])
+@login_required
+def api_admin_export_teachers_csv():
+    """Export filtered Teacher Register as UTF-8 CSV (admin-only, tenant-isolated)."""
+    err = _require_role("admin")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+
+    search_q = (request.args.get("search") or "").strip().lower()
+    status_filter = (request.args.get("status") or "").strip().lower()
+
+    teachers = (
+        Teacher.query.filter_by(school_id=school_id)
+        .order_by(Teacher.last_name.asc(), Teacher.first_name.asc(), Teacher.id.asc())
+        .all()
+    )
+    classes = SchoolClass.query.filter_by(school_id=school_id).all()
+    teacher_classes = _build_teacher_assigned_classes_map(school_id, classes=classes)
+
+    headers = [
+        "Staff No",
+        "Full Name",
+        "Email",
+        "Phone",
+        "Gender",
+        "Subject Specialization",
+        "Assigned Classes",
+        "Status",
+        "Date of Entry",
+    ]
+    rows: list[list] = []
+    for t in teachers:
+        is_active = True if t.is_active is None else bool(t.is_active)
+        if status_filter == "active" and not is_active:
+            continue
+        if status_filter == "inactive" and is_active:
+            continue
+
+        full_name = t.full_name or f"{t.first_name or ''} {t.last_name or ''}".strip()
+        specialization = t.subject_specialization or "General"
+        assigned_cls_str = ", ".join(teacher_classes.get(t.id, []))
+        email = t.email or ""
+        phone = t.phone or ""
+        staff_no = t.staff_no or ""
+
+        if search_q:
+            haystack = " ".join([
+                t.first_name or "",
+                t.middle_name or "",
+                t.last_name or "",
+                full_name,
+                staff_no,
+                specialization,
+                phone,
+                email,
+                assigned_cls_str,
+            ]).lower()
+            if search_q not in haystack:
+                continue
+
+        entry_date = t.date_of_entry or t.hire_date
+        rows.append([
+            staff_no,
+            full_name,
+            email,
+            phone,
+            t.gender or "",
+            specialization,
+            assigned_cls_str,
+            "Active" if is_active else "Inactive",
+            entry_date.isoformat() if entry_date else "",
+        ])
+
+    return _build_register_csv_response(headers, rows, school, "teacher")
+
+
+@api.route("/admin/students/export.csv", methods=["GET"])
+@login_required
+def api_admin_export_students_csv():
+    """Export filtered Student Register as UTF-8 CSV (admin-only, tenant-isolated)."""
+    err = _require_role("admin")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+
+    search_q = (request.args.get("search") or "").strip().lower()
+    class_id_raw = (request.args.get("class_id") or "").strip()
+    status_filter = (request.args.get("status") or "").strip().lower()
+
+    class_id_filter: int | None = None
+    if class_id_raw:
+        try:
+            class_id_filter = int(class_id_raw)
+        except ValueError:
+            class_id_filter = -1
+
+    query = Student.query.filter_by(school_id=school_id)
+    if class_id_filter is not None:
+        query = query.filter(Student.class_id == class_id_filter)
+    students = query.order_by(Student.last_name.asc(), Student.first_name.asc(), Student.id.asc()).all()
+
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+    student_user_ids = list({s.user_id for s in students if s.user_id})
+    user_email_map = (
+        {
+            u.id: (u.email or "")
+            for u in User.query.filter(User.school_id == school_id, User.id.in_(student_user_ids)).all()
+        }
+        if student_user_ids
+        else {}
+    )
+
+    # Batch-load guardians (ParentStudent + legacy Student.parent_id) with zero N+1
+    parents_by_id = {p.id: p for p in Parent.query.filter_by(school_id=school_id).all()}
+    guardians_by_student: dict[int, list[Parent]] = {}
+    for link in ParentStudent.query.filter_by(school_id=school_id).all():
+        p_obj = parents_by_id.get(link.parent_id)
+        if p_obj:
+            guardians_by_student.setdefault(link.student_id, []).append(p_obj)
+
+    headers = [
+        "Admission No",
+        "Full Name",
+        "Class",
+        "Gender",
+        "Date of Birth",
+        "Phone",
+        "Email",
+        "Parent / Guardian",
+        "Guardian Phone",
+        "Enrollment Status",
+        "Date of Entry",
+    ]
+    rows: list[list] = []
+    for s in students:
+        st_status = (s.status or "active").lower()
+        if status_filter and st_status != status_filter:
+            continue
+
+        full_name = s.full_name or f"{s.first_name or ''} {s.last_name or ''}".strip()
+        class_name = class_map.get(s.class_id, "Unassigned")
+        email = user_email_map.get(s.user_id, "") if s.user_id else ""
+        phone = s.phone or ""
+
+        seen_p: set[int] = set()
+        g_list: list[Parent] = []
+        for p_obj in guardians_by_student.get(s.id, []):
+            if p_obj.id not in seen_p:
+                seen_p.add(p_obj.id)
+                g_list.append(p_obj)
+        if s.parent_id and s.parent_id not in seen_p and s.parent_id in parents_by_id:
+            g_list.append(parents_by_id[s.parent_id])
+
+        guardian_names = "; ".join(
+            (g.full_name or f"{g.first_name or ''} {g.last_name or ''}".strip()) for g in g_list
+        )
+        guardian_phones = "; ".join(g.phone for g in g_list if g.phone)
+
+        if search_q:
+            haystack = " ".join([
+                s.first_name or "",
+                s.middle_name or "",
+                s.last_name or "",
+                full_name,
+                s.admission_no or "",
+                class_name,
+                phone,
+                email,
+                guardian_names,
+                guardian_phones,
+            ]).lower()
+            if search_q not in haystack:
+                continue
+
+        rows.append([
+            s.admission_no or "",
+            full_name,
+            class_name,
+            s.gender or "",
+            s.dob.isoformat() if s.dob else "",
+            phone,
+            email,
+            guardian_names,
+            guardian_phones,
+            st_status.capitalize(),
+            s.date_of_entry.isoformat() if s.date_of_entry else "",
+        ])
+
+    return _build_register_csv_response(headers, rows, school, "student")
+
+
+@api.route("/admin/parents/export.csv", methods=["GET"])
+@login_required
+def api_admin_export_parents_csv():
+    """Export filtered Parent Register as UTF-8 CSV (admin-only, tenant-isolated)."""
+    err = _require_role("admin")
+    if err:
+        return err
+
+    school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+
+    search_q = (request.args.get("search") or "").strip().lower()
+    link_status = (request.args.get("link_status") or "").strip().lower()
+    relationship_filter = (request.args.get("relationship") or "").strip().lower()
+
+    parents = (
+        Parent.query.options(joinedload(Parent.user))
+        .filter_by(school_id=school_id)
+        .order_by(Parent.last_name.asc(), Parent.first_name.asc(), Parent.id.asc())
+        .all()
+    )
+    class_map = {c.id: c.name for c in SchoolClass.query.filter_by(school_id=school_id).all()}
+
+    # Batch-load linked students & relationships (ParentStudent + legacy Student.parent_id, zero N+1)
+    links_by_parent = _build_parent_linked_students_map(school_id, class_map=class_map)
+
+    headers = [
+        "Full Name",
+        "Username",
+        "Phone",
+        "Email",
+        "Gender",
+        "Linked Children",
+        "Relationships",
+        "Address",
+    ]
+    rows: list[list] = []
+    for p in parents:
+        linked = links_by_parent.get(p.id, [])
+        if link_status == "linked" and not linked:
+            continue
+        if link_status == "unlinked" and linked:
+            continue
+
+        rel_values = [rel for _, rel in linked]
+        if relationship_filter:
+            if not any(relationship_filter in (r or "").lower() for r in rel_values):
+                continue
+
+        full_name = p.full_name or f"{p.first_name or ''} {p.last_name or ''}".strip()
+        username = p.user.username if p.user else ""
+        phone = p.phone or ""
+        email = p.email or ""
+        children_str = "; ".join(
+            f"{stu.full_name or f'{stu.first_name} {stu.last_name}'.strip()} "
+            f"({stu.admission_no or '—'} - {class_map.get(stu.class_id, 'Unassigned')})"
+            for stu, _ in linked
+        )
+        relationships_str = "; ".join(dict.fromkeys(rel_values)) if rel_values else ""
+        address_parts = [part for part in (p.street_address, p.city, p.country) if part]
+        address_str = ", ".join(address_parts) if address_parts else (p.address or "")
+
+        if search_q:
+            haystack = " ".join([
+                p.first_name or "",
+                p.middle_name or "",
+                p.last_name or "",
+                full_name,
+                phone,
+                email,
+                username,
+                children_str,
+                relationships_str,
+            ]).lower()
+            if search_q not in haystack:
+                continue
+
+        rows.append([
+            full_name,
+            username,
+            phone,
+            email,
+            p.gender or "",
+            children_str,
+            relationships_str,
+            address_str,
+        ])
+
+    return _build_register_csv_response(headers, rows, school, "parent")
+
+
 

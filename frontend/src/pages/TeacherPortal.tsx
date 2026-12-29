@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
+import { useSaveState } from '../hooks/useSaveState';
 import {
   AlertBanner,
   Badge,
@@ -13,6 +14,7 @@ import {
   Modal,
   StatCard,
 } from '../components/ui';
+import { SaveStateIndicator } from '../components/ui/SaveStateIndicator';
 import {
   DashboardHeader,
   StatisticCard as ModernStatCard,
@@ -39,6 +41,67 @@ const TEACHER_NAV: NavItem[] = [
   { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'ACCOUNT' },
 ];
 
+function getFallbackSchoolToday(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Lusaka',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+}
+
+export interface AttendanceConflictContext {
+  classId: string;
+  date: string;
+  setMessage: (msg: string | null) => void;
+  setError: (err: string | null) => void;
+  loadAttendanceSheet: (
+    classId: string,
+    date: string,
+    options?: { syncDraft?: boolean; clearError?: boolean }
+  ) => Promise<void>;
+}
+
+export function isAttendanceAlreadySavedConflict(err: any): boolean {
+  return Boolean(err?.code === 'ATTENDANCE_ALREADY_SAVED' || err?.status === 409);
+}
+
+export async function handleAttendanceAlreadySavedConflict(
+  err: any,
+  ctx: AttendanceConflictContext
+): Promise<void> {
+  const conflictMessage =
+    err?.message || 'Daily attendance for this class and date has already been saved.';
+  ctx.setMessage(null);
+  await ctx.loadAttendanceSheet(ctx.classId, ctx.date, {
+    syncDraft: true,
+    clearError: false,
+  });
+  ctx.setError(conflictMessage);
+}
+
+export function shouldAutoEnterResultsEditMode(params: {
+  pendingAutoEdit: boolean;
+  overallStatus: string;
+  resultsLocked: boolean;
+  hasStudents: boolean;
+}): boolean {
+  return Boolean(
+    params.pendingAutoEdit &&
+      !params.resultsLocked &&
+      params.overallStatus === 'unrecorded' &&
+      params.hasStudents
+  );
+}
+
 export const TeacherPortal: React.FC = () => {
   const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -48,20 +111,20 @@ export const TeacherPortal: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   // Attendance state
+  const [schoolToday, setSchoolToday] = useState<string>(() => getFallbackSchoolToday());
   const [attClassId, setAttClassId] = useState('');
-  const [attDate, setAttDate] = useState(new Date().toISOString().slice(0, 10));
+  const [attDate, setAttDate] = useState<string>(() => getFallbackSchoolToday());
+  const [attDateTouched, setAttDateTouched] = useState(false);
+  const [attDateWarning, setAttDateWarning] = useState<string | null>(null);
   const [attStudents, setAttStudents] = useState<any[]>([]);
-  const [attMap, setAttMap] = useState<Record<number, string>>({});
   const [attInfo, setAttInfo] = useState<{
     already_recorded: boolean;
+    can_mark_date: boolean;
     present_count: number;
     absent_count: number;
     recorded_by_name: string | null;
     updated_at: string | null;
   } | null>(null);
-  const [attIsEditing, setAttIsEditing] = useState(false);
-  const [savingAtt, setSavingAtt] = useState(false);
-  const [attRemarksMap, setAttRemarksMap] = useState<Record<number, string>>({});
 
   // Classroom Notes form & edit modal
   const [noteForm, setNoteForm] = useState({
@@ -86,10 +149,13 @@ export const TeacherPortal: React.FC = () => {
   const [resSubjId, setResSubjId] = useState('');
   const [resExamId, setResExamId] = useState('');
   const [resStudents, setResStudents] = useState<any[]>([]);
-  const [marksMap, setMarksMap] = useState<Record<number, string>>({});
-  const [resRemarksMap, setResRemarksMap] = useState<Record<number, string>>({});
   const [resOverallStatus, setResOverallStatus] = useState<string>('unrecorded');
   const [resScaleLabel, setResScaleLabel] = useState<string>('ECZ CBC (1–5)');
+  const [pendingResultsAutoEdit, setPendingResultsAutoEdit] = useState(false);
+  const pendingResultsActionRef = useRef<'save_draft' | 'submit_for_approval'>('save_draft');
+  const [activeResultsAction, setActiveResultsAction] = useState<
+    'save_draft' | 'submit_for_approval' | null
+  >(null);
 
   // Timetable state
   const [timetableData, setTimetableData] = useState<any[]>([]);
@@ -124,6 +190,12 @@ export const TeacherPortal: React.FC = () => {
     try {
       const res = await apiFetch('/api/teacher/overview');
       setData(res);
+      if (res.school_today) {
+        setSchoolToday(res.school_today);
+        if (!attDateTouched) {
+          setAttDate(res.school_today);
+        }
+      }
       if (res.assigned_class?.id && !attClassId) {
         setAttClassId(String(res.assigned_class.id));
       } else if (res.classes?.[0] && !attClassId) {
@@ -134,16 +206,243 @@ export const TeacherPortal: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [attClassId]);
+  }, [attClassId, attDateTouched]);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
 
-  const loadAttendanceSheet = async (classId: string, date: string) => {
+  const canMarkSelectedDate = Boolean(
+    attDate === schoolToday && (attInfo === null || attInfo.can_mark_date)
+  );
+  const resultsLocked = resOverallStatus === 'submitted' || resOverallStatus === 'published';
+
+  type TeacherAttendanceDraft = {
+    recorded: boolean;
+    records: Record<number, string>;
+    remarks: Record<number, string>;
+  };
+
+  type TeacherResultsDraft = {
+    marks: Record<number, string>;
+    remarks: Record<number, string>;
+  };
+
+  const attSave = useSaveState<TeacherAttendanceDraft>({
+    initialValue: { recorded: false, records: {}, remarks: {} },
+    enabled: canMarkSelectedDate,
+    warnOnUnload: canMarkSelectedDate && attStudents.length > 0,
+    initialEditing: false,
+    exitEditOnCleanSave: true,
+    onSave: async (submitted) => {
+      if (!attClassId) {
+        throw new Error('Select a class before saving attendance.');
+      }
+      if (attDate !== schoolToday || attInfo?.can_mark_date === false) {
+        const msg =
+          attDate < schoolToday
+            ? `Teachers can only mark attendance for the current school date (${schoolToday}). Past dates are locked; please contact a school administrator for corrections.`
+            : `Teachers can only mark attendance for the current school date (${schoolToday}). Future dates are not permitted.`;
+        setAttDateWarning(msg);
+        setError(msg);
+        attSave.exitEditMode();
+        throw new Error(msg);
+      }
+      setError(null);
+      setMessage(null);
+      try {
+        // Initial submission ALWAYS sends allow_edit: false so server & DB enforce one-time submission
+        const isCorrectionUpdate = Boolean(attInfo?.already_recorded);
+        const res = await apiFetch(`/api/teacher/attendance/${attClassId}`, {
+          method: 'POST',
+          body: JSON.stringify({
+            date: attDate,
+            records: submitted.records,
+            remarks: submitted.remarks,
+            allow_edit: isCorrectionUpdate,
+          }),
+        });
+        setAttDateWarning(null);
+        setMessage(res.message || 'Daily attendance register successfully saved.');
+        await loadAttendanceSheet(attClassId, attDate, { syncDraft: false });
+        void loadOverview();
+        return {
+          recorded: true,
+          records: submitted.records,
+          remarks: submitted.remarks,
+        };
+      } catch (err: any) {
+        if (err?.payload?.school_today) {
+          setSchoolToday(err.payload.school_today);
+        }
+        if (
+          err?.code === 'PAST_ATTENDANCE_DATE_FORBIDDEN' ||
+          err?.code === 'FUTURE_ATTENDANCE_DATE_FORBIDDEN'
+        ) {
+          const msg =
+            err.message ||
+            `Teachers can only mark attendance for the current school date (${err.payload?.school_today || schoolToday}).`;
+          setMessage(null);
+          setAttDateWarning(msg);
+          setError(msg);
+          attSave.exitEditMode();
+          throw err;
+        }
+        if (isAttendanceAlreadySavedConflict(err)) {
+          await handleAttendanceAlreadySavedConflict(err, {
+            classId: attClassId,
+            date: attDate,
+            setMessage,
+            setError,
+            loadAttendanceSheet,
+          });
+          throw err;
+        }
+        throw err;
+      }
+    },
+  });
+
+  const attMap = attSave.draft.records;
+  const attRemarksMap = attSave.draft.remarks;
+  const attIsEditing = canMarkSelectedDate && attSave.isEditing;
+
+  const resultsSave = useSaveState<TeacherResultsDraft>({
+    initialValue: { marks: {}, remarks: {} },
+    enabled: !resultsLocked,
+    warnOnUnload: !resultsLocked && resStudents.length > 0,
+    initialEditing: false,
+    exitEditOnCleanSave: true,
+    onSave: async (submitted) => {
+      if (!resClassId || !resSubjId || !resExamId) {
+        throw new Error('Select class, subject, and examination before saving marks.');
+      }
+      const action = pendingResultsActionRef.current;
+      setActiveResultsAction(action);
+      setError(null);
+      setMessage(null);
+      try {
+        const res = await apiFetch(
+          `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              marks: submitted.marks,
+              remarks: submitted.remarks,
+              action,
+            }),
+          }
+        );
+        setMessage(
+          res.message ||
+            (action === 'submit_for_approval'
+              ? 'Marks submitted for administrator approval.'
+              : 'Marks saved as draft.')
+        );
+        await loadResultsSheet({ syncDraft: false });
+        return {
+          marks: submitted.marks,
+          remarks: submitted.remarks,
+        };
+      } finally {
+        setActiveResultsAction(null);
+      }
+    },
+  });
+
+  const marksMap = resultsSave.draft.marks;
+  const resRemarksMap = resultsSave.draft.remarks;
+  const resultsIsEditing = !resultsLocked && resultsSave.isEditing;
+  const enterResultsEditMode = resultsSave.enterEditMode;
+
+  useEffect(() => {
+    if (!pendingResultsAutoEdit) return;
+    if (
+      shouldAutoEnterResultsEditMode({
+        pendingAutoEdit: pendingResultsAutoEdit,
+        overallStatus: resOverallStatus,
+        resultsLocked,
+        hasStudents: resStudents.length > 0,
+      })
+    ) {
+      enterResultsEditMode();
+    }
+    setPendingResultsAutoEdit(false);
+  }, [
+    pendingResultsAutoEdit,
+    resOverallStatus,
+    resultsLocked,
+    resStudents.length,
+    enterResultsEditMode,
+  ]);
+
+  const confirmDiscardAttendance = (context: string): boolean => {
+    if (
+      !(
+        canMarkSelectedDate &&
+        attStudents.length > 0 &&
+        (attSave.isDirty || attSave.isSaving)
+      )
+    ) {
+      return true;
+    }
+    const leave = window.confirm(
+      `You have unsaved attendance changes. ${context} and discard your unsaved changes?`
+    );
+    if (leave) {
+      attSave.syncFromServer({ recorded: false, records: {}, remarks: {} }, { force: true });
+      attSave.exitEditMode();
+    }
+    return leave;
+  };
+
+  const confirmDiscardResults = (context: string): boolean => {
+    if (
+      !(
+        !resultsLocked &&
+        resStudents.length > 0 &&
+        (resultsSave.isDirty || resultsSave.isSaving)
+      )
+    ) {
+      return true;
+    }
+    const leave = window.confirm(
+      `You have unsaved exam marks. ${context} and discard your unsaved changes?`
+    );
+    if (leave) {
+      resultsSave.syncFromServer({ marks: {}, remarks: {} }, { force: true });
+      resultsSave.exitEditMode();
+    }
+    return leave;
+  };
+
+  const handleSelectTab = (nextTab: string) => {
+    if (nextTab === activeTab) return;
+    if (activeTab === 'attendance' && !confirmDiscardAttendance('Leave this tab')) {
+      return;
+    }
+    if (activeTab === 'results' && !confirmDiscardResults('Leave this tab')) {
+      return;
+    }
+    setActiveTab(nextTab);
+  };
+
+  const loadAttendanceSheet = async (
+    classId: string,
+    date: string,
+    options?: { syncDraft?: boolean; clearError?: boolean }
+  ) => {
     if (!classId) return;
+    const shouldSyncDraft = options?.syncDraft !== false;
+    if (options?.clearError !== false) {
+      setError(null);
+    }
     try {
       const res = await apiFetch(`/api/teacher/attendance/${classId}?date=${date}`);
+      const serverToday = res.school_today || schoolToday;
+      setSchoolToday(serverToday);
+      const canMark =
+        res.can_mark_date !== undefined ? Boolean(res.can_mark_date) : date === serverToday;
       setAttStudents(res.students || []);
       const nextMap: Record<number, string> = {};
       const nextRemarks: Record<number, string> = {};
@@ -151,54 +450,54 @@ export const TeacherPortal: React.FC = () => {
         nextMap[s.id] = s.status || 'Present';
         nextRemarks[s.id] = s.remarks || '';
       });
-      setAttMap(nextMap);
-      setAttRemarksMap(nextRemarks);
       setAttInfo({
         already_recorded: Boolean(res.already_recorded),
+        can_mark_date: canMark,
         present_count: res.present_count || 0,
         absent_count: res.absent_count || 0,
         recorded_by_name: res.recorded_by_name || null,
         updated_at: res.updated_at || null,
       });
-      setAttIsEditing(!res.already_recorded);
+      if (!canMark) {
+        if (shouldSyncDraft) {
+          attSave.syncFromServer(
+            { recorded: Boolean(res.already_recorded), records: nextMap, remarks: nextRemarks },
+            { force: true }
+          );
+        }
+        attSave.exitEditMode();
+        setAttDateWarning(
+          date < serverToday
+            ? `Viewing historical attendance for ${date} (read-only). Teachers can only mark attendance for today (${serverToday}). Contact an administrator for past corrections.`
+            : `Future date (${date}) cannot be marked. Teachers can only mark attendance for today (${serverToday}).`
+        );
+      } else {
+        setAttDateWarning(null);
+        if (shouldSyncDraft) {
+          if (res.already_recorded) {
+            attSave.syncFromServer(
+              { recorded: true, records: nextMap, remarks: nextRemarks },
+              { force: true }
+            );
+            attSave.exitEditMode();
+          } else {
+            // Unrecorded today sheet: baseline is recorded:false so prefilled all-Present sheet is immediately dirty & submittable
+            attSave.syncFromServer(
+              { recorded: false, records: {}, remarks: {} },
+              { force: true }
+            );
+            attSave.setDraft({ recorded: true, records: nextMap, remarks: nextRemarks });
+            attSave.enterEditMode();
+          }
+        }
+      }
     } catch (err: any) {
       setError(err.message);
     }
   };
 
   const saveAttendance = async () => {
-    if (savingAtt || !attClassId) return;
-    setSavingAtt(true);
-    setError(null);
-    setMessage(null);
-    try {
-      // Initial submission ALWAYS sends allow_edit: false so server & DB enforce one-time submission
-      const isCorrectionUpdate = Boolean(attInfo?.already_recorded && attIsEditing);
-      const res = await apiFetch(`/api/teacher/attendance/${attClassId}`, {
-        method: 'POST',
-        body: JSON.stringify({
-          date: attDate,
-          records: attMap,
-          remarks: attRemarksMap,
-          allow_edit: isCorrectionUpdate,
-        }),
-      });
-      setAttIsEditing(false);
-      setMessage(res.message || 'Daily attendance register successfully saved.');
-      await loadAttendanceSheet(attClassId, attDate);
-      await loadOverview();
-    } catch (err: any) {
-      if (err.code === 'ATTENDANCE_ALREADY_SAVED' || err.status === 409) {
-        setMessage(null);
-        setError(err.message || 'Daily attendance for this class and date has already been saved.');
-        setAttIsEditing(false);
-        await loadAttendanceSheet(attClassId, attDate);
-      } else {
-        setError(err.message);
-      }
-    } finally {
-      setSavingAtt(false);
-    }
+    await attSave.save();
   };
 
   const markAllStatus = (status: 'Present' | 'Absent' | 'Late' | 'Excused' | 'Sick') => {
@@ -206,49 +505,62 @@ export const TeacherPortal: React.FC = () => {
     attStudents.forEach((s) => {
       updated[s.id] = status;
     });
-    setAttMap(updated);
+    attSave.setDraft((prev) => ({
+      ...prev,
+      records: updated,
+    }));
   };
 
-  const loadResultsSheet = async () => {
+  const resetUnrecordedAttendance = () => {
+    const defaultRecords: Record<number, string> = {};
+    const defaultRemarks: Record<number, string> = {};
+    attStudents.forEach((s) => {
+      defaultRecords[s.id] = 'Present';
+      defaultRemarks[s.id] = '';
+    });
+    attSave.setDraft({
+      recorded: true,
+      records: defaultRecords,
+      remarks: defaultRemarks,
+    });
+  };
+
+  const loadResultsSheet = async (options?: { syncDraft?: boolean }) => {
     if (!resClassId || !resSubjId || !resExamId) return;
+    const shouldSyncDraft = options?.syncDraft !== false;
     try {
       const res = await apiFetch(
         `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`
       );
+      const nextStatus = res.overall_status || 'unrecorded';
       setResStudents(res.students || []);
-      setResOverallStatus(res.overall_status || 'unrecorded');
+      setResOverallStatus(nextStatus);
       setResScaleLabel(res.grading_scale_label || 'ECZ CBC (1–5)');
-      const m: Record<number, string> = {};
-      const rem: Record<number, string> = {};
-      (res.students || []).forEach((s: any) => {
-        m[s.id] = s.marks !== '' && s.marks !== undefined ? String(s.marks) : '';
-        rem[s.id] = s.remarks || '';
-      });
-      setMarksMap(m);
-      setResRemarksMap(rem);
+      if (shouldSyncDraft) {
+        const m: Record<number, string> = {};
+        const rem: Record<number, string> = {};
+        (res.students || []).forEach((s: any) => {
+          m[s.id] = s.marks !== '' && s.marks !== undefined ? String(s.marks) : '';
+          rem[s.id] = s.remarks || '';
+        });
+        resultsSave.syncFromServer({ marks: m, remarks: rem }, { force: true });
+        if (nextStatus === 'unrecorded') {
+          setPendingResultsAutoEdit(true);
+        } else {
+          setPendingResultsAutoEdit(false);
+          resultsSave.exitEditMode();
+        }
+      }
     } catch (err: any) {
       setError(err.message);
     }
   };
 
   const saveResults = async (action: 'save_draft' | 'submit_for_approval' = 'submit_for_approval') => {
-    try {
-      const res = await apiFetch(
-        `/api/teacher/results/${resClassId}/${resSubjId}/${resExamId}`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            marks: marksMap,
-            remarks: resRemarksMap,
-            action,
-          }),
-        }
-      );
-      setMessage(res.message);
-      await loadResultsSheet();
-    } catch (err: any) {
-      setError(err.message);
-    }
+    if (resultsSave.isSaving || resultsLocked) return;
+    pendingResultsActionRef.current = action;
+    const allowClean = action === 'submit_for_approval' && resOverallStatus === 'draft';
+    await resultsSave.save({ allowClean });
   };
 
   const loadTimetable = useCallback(async () => {
@@ -577,7 +889,7 @@ export const TeacherPortal: React.FC = () => {
           : TEACHER_NAV
       }
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={handleSelectTab}
     >
       <AlertBanner variant="success" message={message} onDismiss={() => setMessage(null)} />
       <AlertBanner variant="danger" message={error} onDismiss={() => setError(null)} />
@@ -994,9 +1306,14 @@ export const TeacherPortal: React.FC = () => {
                 className="edu-select"
                 value={attClassId}
                 onChange={(e) => {
-                  setAttClassId(e.target.value);
+                  const nextClassId = e.target.value;
+                  if (nextClassId === attClassId) return;
+                  if (!confirmDiscardAttendance('Switch class')) return;
+                  setAttClassId(nextClassId);
                   setAttStudents([]);
                   setAttInfo(null);
+                  attSave.syncFromServer({ recorded: false, records: {}, remarks: {} }, { force: true });
+                  attSave.exitEditMode();
                 }}
               >
                 <option value="">-- Select Your Class --</option>
@@ -1008,15 +1325,32 @@ export const TeacherPortal: React.FC = () => {
               </select>
             </div>
             <div className="col-md-4">
-              <label className="edu-label">Attendance Date</label>
+              <label className="edu-label">Attendance Date (Today: {schoolToday})</label>
               <input
                 type="date"
                 className="edu-input"
                 value={attDate}
+                min={schoolToday}
+                max={schoolToday}
                 onChange={(e) => {
-                  setAttDate(e.target.value);
+                  const nextDate = e.target.value;
+                  if (nextDate === attDate) return;
+                  if (!confirmDiscardAttendance('Change attendance date')) return;
+                  setAttDateTouched(true);
+                  setAttDate(nextDate);
                   setAttStudents([]);
                   setAttInfo(null);
+                  attSave.syncFromServer({ recorded: false, records: {}, remarks: {} }, { force: true });
+                  attSave.exitEditMode();
+                  if (nextDate && nextDate !== schoolToday) {
+                    setAttDateWarning(
+                      nextDate < schoolToday
+                        ? `Teachers can only mark attendance for the current school date (${schoolToday}). Past dates are read-only; contact a school administrator for corrections.`
+                        : `Teachers can only mark attendance for the current school date (${schoolToday}). Future dates are not permitted.`
+                    );
+                  } else {
+                    setAttDateWarning(null);
+                  }
                 }}
               />
             </div>
@@ -1024,14 +1358,40 @@ export const TeacherPortal: React.FC = () => {
               <Button
                 variant="primary"
                 className="w-100"
-                disabled={!attClassId}
+                disabled={!attClassId || attSave.isSaving}
                 icon="bi-search"
-                onClick={() => loadAttendanceSheet(attClassId, attDate)}
+                onClick={() => {
+                  if (!confirmDiscardAttendance('Reload the register')) return;
+                  void loadAttendanceSheet(attClassId, attDate);
+                }}
               >
                 Load Register
               </Button>
             </div>
           </div>
+
+          {attDateWarning && (
+            <div className="alert alert-warning d-flex align-items-center justify-content-between gap-2 mb-3" role="alert">
+              <div>
+                <i className="bi bi-exclamation-triangle-fill me-2" />
+                {attDateWarning}
+              </div>
+              {attDate !== schoolToday && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setAttDate(schoolToday);
+                    setAttDateWarning(null);
+                    setAttStudents([]);
+                    setAttInfo(null);
+                  }}
+                >
+                  Jump to Today
+                </Button>
+              )}
+            </div>
+          )}
 
           {attInfo?.already_recorded && (
             <div
@@ -1049,14 +1409,29 @@ export const TeacherPortal: React.FC = () => {
                   </span>
                 )}
               </div>
-              <Button
-                size="sm"
-                variant={attIsEditing ? 'accent' : 'outline'}
-                icon={attIsEditing ? 'bi-lock-fill' : 'bi-pencil-square'}
-                onClick={() => setAttIsEditing(!attIsEditing)}
-              >
-                {attIsEditing ? 'Lock Register' : 'Unlock Register to Edit'}
-              </Button>
+              {canMarkSelectedDate && (
+                attIsEditing ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="bi-x-circle"
+                    disabled={attSave.isSaving}
+                    onClick={attSave.cancelEdit}
+                  >
+                    Cancel Edit
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="bi-pencil-square"
+                    disabled={attSave.isSaving}
+                    onClick={attSave.enterEditMode}
+                  >
+                    Edit Attendance
+                  </Button>
+                )
+              )}
             </div>
           )}
 
@@ -1064,7 +1439,7 @@ export const TeacherPortal: React.FC = () => {
             <>
               {/* Quick Actions & Live Indicator */}
               <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-2 bg-light border rounded">
-                <div className="d-flex align-items-center gap-2">
+                <div className="d-flex flex-wrap align-items-center gap-2">
                   <span className="small fw-semibold text-muted">Roll Call Count:</span>
                   <span className="badge bg-success-subtle text-success border border-success-subtle">
                     <i className="bi bi-check-circle-fill me-1" /> {presentCount} Present
@@ -1075,12 +1450,19 @@ export const TeacherPortal: React.FC = () => {
                   <span className="badge bg-secondary-subtle text-dark border">
                     Total: {attStudents.length}
                   </span>
+                  {canMarkSelectedDate && (
+                    <SaveStateIndicator
+                      status={attSave.status}
+                      error={attSave.error}
+                      lastSavedAt={attSave.lastSavedAt}
+                    />
+                  )}
                 </div>
                 <div className="d-flex gap-2">
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={!attIsEditing}
+                    disabled={!attIsEditing || attSave.isSaving}
                     onClick={() => markAllStatus('Present')}
                   >
                     Mark All Present
@@ -1088,7 +1470,7 @@ export const TeacherPortal: React.FC = () => {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={!attIsEditing}
+                    disabled={!attIsEditing || attSave.isSaving}
                     onClick={() => markAllStatus('Absent')}
                   >
                     Mark All Absent
@@ -1119,9 +1501,14 @@ export const TeacherPortal: React.FC = () => {
                           <td>
                             <select
                               className="edu-select py-1"
-                              disabled={!attIsEditing}
+                              disabled={!attIsEditing || attSave.isSaving}
                               value={attMap[s.id] || 'Present'}
-                              onChange={(e) => setAttMap({ ...attMap, [s.id]: e.target.value })}
+                              onChange={(e) =>
+                                attSave.setDraft((prev) => ({
+                                  ...prev,
+                                  records: { ...prev.records, [s.id]: e.target.value },
+                                }))
+                              }
                             >
                               <option value="Present">Present</option>
                               <option value="Late">Late</option>
@@ -1134,10 +1521,13 @@ export const TeacherPortal: React.FC = () => {
                             <input
                               className="edu-input py-1"
                               placeholder="Optional note"
-                              disabled={!attIsEditing}
+                              disabled={!attIsEditing || attSave.isSaving}
                               value={attRemarksMap[s.id] || ''}
                               onChange={(e) =>
-                                setAttRemarksMap({ ...attRemarksMap, [s.id]: e.target.value })
+                                attSave.setDraft((prev) => ({
+                                  ...prev,
+                                  remarks: { ...prev.remarks, [s.id]: e.target.value },
+                                }))
                               }
                             />
                           </td>
@@ -1148,21 +1538,66 @@ export const TeacherPortal: React.FC = () => {
                 </table>
               </div>
 
-              <div className="d-flex justify-content-end gap-2">
-                <Button
-                  variant={attInfo?.already_recorded && !attIsEditing ? 'outline' : 'accent'}
-                  icon={attInfo?.already_recorded && !attIsEditing ? 'bi-lock-fill' : 'bi-check2-circle'}
-                  disabled={!attIsEditing || savingAtt}
-                  onClick={saveAttendance}
-                >
-                  {savingAtt
-                    ? 'Saving Attendance...'
-                    : attInfo?.already_recorded
-                    ? attIsEditing
-                      ? 'Update Register Changes'
-                      : 'Attendance Already Saved'
-                    : 'Save Daily Attendance'}
-                </Button>
+              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                  {canMarkSelectedDate && (
+                    <SaveStateIndicator
+                      status={attSave.status}
+                      error={attSave.error}
+                      lastSavedAt={attSave.lastSavedAt}
+                    />
+                  )}
+                </div>
+                <div className="d-flex justify-content-end gap-2">
+                  {canMarkSelectedDate ? (
+                    <>
+                      {attInfo?.already_recorded && attIsEditing && (
+                        <Button
+                          variant="outline"
+                          icon="bi-x-circle"
+                          disabled={attSave.isSaving}
+                          onClick={attSave.cancelEdit}
+                        >
+                          Cancel
+                        </Button>
+                      )}
+                      {!attInfo?.already_recorded && (
+                        <Button
+                          variant="outline"
+                          icon="bi-arrow-counterclockwise"
+                          disabled={attSave.isSaving}
+                          onClick={resetUnrecordedAttendance}
+                        >
+                          Reset to Present
+                        </Button>
+                      )}
+                      <Button
+                        variant={attInfo?.already_recorded && !attIsEditing ? 'outline' : 'accent'}
+                        icon={
+                          attInfo?.already_recorded && !attIsEditing
+                            ? 'bi-lock-fill'
+                            : 'bi-check2-circle'
+                        }
+                        disabled={!attIsEditing || attSave.isSaving || !attSave.isDirty}
+                        aria-busy={attSave.isSaving}
+                        onClick={saveAttendance}
+                      >
+                        {attSave.isSaving
+                          ? 'Saving Attendance...'
+                          : attInfo?.already_recorded
+                          ? attIsEditing
+                            ? 'Update Register Changes'
+                            : 'Attendance Already Saved'
+                          : 'Save Daily Attendance'}
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-muted small align-self-center">
+                      <i className="bi bi-lock-fill me-1" />
+                      Read-only view — attendance can only be marked for {schoolToday}
+                    </span>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -1179,8 +1614,16 @@ export const TeacherPortal: React.FC = () => {
                 className="edu-select"
                 value={resClassId}
                 onChange={(e) => {
-                  setResClassId(e.target.value);
+                  const nextClass = e.target.value;
+                  if (nextClass === resClassId) return;
+                  if (!confirmDiscardResults('Switch class')) return;
+                  setResClassId(nextClass);
                   setResSubjId('');
+                  setResStudents([]);
+                  setResOverallStatus('unrecorded');
+                  setPendingResultsAutoEdit(false);
+                  resultsSave.syncFromServer({ marks: {}, remarks: {} }, { force: true });
+                  resultsSave.exitEditMode();
                 }}
               >
                 <option value="">-- Class --</option>
@@ -1196,7 +1639,17 @@ export const TeacherPortal: React.FC = () => {
               <select
                 className="edu-select"
                 value={resSubjId}
-                onChange={(e) => setResSubjId(e.target.value)}
+                onChange={(e) => {
+                  const nextSubj = e.target.value;
+                  if (nextSubj === resSubjId) return;
+                  if (!confirmDiscardResults('Switch subject')) return;
+                  setResSubjId(nextSubj);
+                  setResStudents([]);
+                  setResOverallStatus('unrecorded');
+                  setPendingResultsAutoEdit(false);
+                  resultsSave.syncFromServer({ marks: {}, remarks: {} }, { force: true });
+                  resultsSave.exitEditMode();
+                }}
                 disabled={!resClassId}
               >
                 <option value="">-- Subject --</option>
@@ -1212,7 +1665,17 @@ export const TeacherPortal: React.FC = () => {
               <select
                 className="edu-select"
                 value={resExamId}
-                onChange={(e) => setResExamId(e.target.value)}
+                onChange={(e) => {
+                  const nextExam = e.target.value;
+                  if (nextExam === resExamId) return;
+                  if (!confirmDiscardResults('Switch examination')) return;
+                  setResExamId(nextExam);
+                  setResStudents([]);
+                  setResOverallStatus('unrecorded');
+                  setPendingResultsAutoEdit(false);
+                  resultsSave.syncFromServer({ marks: {}, remarks: {} }, { force: true });
+                  resultsSave.exitEditMode();
+                }}
               >
                 <option value="">-- Examination --</option>
                 {exams.map((ex: any) => (
@@ -1226,9 +1689,12 @@ export const TeacherPortal: React.FC = () => {
               <Button
                 variant="primary"
                 className="w-100"
-                disabled={!resClassId || !resSubjId || !resExamId}
+                disabled={!resClassId || !resSubjId || !resExamId || resultsSave.isSaving}
                 icon="bi-search"
-                onClick={loadResultsSheet}
+                onClick={() => {
+                  if (!confirmDiscardResults('Reload student marks')) return;
+                  void loadResultsSheet();
+                }}
               >
                 Load Students
               </Button>
@@ -1254,31 +1720,97 @@ export const TeacherPortal: React.FC = () => {
                   <Badge variant="blue">Scale: {resScaleLabel}</Badge>
                   {resOverallStatus === 'submitted' && (
                     <span className="small text-muted fst-italic">
-                      Submitted for Administrator Approval
+                      Submitted for Administrator Approval (Read-Only)
                     </span>
                   )}
                   {resOverallStatus === 'published' && (
                     <span className="small text-success fst-italic">
-                      Approved & Published to Students / Parents
+                      Approved & Published to Students / Parents (Read-Only)
                     </span>
                   )}
+                  {!resultsLocked && (
+                    <SaveStateIndicator
+                      status={resultsSave.status}
+                      error={resultsSave.error}
+                      lastSavedAt={resultsSave.lastSavedAt}
+                    />
+                  )}
                 </div>
-                <div className="d-flex gap-2">
-                  <Button
-                    variant="outline"
-                    icon="bi-save"
-                    onClick={() => saveResults('save_draft')}
-                  >
-                    Save as Draft
-                  </Button>
-                  <Button
-                    variant="accent"
-                    icon="bi-send-check-fill"
-                    onClick={() => saveResults('submit_for_approval')}
-                  >
-                    Submit for Approval
-                  </Button>
-                </div>
+                {!resultsLocked && (
+                  <div className="d-flex flex-wrap gap-2">
+                    {!resultsIsEditing ? (
+                      <>
+                        <Button
+                          variant="outline"
+                          icon="bi-pencil-square"
+                          disabled={resultsSave.isSaving}
+                          onClick={resultsSave.enterEditMode}
+                        >
+                          Edit Marks
+                        </Button>
+                        {resOverallStatus === 'draft' && (
+                          <Button
+                            variant="accent"
+                            icon="bi-send-check-fill"
+                            disabled={resultsSave.isSaving}
+                            aria-busy={
+                              resultsSave.isSaving && activeResultsAction === 'submit_for_approval'
+                            }
+                            onClick={() => saveResults('submit_for_approval')}
+                          >
+                            {resultsSave.isSaving && activeResultsAction === 'submit_for_approval'
+                              ? 'Submitting...'
+                              : 'Submit for Approval'}
+                          </Button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          variant="outline"
+                          icon="bi-x-circle"
+                          disabled={resultsSave.isSaving}
+                          onClick={() => {
+                            if (resOverallStatus === 'draft') {
+                              resultsSave.cancelEdit();
+                            } else {
+                              resultsSave.resetToSaved();
+                            }
+                          }}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          variant="outline"
+                          icon="bi-save"
+                          disabled={resultsSave.isSaving || !resultsSave.isDirty}
+                          aria-busy={resultsSave.isSaving && activeResultsAction === 'save_draft'}
+                          onClick={() => saveResults('save_draft')}
+                        >
+                          {resultsSave.isSaving && activeResultsAction === 'save_draft'
+                            ? 'Saving Draft...'
+                            : 'Save as Draft'}
+                        </Button>
+                        <Button
+                          variant="accent"
+                          icon="bi-send-check-fill"
+                          disabled={
+                            resultsSave.isSaving ||
+                            (!resultsSave.isDirty && resOverallStatus !== 'draft')
+                          }
+                          aria-busy={
+                            resultsSave.isSaving && activeResultsAction === 'submit_for_approval'
+                          }
+                          onClick={() => saveResults('submit_for_approval')}
+                        >
+                          {resultsSave.isSaving && activeResultsAction === 'submit_for_approval'
+                            ? 'Submitting...'
+                            : 'Submit for Approval'}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="edu-table-wrap mb-3">
@@ -1305,9 +1837,13 @@ export const TeacherPortal: React.FC = () => {
                             min={0}
                             max={100}
                             className="edu-input py-1"
+                            disabled={!resultsIsEditing || resultsSave.isSaving}
                             value={marksMap[s.id] ?? ''}
                             onChange={(e) =>
-                              setMarksMap({ ...marksMap, [s.id]: e.target.value })
+                              resultsSave.setDraft((prev) => ({
+                                ...prev,
+                                marks: { ...prev.marks, [s.id]: e.target.value },
+                              }))
                             }
                           />
                         </td>
@@ -1323,9 +1859,13 @@ export const TeacherPortal: React.FC = () => {
                           <input
                             className="edu-input py-1"
                             placeholder="Student remarks"
+                            disabled={!resultsIsEditing || resultsSave.isSaving}
                             value={resRemarksMap[s.id] ?? ''}
                             onChange={(e) =>
-                              setResRemarksMap({ ...resRemarksMap, [s.id]: e.target.value })
+                              resultsSave.setDraft((prev) => ({
+                                ...prev,
+                                remarks: { ...prev.remarks, [s.id]: e.target.value },
+                              }))
                             }
                           />
                         </td>
@@ -1334,6 +1874,15 @@ export const TeacherPortal: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {!resultsLocked && resultsSave.error && (
+                <div className="d-flex justify-content-end">
+                  <SaveStateIndicator
+                    status={resultsSave.status}
+                    error={resultsSave.error}
+                    lastSavedAt={resultsSave.lastSavedAt}
+                  />
+                </div>
+              )}
             </>
           )}
         </Card>

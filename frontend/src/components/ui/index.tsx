@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 
 /* ── StatCard ── */
 export const StatCard: React.FC<{
@@ -206,6 +206,10 @@ export function DataTable<T extends Record<string, any> = any>({
   rows,
   searchPlaceholder = 'Search records...',
   searchKeys = [],
+  searchValue,
+  onSearchChange,
+  searchFilter,
+  resetKey,
   emptyTitle = 'No records found',
   emptyDescription = 'Add a new record or adjust your search filter.',
   pageSize = 8,
@@ -217,23 +221,53 @@ export function DataTable<T extends Record<string, any> = any>({
   rows: T[];
   searchPlaceholder?: string;
   searchKeys?: string[];
+  searchValue?: string;
+  onSearchChange?: (value: string) => void;
+  searchFilter?: (row: T, normalizedQuery: string) => boolean;
+  resetKey?: string | number;
   emptyTitle?: string;
   emptyDescription?: string;
   pageSize?: number;
 }) {
-  const [query, setQuery] = useState('');
+  const [internalQuery, setInternalQuery] = useState('');
   const [page, setPage] = useState(1);
+  const isControlledSearch = typeof searchValue === 'string';
+  const query = isControlledSearch ? searchValue : internalQuery;
+  const setQuery = (next: string) => {
+    if (!isControlledSearch) {
+      setInternalQuery(next);
+    }
+    onSearchChange?.(next);
+  };
+
+  const prevResetRef = useRef({ query, resetKey });
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q || searchKeys.length === 0) return rows;
+    if (!q) return rows;
+    if (searchFilter) {
+      return rows.filter((r) => searchFilter(r, q));
+    }
+    if (searchKeys.length === 0) return rows;
     return rows.filter((r) =>
       searchKeys.some((k) => String(r[k] ?? '').toLowerCase().includes(q))
     );
-  }, [rows, query, searchKeys]);
+  }, [rows, query, searchKeys, searchFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    const prev = prevResetRef.current;
+    const filterChanged = prev.query !== query || prev.resetKey !== resetKey;
+    prevResetRef.current = { query, resetKey };
+    if (filterChanged) {
+      setPage(1);
+    } else if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [query, resetKey, page, totalPages]);
+
   const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   return (
@@ -248,7 +282,6 @@ export function DataTable<T extends Record<string, any> = any>({
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
-                setPage(1);
               }}
             />
           </div>
@@ -294,7 +327,7 @@ export function DataTable<T extends Record<string, any> = any>({
                   variant="outline"
                   size="sm"
                   disabled={safePage <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  onClick={() => setPage(Math.max(1, safePage - 1))}
                 >
                   Previous
                 </Button>
@@ -303,7 +336,7 @@ export function DataTable<T extends Record<string, any> = any>({
                   variant="outline"
                   size="sm"
                   disabled={safePage >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  onClick={() => setPage(Math.min(totalPages, safePage + 1))}
                 >
                   Next
                 </Button>

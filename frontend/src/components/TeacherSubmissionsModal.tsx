@@ -1,7 +1,55 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../services/api';
+import { stableSerialize } from '../hooks/useSaveState';
 import { Badge, Button, Modal } from './ui';
+import { SaveStateIndicator } from './ui/SaveStateIndicator';
 import { UserAvatar } from './ProfileAvatar';
+
+export interface SubmissionGradeDraft {
+  marks: string;
+  feedback: string;
+  allow_resubmit: boolean;
+}
+
+export function getSubmissionBaseline(sub: any): SubmissionGradeDraft {
+  return {
+    marks: sub?.marks !== null && sub?.marks !== undefined ? String(sub.marks) : '',
+    feedback: sub?.feedback || '',
+    allow_resubmit: Boolean(sub?.allow_resubmit),
+  };
+}
+
+export function isSubmissionDraftDirty(
+  sub: any,
+  draft: SubmissionGradeDraft | undefined
+): boolean {
+  if (!sub || !draft) return false;
+  return stableSerialize(draft) !== stableSerialize(getSubmissionBaseline(sub));
+}
+
+export function clearSavedSubmissionDraft(
+  prev: Record<number, SubmissionGradeDraft>,
+  savedSubId: number
+): Record<number, SubmissionGradeDraft> {
+  if (!(savedSubId in prev)) return prev;
+  const next = { ...prev };
+  delete next[savedSubId];
+  return next;
+}
+
+export function countDirtySubmissionDrafts(
+  roster: any[],
+  gradeInputs: Record<number, SubmissionGradeDraft>
+): number {
+  let count = 0;
+  for (const row of roster || []) {
+    const sub = row?.latest_submission;
+    if (sub && isSubmissionDraftDirty(sub, gradeInputs[sub.id])) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export const TeacherSubmissionsModal: React.FC<{
   subsModal: any;
@@ -10,9 +58,7 @@ export const TeacherSubmissionsModal: React.FC<{
   onRefreshOverview: () => void;
 }> = ({ subsModal, onClose, onUpdated, onRefreshOverview }) => {
   const [filter, setFilter] = useState<'all' | 'submitted' | 'pending' | 'graded' | 'returned' | 'late'>('all');
-  const [gradeInputs, setGradeInputs] = useState<
-    Record<number, { marks: string; feedback: string; allow_resubmit: boolean }>
-  >({});
+  const [gradeInputs, setGradeInputs] = useState<Record<number, SubmissionGradeDraft>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [togglingSetting, setTogglingSetting] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
@@ -22,6 +68,47 @@ export const TeacherSubmissionsModal: React.FC<{
 
   const assignment = subsModal?.assignment;
   const roster: any[] = useMemo(() => subsModal?.student_roster || [], [subsModal]);
+
+  const dirtyCount = useMemo(
+    () => countDirtySubmissionDrafts(roster, gradeInputs),
+    [roster, gradeInputs]
+  );
+
+  const hasInFlight = savingId !== null || togglingSetting;
+
+  const handleRequestClose = useCallback(() => {
+    if (hasInFlight) return;
+    if (dirtyCount > 0) {
+      const leave = window.confirm(
+        `You have unsaved grading drafts for ${dirtyCount} student${dirtyCount === 1 ? '' : 's'}. Close and discard your unsaved changes?`
+      );
+      if (!leave) return;
+    }
+    setGradeInputs({});
+    onClose();
+  }, [hasInFlight, dirtyCount, onClose]);
+
+  useEffect(() => {
+    if (!subsModal || previewFile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleRequestClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [subsModal, previewFile, handleRequestClose]);
+
+  useEffect(() => {
+    if (!subsModal || (!hasInFlight && dirtyCount === 0)) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [subsModal, hasInFlight, dirtyCount]);
 
   const filteredRoster = useMemo(() => {
     return roster.filter((row) => {
@@ -42,24 +129,27 @@ export const TeacherSubmissionsModal: React.FC<{
     onRefreshOverview();
   };
 
-  const getInputForSub = (sub: any) => {
+  const getInputForSub = (sub: any): SubmissionGradeDraft => {
     if (gradeInputs[sub.id]) return gradeInputs[sub.id];
-    return {
-      marks: sub.marks !== null && sub.marks !== undefined ? String(sub.marks) : '',
-      feedback: sub.feedback || '',
-      allow_resubmit: Boolean(sub.allow_resubmit),
-    };
+    return getSubmissionBaseline(sub);
   };
 
   const setInputForSub = (
     sub: any,
-    patch: Partial<{ marks: string; feedback: string; allow_resubmit: boolean }>
+    patch: Partial<SubmissionGradeDraft>
   ) => {
     const cur = getInputForSub(sub);
-    setGradeInputs((prev) => ({ ...prev, [sub.id]: { ...cur, ...patch } }));
+    const nextVal: SubmissionGradeDraft = { ...cur, ...patch };
+    setGradeInputs((prev) => {
+      if (!isSubmissionDraftDirty(sub, nextVal)) {
+        return clearSavedSubmissionDraft(prev, sub.id);
+      }
+      return { ...prev, [sub.id]: nextVal };
+    });
   };
 
   const handleGradeAction = async (sub: any, action: 'grade' | 'return') => {
+    if (savingId !== null) return;
     setErrorMsg(null);
     setFeedbackMsg(null);
     const vals = getInputForSub(sub);
@@ -80,6 +170,7 @@ export const TeacherSubmissionsModal: React.FC<{
         }),
       });
       setFeedbackMsg(res.message);
+      setGradeInputs((prev) => clearSavedSubmissionDraft(prev, sub.id));
       await reloadModal();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to save grading action.');
@@ -89,7 +180,7 @@ export const TeacherSubmissionsModal: React.FC<{
   };
 
   const handleToggleSetting = async (field: 'allow_resubmission' | 'allow_late_submission' | 'allow_zip', nextVal: boolean) => {
-    if (!assignment?.id) return;
+    if (!assignment?.id || togglingSetting) return;
     setTogglingSetting(true);
     setErrorMsg(null);
     try {
@@ -112,7 +203,7 @@ export const TeacherSubmissionsModal: React.FC<{
       <Modal
         open={Boolean(subsModal)}
         title={`Submissions & Grading — ${assignment?.title || ''}`}
-        onClose={onClose}
+        onClose={handleRequestClose}
         size="lg"
       >
         <div className="d-flex flex-column gap-3">
@@ -238,6 +329,11 @@ export const TeacherSubmissionsModal: React.FC<{
                         </div>
                       </div>
                       <div className="d-flex align-items-center gap-1.5 flex-wrap">
+                        {sub && isSubmissionDraftDirty(sub, gradeInputs[sub.id]) && (
+                          <SaveStateIndicator
+                            status={savingId === sub.id ? 'saving' : 'unsaved'}
+                          />
+                        )}
                         {sub && <Badge variant="neutral">v{sub.version_number}</Badge>}
                         {row.is_late && <Badge variant="danger">Late</Badge>}
                         <Badge
@@ -342,12 +438,13 @@ export const TeacherSubmissionsModal: React.FC<{
                                 <span>Allow student to resubmit after grading</span>
                               </label>
                               <div className="d-flex gap-2">
-                                <Button
+                                  <Button
                                   type="button"
                                   size="sm"
                                   variant="outline"
                                   icon="bi-arrow-return-left"
-                                  disabled={savingId === sub.id}
+                                  disabled={savingId !== null}
+                                  aria-busy={savingId === sub.id}
                                   onClick={() => handleGradeAction(sub, 'return')}
                                 >
                                   Return for Correction
@@ -357,7 +454,8 @@ export const TeacherSubmissionsModal: React.FC<{
                                   size="sm"
                                   variant="primary"
                                   icon="bi-check-lg"
-                                  disabled={savingId === sub.id}
+                                  disabled={savingId !== null}
+                                  aria-busy={savingId === sub.id}
                                   onClick={() => handleGradeAction(sub, 'grade')}
                                 >
                                   {savingId === sub.id ? 'Saving...' : 'Save Grade'}

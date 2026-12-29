@@ -62,7 +62,10 @@ export const LoginPage: React.FC = () => {
 
         <div style={{ position: 'relative', zIndex: 2, maxWidth: 440 }}>
           <Badge variant="mustard">MULTI-TENANT SCHOOL PORTAL</Badge>
-          <h1 className="text-white fw-bold mt-3 mb-2" style={{ fontSize: 'var(--font-size-2xl)', lineHeight: 1.25 }}>
+          <h1
+            className="text-white fw-bold mt-3 mb-2"
+            style={{ color: '#FFFFFF', fontSize: 'var(--font-size-2xl)', lineHeight: 1.25 }}
+          >
             Welcome Back to Your Digital Campus
           </h1>
           <p style={{ color: 'var(--color-cool-gray)', lineHeight: 1.7 }}>

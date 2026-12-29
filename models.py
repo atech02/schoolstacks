@@ -2,7 +2,8 @@
 models.py — Multi-tenant SaaS schema
 Every resource table carries school_id so one database serves many schools.
 """
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
+from decimal import Decimal
 from flask_login import UserMixin
 from werkzeug.security import generate_password_hash, check_password_hash
 from extensions import db
@@ -12,6 +13,15 @@ from sqlalchemy.orm import synonym
 def utc_now():
     """Return timezone-naive UTC datetime for SQLite compatibility without Python 3.12 deprecation warnings."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _to_utc_aware(dt: datetime | None) -> datetime | None:
+    """Normalize a naive (assumed UTC) or aware datetime to timezone-aware UTC."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -37,7 +47,7 @@ class School(db.Model):
     lipila_customer_ref     = db.Column(db.String(100), index=True)
     lipila_subscription_ref = db.Column(db.String(100), index=True)
     billing_cycle           = db.Column(db.String(10), default="monthly")  # monthly/yearly
-    trial_ends_at           = db.Column(db.DateTime)
+    trial_ends_at           = db.Column(db.DateTime, default=lambda: utc_now() + timedelta(days=14))
     subscription_ends_at    = db.Column(db.DateTime)
 
     # Status & Activity Tracking
@@ -62,15 +72,26 @@ class School(db.Model):
         return f"{protocol}://{self.subdomain}.{base_domain}"
 
     def is_on_trial(self):
-        return bool(self.trial_ends_at and utc_now() < self.trial_ends_at)
+        trial_end = _to_utc_aware(self.trial_ends_at)
+        if not trial_end:
+            return False
+        return datetime.now(timezone.utc) < trial_end
 
     def subscription_active(self):
-        if self.plan == "free":
-            return True
-        if self.is_on_trial():
-            return True
-        if self.subscription_ends_at and utc_now() < self.subscription_ends_at:
-            return True
+        now_utc = datetime.now(timezone.utc)
+        plan = (self.plan or "").strip().lower()
+        if plan == "free":
+            # 14-day Free Trial only — no permanent free access after expiry
+            trial_end = _to_utc_aware(self.trial_ends_at)
+            return bool(trial_end and now_utc < trial_end)
+        if plan in ("starter", "growth", "enterprise"):
+            # Zero-day grace period on paid subscriptions
+            sub_end = _to_utc_aware(self.subscription_ends_at)
+            if sub_end is not None:
+                return now_utc < sub_end
+            # Allow active trial only if upgraded before a paid period end is set
+            return self.is_on_trial()
+        # Unknown or missing plan never silently grants access
         return False
 
 
@@ -99,6 +120,160 @@ class Subscription(db.Model):
     updated_at             = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
 
     school = db.relationship("School", backref="subscriptions")
+
+
+SUBSCRIPTION_WARNING_TYPES = ("paid_7d", "trial_3d")
+SUBSCRIPTION_WARNING_CHANNELS = ("in_app", "email")
+SUBSCRIPTION_WARNING_STATUSES = (
+    "pending",
+    "sending",
+    "sent",
+    "failed",
+    "uncertain",
+    "skipped_unconfigured",
+    "skipped_no_recipient",
+)
+
+
+class SubscriptionExpiryWarning(db.Model):
+    """One pre-expiry warning event per school, full-precision expiry period, and warning type (Stage 8B WP2)."""
+    __tablename__ = "subscription_expiry_warnings"
+
+    id              = db.Column(db.Integer, primary_key=True)
+    school_id       = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    period_end_key  = db.Column(db.String(32), nullable=False)  # YYYY-MM-DDTHH:MM:SS.ffffffZ
+    warning_type    = db.Column(db.String(20), nullable=False)  # paid_7d | trial_3d
+    plan_at_warning = db.Column(db.String(20), nullable=False)
+    created_at      = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at      = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school = db.relationship("School")
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "period_end_key", "warning_type", name="uq_sub_warn_school_period_type"),
+        db.UniqueConstraint("id", "school_id", name="uq_sub_warn_id_school"),
+        db.CheckConstraint("warning_type IN ('paid_7d', 'trial_3d')", name="ck_sub_warn_valid_type"),
+    )
+
+
+class SubscriptionExpiryWarningEmailDispatch(db.Model):
+    """One deduplicated SMTP dispatch per warning and normalized admin email address (Stage 8B WP2)."""
+    __tablename__ = "subscription_expiry_warning_email_dispatches"
+
+    id               = db.Column(db.Integer, primary_key=True)
+    warning_id       = db.Column(db.Integer, nullable=False, index=True)
+    school_id        = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    normalized_email = db.Column(db.String(150), nullable=False)
+    delivery_status  = db.Column(db.String(30), nullable=False, default="pending")
+    attempt_count    = db.Column(db.Integer, nullable=False, default=0)
+    claimed_at       = db.Column(db.DateTime, nullable=True)
+    sent_at          = db.Column(db.DateTime, nullable=True)
+    last_error       = db.Column(db.Text, nullable=True)
+    created_at       = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at       = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school = db.relationship("School")
+    warning = db.relationship(
+        "SubscriptionExpiryWarning",
+        foreign_keys=[warning_id, school_id],
+        primaryjoin=(
+            "and_(SubscriptionExpiryWarningEmailDispatch.warning_id == SubscriptionExpiryWarning.id, "
+            "SubscriptionExpiryWarningEmailDispatch.school_id == SubscriptionExpiryWarning.school_id)"
+        ),
+        backref=db.backref("email_dispatches", lazy="dynamic", overlaps="school"),
+        overlaps="school",
+    )
+
+    __table_args__ = (
+        db.ForeignKeyConstraint(
+            ["warning_id", "school_id"],
+            ["subscription_expiry_warnings.id", "subscription_expiry_warnings.school_id"],
+            name="fk_sub_warn_dispatch_warn_school",
+        ),
+        db.UniqueConstraint("warning_id", "normalized_email", name="uq_sub_warn_dispatch_warn_email"),
+        db.UniqueConstraint("id", "warning_id", "school_id", name="uq_sub_warn_dispatch_id_warn_school"),
+        db.Index("ix_sub_warn_dispatch_status_claimed", "delivery_status", "claimed_at"),
+        db.CheckConstraint("attempt_count >= 0", name="ck_sub_warn_dispatch_attempts_nonneg"),
+        db.CheckConstraint(
+            "delivery_status IN ('pending', 'sending', 'sent', 'failed', 'uncertain', 'skipped_unconfigured', 'skipped_no_recipient')",
+            name="ck_sub_warn_dispatch_valid_status",
+        ),
+    )
+
+
+class SubscriptionExpiryWarningDelivery(db.Model):
+    """Independent per-administrator, per-channel delivery history record (Stage 8B WP2)."""
+    __tablename__ = "subscription_expiry_warning_deliveries"
+
+    id                 = db.Column(db.Integer, primary_key=True)
+    warning_id         = db.Column(db.Integer, nullable=False, index=True)
+    school_id          = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    user_id            = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    recipient_username = db.Column(db.String(80), nullable=True)  # Snapshot preserved if User is later deleted
+    channel            = db.Column(db.String(16), nullable=False)  # in_app | email
+    email_dispatch_id  = db.Column(db.Integer, nullable=True, index=True)
+    recipient_email    = db.Column(db.String(150), nullable=True)  # Normalized snapshot
+    delivery_status    = db.Column(db.String(30), nullable=False, default="pending")
+    attempt_count      = db.Column(db.Integer, nullable=False, default=0)
+    claimed_at         = db.Column(db.DateTime, nullable=True)
+    sent_at            = db.Column(db.DateTime, nullable=True)
+    last_error         = db.Column(db.Text, nullable=True)
+    created_at         = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school = db.relationship("School")
+    user = db.relationship("User", passive_deletes=True)
+    warning = db.relationship(
+        "SubscriptionExpiryWarning",
+        foreign_keys=[warning_id, school_id],
+        primaryjoin=(
+            "and_(SubscriptionExpiryWarningDelivery.warning_id == SubscriptionExpiryWarning.id, "
+            "SubscriptionExpiryWarningDelivery.school_id == SubscriptionExpiryWarning.school_id)"
+        ),
+        backref=db.backref("deliveries", lazy="dynamic", overlaps="school"),
+        overlaps="school",
+    )
+    email_dispatch = db.relationship(
+        "SubscriptionExpiryWarningEmailDispatch",
+        foreign_keys=[email_dispatch_id, warning_id, school_id],
+        primaryjoin=(
+            "and_(SubscriptionExpiryWarningDelivery.email_dispatch_id == SubscriptionExpiryWarningEmailDispatch.id, "
+            "SubscriptionExpiryWarningDelivery.warning_id == SubscriptionExpiryWarningEmailDispatch.warning_id, "
+            "SubscriptionExpiryWarningDelivery.school_id == SubscriptionExpiryWarningEmailDispatch.school_id)"
+        ),
+        backref=db.backref("deliveries", lazy="dynamic", overlaps="deliveries,school,warning"),
+        overlaps="deliveries,school,warning",
+    )
+
+    __table_args__ = (
+        db.ForeignKeyConstraint(
+            ["warning_id", "school_id"],
+            ["subscription_expiry_warnings.id", "subscription_expiry_warnings.school_id"],
+            name="fk_sub_warn_delivery_warn_school",
+        ),
+        db.ForeignKeyConstraint(
+            ["email_dispatch_id", "warning_id", "school_id"],
+            [
+                "subscription_expiry_warning_email_dispatches.id",
+                "subscription_expiry_warning_email_dispatches.warning_id",
+                "subscription_expiry_warning_email_dispatches.school_id",
+            ],
+            name="fk_sub_warn_delivery_dispatch_warn_school",
+        ),
+        db.UniqueConstraint("warning_id", "user_id", "channel", name="uq_sub_warn_delivery_warn_user_chan"),
+        db.Index("ix_sub_warn_delivery_school_chan_status", "school_id", "channel", "delivery_status"),
+        db.CheckConstraint("channel IN ('in_app', 'email')", name="ck_sub_warn_delivery_valid_channel"),
+        db.CheckConstraint("attempt_count >= 0", name="ck_sub_warn_delivery_attempts_nonneg"),
+        db.CheckConstraint(
+            "delivery_status IN ('pending', 'sending', 'sent', 'failed', 'uncertain', 'skipped_unconfigured', 'skipped_no_recipient')",
+            name="ck_sub_warn_delivery_valid_status",
+        ),
+        db.CheckConstraint(
+            "(channel = 'in_app' AND email_dispatch_id IS NULL AND delivery_status IN ('pending', 'sent', 'failed')) "
+            "OR (channel = 'email' AND (email_dispatch_id IS NOT NULL OR delivery_status IN ('skipped_no_recipient', 'skipped_unconfigured')))",
+            name="ck_sub_warn_delivery_channel_dispatch_combo",
+        ),
+    )
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -619,6 +794,56 @@ class ReportCardRemark(db.Model):
     )
 
 
+REPORT_CARD_ASSET_ALLOWED_MIMES = ("image/png", "image/jpeg", "image/webp")
+
+
+class SchoolReportCardAsset(db.Model):
+    """One-row-per-school official report-card signatures and stamp configuration (Stage 8B WP3)."""
+    __tablename__ = "school_report_card_assets"
+
+    id                               = db.Column(db.Integer, primary_key=True)
+    school_id                        = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+
+    headteacher_signature_ref        = db.Column(db.String(500), nullable=True)
+    headteacher_signature_mime       = db.Column(db.String(50), nullable=True)
+    headteacher_signature_updated_at = db.Column(db.DateTime, nullable=True)
+    headteacher_name                 = db.Column(db.String(120), nullable=True)
+    headteacher_title                = db.Column(db.String(120), nullable=True)
+
+    school_stamp_ref                 = db.Column(db.String(500), nullable=True)
+    school_stamp_mime                = db.Column(db.String(50), nullable=True)
+    school_stamp_updated_at          = db.Column(db.DateTime, nullable=True)
+
+    class_teacher_signature_ref        = db.Column(db.String(500), nullable=True)
+    class_teacher_signature_mime       = db.Column(db.String(50), nullable=True)
+    class_teacher_signature_updated_at = db.Column(db.DateTime, nullable=True)
+    class_teacher_name                 = db.Column(db.String(120), nullable=True)
+    class_teacher_title                = db.Column(db.String(120), nullable=True)
+
+    updated_by_user_id               = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at                       = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at                       = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school     = db.relationship("School", foreign_keys=[school_id])
+    updated_by = db.relationship("User", foreign_keys=[updated_by_user_id])
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", name="uq_school_report_card_assets_school_id"),
+        db.CheckConstraint(
+            "headteacher_signature_mime IS NULL OR headteacher_signature_mime IN ('image/png', 'image/jpeg', 'image/webp')",
+            name="ck_rc_assets_ht_mime",
+        ),
+        db.CheckConstraint(
+            "school_stamp_mime IS NULL OR school_stamp_mime IN ('image/png', 'image/jpeg', 'image/webp')",
+            name="ck_rc_assets_stamp_mime",
+        ),
+        db.CheckConstraint(
+            "class_teacher_signature_mime IS NULL OR class_teacher_signature_mime IN ('image/png', 'image/jpeg', 'image/webp')",
+            name="ck_rc_assets_ct_mime",
+        ),
+    )
+
+
 class Timetable(db.Model):
     __tablename__ = "timetables"
 
@@ -763,7 +988,7 @@ class SMSSettings(db.Model):
     absenteeism_custom_message         = db.Column(db.Text, nullable=True)
     enable_subject_attendance          = db.Column(db.Boolean, default=False)
     attendance_correction_window_hours = db.Column(db.Integer, default=24)
-    provider                           = db.Column(db.String(50), default="easysendsms")
+    provider                           = db.Column(db.String(50), default="spindle")
     created_at                         = db.Column(db.DateTime, default=utc_now)
     updated_at                         = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
 
@@ -867,7 +1092,7 @@ class SMSMessage(db.Model):
     retry_count         = db.Column(db.Integer, default=0)
     sent_at             = db.Column(db.DateTime, nullable=True)
     delivered_at        = db.Column(db.DateTime, nullable=True)
-    provider            = db.Column(db.String(50), default="easysendsms")
+    provider            = db.Column(db.String(50), default="spindle")
     idempotency_key     = db.Column(db.String(100), unique=True, nullable=True, index=True)
     created_at          = db.Column(db.DateTime, default=utc_now, index=True)
     updated_at          = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
@@ -885,12 +1110,31 @@ class SMSMessage(db.Model):
 
     def __getitem__(self, key):
         if key == "success":
-            return self.status in ("sent", "delivered", "queued")
+            return self.status in ("sent", "delivered", "queued", "held_for_review")
         if key == "error":
             return self.error_message
         if key == "dry_run":
+            if self.provider_message_id and str(self.provider_message_id).startswith("sim_spindle_"):
+                return True
             import os
-            return os.getenv("EASYSENDSMS_DRY_RUN", os.getenv("SMS_TO_DRY_RUN", "true")).lower() in ("true", "1", "yes")
+            cfg = {}
+            try:
+                from flask import current_app
+                cfg = current_app.config
+            except RuntimeError:
+                cfg = {}
+            api_key = str(cfg.get("SPINDLE_SMS_API_KEY") or os.getenv("SPINDLE_SMS_API_KEY") or "").strip()
+            if not api_key:
+                return True
+            enabled_raw = cfg.get("SMS_ENABLED")
+            if enabled_raw is None:
+                enabled_raw = os.getenv("SMS_ENABLED", "false")
+            if str(enabled_raw).strip().lower() not in ("true", "1", "yes"):
+                return True
+            dry_raw = cfg.get("SMS_DRY_RUN")
+            if dry_raw is None:
+                dry_raw = os.getenv("SMS_DRY_RUN", "true")
+            return str(dry_raw).strip().lower() in ("true", "1", "yes")
         return getattr(self, key, None)
 
     def get(self, key, default=None):
@@ -901,8 +1145,85 @@ class SMSMessage(db.Model):
             return default
 
 
+SMS_RESERVATION_STATUSES = (
+    "reserved",
+    "settled",
+    "released",
+    "held_for_review",
+    "uncertain",
+)
+
+
+class SMSMonthlyUsage(db.Model):
+    """Persistent school-local monthly SMS credit ledger (Stage 8B WP1)."""
+    __tablename__ = "sms_monthly_usage"
+
+    id                = db.Column(db.Integer, primary_key=True)
+    school_id         = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    period_key        = db.Column(db.String(7), nullable=False)  # YYYY-MM in school-local timezone
+    plan_at_snapshot  = db.Column(db.String(20), nullable=False, default="free")
+    allowance_credits = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    bonus_credits     = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    reserved_credits  = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    consumed_credits  = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    released_credits  = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    created_at        = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at        = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school = db.relationship("School")
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "period_key", name="uq_sms_monthly_usage_school_period"),
+        db.CheckConstraint("allowance_credits >= 0", name="ck_sms_monthly_allowance_nonneg"),
+        db.CheckConstraint("bonus_credits >= 0", name="ck_sms_monthly_bonus_nonneg"),
+        db.CheckConstraint("reserved_credits >= 0", name="ck_sms_monthly_reserved_nonneg"),
+        db.CheckConstraint("consumed_credits >= 0", name="ck_sms_monthly_consumed_nonneg"),
+        db.CheckConstraint("released_credits >= 0", name="ck_sms_monthly_released_nonneg"),
+    )
+
+    @property
+    def available_credits(self) -> Decimal:
+        allowance = Decimal(str(self.allowance_credits or 0))
+        bonus = Decimal(str(self.bonus_credits or 0))
+        consumed = Decimal(str(self.consumed_credits or 0))
+        reserved = Decimal(str(self.reserved_credits or 0))
+        return (allowance + bonus) - consumed - reserved
+
+
+class SMSCreditReservation(db.Model):
+    """Per-dispatch atomic SMS credit reservation and settlement record (Stage 8B WP1)."""
+    __tablename__ = "sms_credit_reservations"
+
+    id                  = db.Column(db.Integer, primary_key=True)
+    school_id           = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    usage_id            = db.Column(db.Integer, db.ForeignKey("sms_monthly_usage.id"), nullable=False, index=True)
+    sms_message_id      = db.Column(db.Integer, db.ForeignKey("sms_messages.id"), nullable=True, index=True)
+    idempotency_key     = db.Column(db.String(120), nullable=False)
+    reserved_credits    = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    settled_credits     = db.Column(db.Numeric(12, 4), nullable=False, default=Decimal("0.0000"))
+    status              = db.Column(db.String(30), nullable=False, default="reserved")
+    provider_message_id = db.Column(db.String(100), nullable=True)
+    created_at          = db.Column(db.DateTime, default=utc_now, nullable=False)
+    updated_at          = db.Column(db.DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+    school      = db.relationship("School")
+    usage       = db.relationship("SMSMonthlyUsage", backref=db.backref("reservations", lazy="dynamic"))
+    sms_message = db.relationship("SMSMessage")
+
+    __table_args__ = (
+        db.UniqueConstraint("school_id", "idempotency_key", name="uq_sms_credit_res_school_idemp"),
+        db.Index("ix_sms_credit_res_school_status", "school_id", "status"),
+        db.CheckConstraint("reserved_credits >= 0", name="ck_sms_credit_res_reserved_nonneg"),
+        db.CheckConstraint("settled_credits >= 0", name="ck_sms_credit_res_settled_nonneg"),
+        db.CheckConstraint(
+            "status IN ('reserved', 'settled', 'released', 'held_for_review', 'uncertain')",
+            name="ck_sms_credit_res_valid_status",
+        ),
+    )
+
+
 class SMSDeliveryEvent(db.Model):
-    """Raw delivery event callbacks received from EasySendSMS DLR."""
+    """Historical delivery event callbacks preserved for backward compatibility."""
     __tablename__ = "sms_delivery_events"
 
     id                  = db.Column(db.Integer, primary_key=True)

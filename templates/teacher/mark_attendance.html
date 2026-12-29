@@ -24,7 +24,7 @@
 
 			<div class="mb-4" style="max-width:240px;">
 				<label class="form-label">Date</label>
-				<input type="date" name="date" class="form-control" required value="{{ today.strftime('%Y-%m-%d') if today else '' }}">
+				<input type="date" name="date" class="form-control" required value="{{ today.strftime('%Y-%m-%d') if today else '' }}" min="{{ today.strftime('%Y-%m-%d') if today else '' }}" max="{{ today.strftime('%Y-%m-%d') if today else '' }}">
 			</div>
 
 			<div class="table-responsive">

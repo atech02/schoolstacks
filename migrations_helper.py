@@ -170,10 +170,10 @@ REQUIRED_COLUMNS = {
         ("file_size", "INTEGER"),
     ],
     "sms_settings": [
-        ("provider", "VARCHAR(50) DEFAULT 'easysendsms'"),
+        ("provider", "VARCHAR(50) DEFAULT 'spindle'"),
     ],
     "sms_messages": [
-        ("provider", "VARCHAR(50) DEFAULT 'easysendsms'"),
+        ("provider", "VARCHAR(50) DEFAULT 'spindle'"),
     ],
 }
 

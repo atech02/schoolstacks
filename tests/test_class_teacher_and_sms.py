@@ -73,8 +73,9 @@ def app(tmp_path):
         "WTF_CSRF_ENABLED": False,
         "SQLALCHEMY_DATABASE_URI": f"sqlite:///{db_path}",
         "SECRET_KEY": "test-sms-teacher-secret",
-        "SMS_TO_DRY_RUN": "true",
-        "SMS_TO_ENABLED": "true",
+        "SMS_PROVIDER": "spindle",
+        "SMS_DRY_RUN": "true",
+        "SMS_ENABLED": "true",
         "CRON_SECRET": "test-cron-secret-12345",
         "RATELIMIT_ENABLED": False,
         "IS_PRODUCTION": False,
@@ -413,39 +414,44 @@ def test_4_sms_phone_normalization_and_dry_run(client, setup_env):
         assert dup_result["status"] == "sent"
 
 
-def test_5_sms_delivery_webhook(client, setup_env):
-    """Test webhook delivery status update and delivery event logging."""
+def test_5_legacy_dlr_removed_and_historical_records_preserved(client, setup_env):
+    """Legacy EasySendSMS DLR webhook is removed while historical SMS records and delivery events remain readable."""
     with client.application.app_context():
-        msg = SMSMessage(
+        legacy_msg = SMSMessage(
             school_id=setup_env["school_id"],
-            recipient_phone="+260977223344",
-            message_body="Exam timetable released.",
+            recipient_phone="260977223344",
+            message_body="Historical EasySendSMS notice.",
             message_type="announcement",
-            provider_message_id="mock_prov_9999",
-            status="sent",
+            provider="easysendsms",
+            provider_message_id="legacy_prov_9999",
+            status="delivered",
+            delivered_at=utc_now(),
         )
-        db.session.add(msg)
+        db.session.add(legacy_msg)
+        db.session.flush()
+        db.session.add(
+            SMSDeliveryEvent(
+                sms_message_id=legacy_msg.id,
+                provider_message_id="legacy_prov_9999",
+                status="delivered",
+                raw_payload="response=DELIVRD",
+            )
+        )
         db.session.commit()
 
-    # Post webhook
-    resp = client.post(
-        "/api/sms/webhook",
-        json={
-            "message_id": "mock_prov_9999",
-            "status": "delivered",
-            "delivery_status": "delivered",
-        },
-    )
-    assert resp.status_code == 200
+    # Legacy DLR webhook routes are no longer active
+    assert client.post("/api/sms/easysendsms/dlr", data="sms_id=legacy_prov_9999").status_code == 404
+    assert client.post("/api/sms/webhook", json={"message_id": "legacy_prov_9999"}).status_code == 404
 
-    # Verify updated in DB
-    with client.application.app_context():
-        updated_msg = SMSMessage.query.filter_by(provider_message_id="mock_prov_9999").first()
-        assert updated_msg.status == "delivered"
-
-        event = SMSDeliveryEvent.query.filter_by(sms_message_id=updated_msg.id).first()
-        assert event is not None
-        assert event.event_type == "delivered"
+    # Historical EasySendSMS record remains readable in tenant-scoped history
+    _login(client, "hadmin", "AdminPass123!")
+    hist = client.get("/api/admin/sms/history")
+    assert hist.status_code == 200
+    hdata = hist.get_json()
+    match = next((m for m in hdata["messages"] if m["provider_message_id"] == "legacy_prov_9999"), None)
+    assert match is not None
+    assert match["provider"] == "easysendsms"
+    assert match["status"] == "delivered"
 
 
 def test_6_fee_reminders_partial_balance_and_paid_exclusion(client, setup_env):
@@ -573,3 +579,370 @@ def test_9_daily_cron_sms_tasks(client, setup_env):
     )
     assert resp_auth.status_code == 200
     assert resp_auth.get_json()["status"] == "completed"
+
+
+def test_10_reassign_via_class_teachers_tab_and_access_transfer(client, setup_env):
+    """Reassigning a class via /api/admin/class-teachers retires old allocation, transfers attendance access, and blocks redundant self-reassignment."""
+    _login(client, "hadmin", "AdminPass123!")
+
+    # Clean initial assignment: T1 -> 8A
+    with client.application.app_context():
+        ClassTeacherAllocation.query.filter_by(school_id=setup_env["school_id"]).delete()
+        SubstituteAllocation.query.filter_by(school_id=setup_env["school_id"]).delete()
+        c8a = db.session.get(SchoolClass, setup_env["class_8a_id"])
+        c8a.class_teacher_id = None
+        db.session.commit()
+
+    resp_init = client.post(
+        "/api/admin/class-teachers",
+        json={
+            "class_id": setup_env["class_8a_id"],
+            "teacher_id": setup_env["t1_id"],
+            "academic_year": "2025/2026",
+        },
+    )
+    assert resp_init.status_code == 201
+
+    # Prevent unnecessary same-teacher reassignment
+    resp_same = client.post(
+        "/api/admin/class-teachers",
+        json={
+            "class_id": setup_env["class_8a_id"],
+            "teacher_id": setup_env["t1_id"],
+            "academic_year": "2025/2026",
+        },
+    )
+    assert resp_same.status_code == 400
+    assert resp_same.get_json()["code"] == "ALREADY_ASSIGNED"
+
+    # T1 records today's attendance before reassignment
+    client.post("/api/auth/logout")
+    _login(client, "TBANDA", "Teacher123!")
+    today_str = datetime.date.today().isoformat()
+    resp_att1 = client.post(
+        f"/api/teacher/attendance/{setup_env['class_8a_id']}",
+        json={"date": today_str, "allow_edit": True, "records": {str(setup_env["s1_id"]): "Present"}},
+    )
+    assert resp_att1.status_code == 200
+    client.post("/api/auth/logout")
+
+    # Admin reassigns 8A from T1 -> unassigned T2
+    _login(client, "hadmin", "AdminPass123!")
+    resp_reassign = client.post(
+        "/api/admin/class-teachers",
+        json={
+            "class_id": setup_env["class_8a_id"],
+            "teacher_id": setup_env["t2_id"],
+            "academic_year": "2025/2026",
+        },
+    )
+    assert resp_reassign.status_code == 201
+
+    with client.application.app_context():
+        c8a = db.session.get(SchoolClass, setup_env["class_8a_id"])
+        assert c8a.class_teacher_id == setup_env["t2_id"]
+
+        allocs = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=setup_env["class_8a_id"]
+        ).order_by(ClassTeacherAllocation.id.asc()).all()
+        assert len(allocs) == 2
+        old_alloc, new_alloc = allocs[0], allocs[1]
+        assert old_alloc.teacher_id == setup_env["t1_id"]
+        assert old_alloc.status == "reassigned"
+        assert old_alloc.ended_date == datetime.date.today()
+
+        assert new_alloc.teacher_id == setup_env["t2_id"]
+        assert new_alloc.status == "active"
+        assert new_alloc.previous_teacher_id == setup_env["t1_id"]
+        assert new_alloc.ended_date is None
+
+        # Existing attendance record is preserved
+        att_rows = Attendance.query.filter_by(
+            school_id=setup_env["school_id"], student_id=setup_env["s1_id"], date=datetime.date.today()
+        ).all()
+        assert len(att_rows) == 1
+
+    # Old teacher T1 loses attendance access (403)
+    client.post("/api/auth/logout")
+    _login(client, "TBANDA", "Teacher123!")
+    resp_old_teacher = client.post(
+        f"/api/teacher/attendance/{setup_env['class_8a_id']}",
+        json={"date": today_str, "allow_edit": True, "records": {str(setup_env["s1_id"]): "Late"}},
+    )
+    assert resp_old_teacher.status_code == 403
+    client.post("/api/auth/logout")
+
+    # New teacher T2 gains attendance access (200)
+    _login(client, "TMWILA", "Teacher123!")
+    resp_new_teacher = client.post(
+        f"/api/teacher/attendance/{setup_env['class_8a_id']}",
+        json={"date": today_str, "allow_edit": True, "records": {str(setup_env["s1_id"]): "Present"}},
+    )
+    assert resp_new_teacher.status_code == 200
+
+
+def test_11_reassign_via_class_edit_and_create_class_sync(client, setup_env):
+    """Creating and editing a class via /api/admin/classes synchronizes ClassTeacherAllocation, enforces conflict override, and preserves history."""
+    _login(client, "hadmin", "AdminPass123!")
+
+    with client.application.app_context():
+        ClassTeacherAllocation.query.filter_by(school_id=setup_env["school_id"]).delete()
+        c8a = db.session.get(SchoolClass, setup_env["class_8a_id"])
+        c8b = db.session.get(SchoolClass, setup_env["class_8b_id"])
+        c8a.class_teacher_id = None
+        c8b.class_teacher_id = None
+        db.session.commit()
+
+    # Assign T1 to Grade 8A first
+    resp_8a = client.post(
+        "/api/admin/class-teachers",
+        json={"class_id": setup_env["class_8a_id"], "teacher_id": setup_env["t1_id"], "academic_year": "2025/2026"},
+    )
+    assert resp_8a.status_code == 201
+
+    # Create Grade 9A with T3 -> must create active ClassTeacherAllocation
+    resp_create = client.post(
+        "/api/admin/classes",
+        json={
+            "name": "Grade 9A",
+            "capacity": 35,
+            "academic_year": "2025/2026",
+            "class_teacher_id": setup_env["t3_id"],
+        },
+    )
+    assert resp_create.status_code == 201
+    class_9a_id = resp_create.get_json()["id"]
+
+    with client.application.app_context():
+        active_9a = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id, status="active"
+        ).all()
+        assert len(active_9a) == 1
+        assert active_9a[0].teacher_id == setup_env["t3_id"]
+
+    # Edit Grade 9A metadata keeping same teacher T3 -> no redundant allocation row
+    resp_noop = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={"name": "Grade 9A", "capacity": 40, "class_teacher_id": setup_env["t3_id"]},
+    )
+    assert resp_noop.status_code == 200
+    with client.application.app_context():
+        all_9a = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id
+        ).all()
+        assert len(all_9a) == 1
+
+    # Reassign Grade 9A from T3 -> unassigned T2 via PUT /api/admin/classes/<id>
+    resp_edit_reassign = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={"name": "Grade 9A", "capacity": 40, "class_teacher_id": setup_env["t2_id"]},
+    )
+    assert resp_edit_reassign.status_code == 200
+    with client.application.app_context():
+        c9a = db.session.get(SchoolClass, class_9a_id)
+        assert c9a.class_teacher_id == setup_env["t2_id"]
+        allocs = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id
+        ).order_by(ClassTeacherAllocation.id.asc()).all()
+        assert len(allocs) == 2
+        assert allocs[0].status == "reassigned"
+        assert allocs[0].ended_date == datetime.date.today()
+        assert allocs[1].status == "active"
+        assert allocs[1].teacher_id == setup_env["t2_id"]
+        assert allocs[1].previous_teacher_id == setup_env["t3_id"]
+
+    # Attempt to reassign Grade 9A to T1 (already on Grade 8A) without override -> 409
+    resp_conflict = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={"name": "Grade 9A", "capacity": 40, "class_teacher_id": setup_env["t1_id"]},
+    )
+    assert resp_conflict.status_code == 409
+    conflict_json = resp_conflict.get_json()
+    assert conflict_json["requires_override"] is True
+    assert conflict_json["conflict_class"] == "Grade 8A"
+
+    # Attempt with is_override=True but blank reason -> 400
+    resp_blank_reason = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={
+            "name": "Grade 9A",
+            "capacity": 40,
+            "class_teacher_id": setup_env["t1_id"],
+            "is_override": True,
+            "override_reason": "  ",
+        },
+    )
+    assert resp_blank_reason.status_code == 400
+
+    # Override with valid reason -> 200
+    resp_override = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={
+            "name": "Grade 9A",
+            "capacity": 40,
+            "class_teacher_id": setup_env["t1_id"],
+            "is_override": True,
+            "override_reason": "Approved temporary dual-class headship.",
+        },
+    )
+    assert resp_override.status_code == 200
+    with client.application.app_context():
+        active_9a = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id, status="active"
+        ).one()
+        assert active_9a.teacher_id == setup_env["t1_id"]
+        assert active_9a.previous_teacher_id == setup_env["t2_id"]
+        assert active_9a.override_reason == "Approved temporary dual-class headship."
+
+    # Clear class teacher via PUT -> revoked with ended_date
+    resp_clear = client.put(
+        f"/api/admin/classes/{class_9a_id}",
+        json={"name": "Grade 9A", "capacity": 40, "class_teacher_id": ""},
+    )
+    assert resp_clear.status_code == 200
+    with client.application.app_context():
+        c9a = db.session.get(SchoolClass, class_9a_id)
+        assert c9a.class_teacher_id is None
+        active_9a = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id, status="active"
+        ).all()
+        assert active_9a == []
+        last_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=class_9a_id
+        ).order_by(ClassTeacherAllocation.id.desc()).first()
+        assert last_alloc.status == "revoked"
+        assert last_alloc.ended_date == datetime.date.today()
+
+
+def test_12_reject_inactive_and_cross_school_teachers(client, setup_env):
+    """Inactive and cross-school teachers are rejected across all class teacher assignment endpoints."""
+    with client.application.app_context():
+        # Inactive teacher in same school
+        inactive_user = User(
+            school_id=setup_env["school_id"],
+            username="TINACTIVE",
+            email="inactive@heritage.edu.zm",
+            role="teacher",
+            is_verified=True,
+        )
+        inactive_user.set_password("Teacher123!")
+        db.session.add(inactive_user)
+        db.session.flush()
+        inactive_teacher = Teacher(
+            school_id=setup_env["school_id"],
+            user_id=inactive_user.id,
+            first_name="Retired",
+            last_name="Teacher",
+            staff_no="STF-INACT",
+            is_active=False,
+        )
+        db.session.add(inactive_teacher)
+
+        # Active teacher in another school
+        other_school = School(
+            name="Other Academy",
+            subdomain="other-academy-ct",
+            email="admin@other-ct.edu.zm",
+            plan="enterprise",
+            is_active=True,
+        )
+        db.session.add(other_school)
+        db.session.flush()
+        other_user = User(
+            school_id=other_school.id,
+            username="TOTHER",
+            email="other@other-ct.edu.zm",
+            role="teacher",
+            is_verified=True,
+        )
+        other_user.set_password("Teacher123!")
+        db.session.add(other_user)
+        db.session.flush()
+        other_teacher = Teacher(
+            school_id=other_school.id,
+            user_id=other_user.id,
+            first_name="Foreign",
+            last_name="Teacher",
+            staff_no="STF-FOR",
+            is_active=True,
+        )
+        db.session.add(other_teacher)
+        db.session.commit()
+        inactive_tid = inactive_teacher.id
+        other_tid = other_teacher.id
+
+    _login(client, "hadmin", "AdminPass123!")
+
+    # Inactive teacher rejected on all 3 endpoints
+    r1 = client.post(
+        "/api/admin/class-teachers",
+        json={"class_id": setup_env["class_8b_id"], "teacher_id": inactive_tid},
+    )
+    assert r1.status_code == 400
+    assert r1.get_json()["code"] == "INACTIVE_TEACHER"
+
+    r2 = client.put(
+        f"/api/admin/classes/{setup_env['class_8b_id']}",
+        json={"name": "Grade 8B", "capacity": 40, "class_teacher_id": inactive_tid},
+    )
+    assert r2.status_code == 400
+    assert r2.get_json()["code"] == "INACTIVE_TEACHER"
+
+    r3 = client.post(
+        "/api/admin/classes",
+        json={"name": "Grade 10X", "capacity": 30, "class_teacher_id": inactive_tid},
+    )
+    assert r3.status_code == 400
+    assert r3.get_json()["code"] == "INACTIVE_TEACHER"
+
+    # Cross-school teacher rejected with 404 on all 3 endpoints
+    r4 = client.post(
+        "/api/admin/class-teachers",
+        json={"class_id": setup_env["class_8b_id"], "teacher_id": other_tid},
+    )
+    assert r4.status_code == 404
+    assert r4.get_json()["code"] == "TEACHER_NOT_FOUND"
+
+    r5 = client.put(
+        f"/api/admin/classes/{setup_env['class_8b_id']}",
+        json={"name": "Grade 8B", "capacity": 40, "class_teacher_id": other_tid},
+    )
+    assert r5.status_code == 404
+    assert r5.get_json()["code"] == "TEACHER_NOT_FOUND"
+
+    r6 = client.post(
+        "/api/admin/classes",
+        json={"name": "Grade 10Y", "capacity": 30, "class_teacher_id": other_tid},
+    )
+    assert r6.status_code == 404
+    assert r6.get_json()["code"] == "TEACHER_NOT_FOUND"
+
+    # Ensure rolled-back classes were not created
+    with client.application.app_context():
+        assert SchoolClass.query.filter_by(school_id=setup_env["school_id"], name="Grade 10X").first() is None
+        assert SchoolClass.query.filter_by(school_id=setup_env["school_id"], name="Grade 10Y").first() is None
+
+    # GET /api/admin/class-teachers excludes inactive teacher from available lists
+    resp_list = client.get("/api/admin/class-teachers")
+    assert resp_list.status_code == 200
+    list_data = resp_list.get_json()
+    assert all(t["id"] != inactive_tid for t in list_data["teachers"])
+    assert all(t["id"] != inactive_tid for t in list_data["unallocated_teachers"])
+
+    # DELETE /api/admin/class-teachers/<id> sets ended_date
+    resp_alloc = client.post(
+        "/api/admin/class-teachers",
+        json={"class_id": setup_env["class_8b_id"], "teacher_id": setup_env["t3_id"]},
+    )
+    assert resp_alloc.status_code == 201
+    with client.application.app_context():
+        alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=setup_env["school_id"], class_id=setup_env["class_8b_id"], status="active"
+        ).one()
+        alloc_id = alloc.id
+    resp_del = client.delete(f"/api/admin/class-teachers/{alloc_id}")
+    assert resp_del.status_code == 200
+    with client.application.app_context():
+        revoked = db.session.get(ClassTeacherAllocation, alloc_id)
+        assert revoked.status == "revoked"
+        assert revoked.ended_date == datetime.date.today()

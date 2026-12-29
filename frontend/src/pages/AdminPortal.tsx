@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
+import { useSaveState } from '../hooks/useSaveState';
+import { SaveStateIndicator } from '../components/ui/SaveStateIndicator';
 import {
   AlertBanner,
   Badge,
@@ -29,6 +31,16 @@ import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 import { LibraryInventoryPanel } from '../components/LibraryInventoryPanel';
 import { BoardingAccommodationPanel } from '../components/BoardingAccommodationPanel';
 import { StaffRollCallPanel } from '../components/StaffRollCallPanel';
+import { ReportCardAssetsPanel } from '../components/ReportCardAssetsPanel';
+import {
+  SUPPORTED_PARENT_RELATIONSHIPS,
+  downloadRegisterCsv,
+  getTeacherAssignedClasses,
+  matchesParentSearch,
+  matchesStudentSearch,
+  matchesTeacherSearch,
+  printRegisterReport,
+} from '../utils/registerPrint';
 
 const ADMIN_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard & Analytics', icon: 'bi-grid-1x2-fill', section: 'CORE MANAGEMENT' },
@@ -85,9 +97,27 @@ export function validateZambianPhone(
   };
 }
 
+export function canDismissProtectedModal(params: {
+  isSaving: boolean;
+  isDirty: boolean;
+  confirmFn?: (msg: string) => boolean;
+  message?: string;
+}): boolean {
+  if (params.isSaving) return false;
+  if (!params.isDirty) return true;
+  const confirmFn =
+    params.confirmFn ||
+    (typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm.bind(window)
+      : () => true);
+  return confirmFn(
+    params.message || 'You have unsaved changes. Close and discard your unsaved changes?'
+  );
+}
+
 export const AdminPortal: React.FC = () => {
   const navigate = useNavigate();
-  const { user, school } = useAuth();
+  const { user, school, refreshBootstrap } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -152,6 +182,13 @@ export const AdminPortal: React.FC = () => {
   const [studentToDelete, setStudentToDelete] = useState<any | null>(null);
   const [studentFilterClass, setStudentFilterClass] = useState<string>('');
   const [studentFilterStatus, setStudentFilterStatus] = useState<string>('');
+  const [studentSearch, setStudentSearch] = useState<string>('');
+  const [teacherSearch, setTeacherSearch] = useState<string>('');
+  const [teacherFilterStatus, setTeacherFilterStatus] = useState<string>('');
+  const [parentSearch, setParentSearch] = useState<string>('');
+  const [parentFilterLinkStatus, setParentFilterLinkStatus] = useState<string>('');
+  const [parentFilterRelationship, setParentFilterRelationship] = useState<string>('');
+  const [exportingRegister, setExportingRegister] = useState<'students' | 'teachers' | 'parents' | null>(null);
 
   // ── Teacher Forms ──
   const emptyTeaForm = {
@@ -307,12 +344,36 @@ export const AdminPortal: React.FC = () => {
   const [assignSubModal, setAssignSubModal] = useState<any>(null);
 
   // ── SMS & Parent Communication Tab State ──
-  const [smsSettings, setSmsSettings] = useState<any>(null);
   const [smsHistory, setSmsHistory] = useState<any>(null);
   const [smsBalance, setSmsBalance] = useState<any>(null);
   const [smsLoading, setSmsLoading] = useState(false);
   const [smsSubTab, setSmsSubTab] = useState<'settings' | 'reminders' | 'absenteeism' | 'history'>('settings');
   const [testSmsModal, setTestSmsModal] = useState<any>(null);
+
+  const smsSettingsSave = useSaveState<Record<string, any>>({
+    initialValue: {
+      sms_enabled: false,
+      sender_id: '',
+      fee_reminders_enabled: false,
+      fee_reminder_template: '',
+      absenteeism_alerts_enabled: false,
+      absenteeism_consecutive_days: 2,
+      absenteeism_cumulative_days: 5,
+      absenteeism_template: '',
+      enable_subject_attendance: false,
+      attendance_correction_window_hours: 24,
+    },
+    warnOnUnload: true,
+    onSave: async (submitted) => {
+      const res = await apiFetch('/api/admin/sms/settings', {
+        method: 'PUT',
+        body: JSON.stringify(submitted),
+      });
+      return res?.settings ? { ...submitted, ...res.settings } : submitted;
+    },
+  });
+  const smsSettings = smsSettingsSave.draft;
+  const setSmsSettings = smsSettingsSave.setDraft;
   const [feeRemindersPreview, setFeeRemindersPreview] = useState<any>(null);
   const [feeRemindersLoading, setFeeRemindersLoading] = useState(false);
   const [absenteeismPreview, setAbsenteeismPreview] = useState<any>(null);
@@ -347,20 +408,225 @@ export const AdminPortal: React.FC = () => {
   const [rcData, setRcData] = useState<any | null>(null);
   const [rcLoading, setRcLoading] = useState(false);
   const [rcEditModal, setRcEditModal] = useState<any | null>(null);
-  const [rcEditSaving, setRcEditSaving] = useState(false);
+
+  type ReportCardEditDraft = {
+    subjects: Array<{
+      result_id?: number;
+      subject_name?: string;
+      exam_name?: string;
+      grade?: string;
+      grade_description?: string;
+      status?: string;
+      marks: string;
+      remarks: string;
+    }>;
+    newSubjectId: string;
+    newExamId: string;
+    newMarks: string;
+    newRemarks: string;
+    classTeacherRemark: string;
+    headteacherRemark: string;
+  };
+
+  const emptyRcDraft: ReportCardEditDraft = {
+    subjects: [],
+    newSubjectId: '',
+    newExamId: '',
+    newMarks: '',
+    newRemarks: '',
+    classTeacherRemark: '',
+    headteacherRemark: '',
+  };
+
+  const rcEditSave = useSaveState<ReportCardEditDraft>({
+    initialValue: emptyRcDraft,
+    enabled: Boolean(rcEditModal),
+    warnOnUnload: Boolean(rcEditModal),
+    onSave: async (submitted) => {
+      if (!rcEditModal) {
+        throw new Error('No report card is currently open for editing.');
+      }
+      setError(null);
+      const subjectsPayload: any[] = [
+        ...(submitted.subjects || []).map((row) => ({
+          result_id: row.result_id,
+          marks: row.marks,
+          remarks: row.remarks,
+          status: row.status || 'published',
+        })),
+      ];
+      if (submitted.newSubjectId && String(submitted.newMarks).trim() !== '') {
+        subjectsPayload.push({
+          subject_id: Number(submitted.newSubjectId),
+          exam_id: submitted.newExamId ? Number(submitted.newExamId) : undefined,
+          marks: submitted.newMarks,
+          remarks: submitted.newRemarks,
+          status: 'published',
+        });
+      }
+      const res = await apiFetch(
+        `/api/admin/report-cards/${rcEditModal.studentId}/${rcEditModal.termId}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            subjects: subjectsPayload,
+            class_teacher_remark: submitted.classTeacherRemark,
+            headteacher_remark: submitted.headteacherRemark,
+          }),
+        }
+      );
+      setMessage(res.message || 'Report card updated successfully.');
+      setRcEditModal(null);
+      await loadReportCards(rcClassId, rcTermId);
+      return submitted;
+    },
+  });
+
+  const handleCloseRcEditModal = useCallback(() => {
+    const allowed = canDismissProtectedModal({
+      isSaving: rcEditSave.isSaving,
+      isDirty: rcEditSave.isDirty,
+      message: 'You have unsaved report card changes. Close and discard your unsaved changes?',
+    });
+    if (!allowed) return;
+    rcEditSave.resetToSaved();
+    setRcEditModal(null);
+  }, [rcEditSave]);
+
+  useEffect(() => {
+    if (!rcEditModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleCloseRcEditModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rcEditModal, handleCloseRcEditModal]);
 
   // ── School Settings Tab State ──
-  const [settingsForm, setSettingsForm] = useState({
-    name: '',
-    phone: '',
-    address: '',
-    logo_url: '',
-    currency: 'ZMW',
-    grading_scale: 'ECZ_CBC',
-    boarding_enabled: false,
-  });
   const [boardingEnabled, setBoardingEnabled] = useState<boolean | null>(null);
+  const [profileHasUnsaved, setProfileHasUnsaved] = useState(false);
+  const [staffRollCallHasUnsaved, setStaffRollCallHasUnsaved] = useState(false);
+  const [boardingHasUnsaved, setBoardingHasUnsaved] = useState(false);
   const isBoardingEnabled = boardingEnabled !== null ? boardingEnabled : Boolean(school?.boarding_enabled);
+
+  const schoolSettingsSave = useSaveState({
+    initialValue: {
+      name: '',
+      phone: '',
+      address: '',
+      logo_url: '',
+      currency: 'ZMW',
+      grading_scale: 'ECZ_CBC',
+      boarding_enabled: false,
+    },
+    warnOnUnload: true,
+    onSave: async (submitted) => {
+      const res = await apiFetch('/api/admin/settings', {
+        method: 'POST',
+        body: JSON.stringify(submitted),
+      });
+      const confirmedBoarding =
+        typeof res?.school?.boarding_enabled === 'boolean'
+          ? res.school.boarding_enabled
+          : Boolean(submitted.boarding_enabled);
+      setBoardingEnabled(confirmedBoarding);
+      await refreshBootstrap();
+      await loadOverview();
+      return {
+        name: res?.school?.name ?? submitted.name,
+        phone: res?.school?.phone ?? submitted.phone,
+        address: res?.school?.address ?? submitted.address,
+        logo_url: res?.school?.logo_url ?? submitted.logo_url,
+        currency: res?.school?.currency ?? submitted.currency,
+        grading_scale: res?.school?.grading_scale ?? submitted.grading_scale,
+        boarding_enabled: confirmedBoarding,
+      };
+    },
+  });
+  const settingsForm = schoolSettingsSave.draft;
+  const setSettingsForm = schoolSettingsSave.setDraft;
+
+  const handleSelectTab = useCallback(
+    (nextTab: string) => {
+      if (nextTab === activeTab) return;
+      if (activeTab === 'settings' && (schoolSettingsSave.isDirty || schoolSettingsSave.isSaving)) {
+        const leave = window.confirm(
+          'You have unsaved School Settings changes. Leave this tab and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        schoolSettingsSave.resetToSaved();
+      } else if (
+        activeTab === 'sms' &&
+        smsSubTab === 'settings' &&
+        (smsSettingsSave.isDirty || smsSettingsSave.isSaving)
+      ) {
+        const leave = window.confirm(
+          'You have unsaved SMS Settings changes. Leave this tab and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        smsSettingsSave.resetToSaved();
+      } else if (activeTab === 'profile' && profileHasUnsaved) {
+        const leave = window.confirm(
+          'You have unsaved Profile changes. Leave this tab and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        setProfileHasUnsaved(false);
+      } else if (activeTab === 'staff-roll-call' && staffRollCallHasUnsaved) {
+        const leave = window.confirm(
+          'You have unsaved Staff Roll Call entries. Leave this tab and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        setStaffRollCallHasUnsaved(false);
+      } else if (activeTab === 'boarding' && boardingHasUnsaved) {
+        const leave = window.confirm(
+          'You have unsaved Boarding Accommodation changes. Leave this tab and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        setBoardingHasUnsaved(false);
+      } else if (rcEditModal && (rcEditSave.isDirty || rcEditSave.isSaving)) {
+        const allowed = canDismissProtectedModal({
+          isSaving: rcEditSave.isSaving,
+          isDirty: rcEditSave.isDirty,
+          message:
+            'You have unsaved Report Card edits. Leave this tab and discard your unsaved changes?',
+        });
+        if (!allowed) return;
+        rcEditSave.resetToSaved();
+        setRcEditModal(null);
+      }
+      setActiveTab(nextTab);
+    },
+    [
+      activeTab,
+      smsSubTab,
+      schoolSettingsSave,
+      smsSettingsSave,
+      profileHasUnsaved,
+      staffRollCallHasUnsaved,
+      boardingHasUnsaved,
+      rcEditModal,
+      rcEditSave,
+    ]
+  );
+
+  const handleSelectSmsSubTab = useCallback(
+    (nextSubTab: 'settings' | 'reminders' | 'absenteeism' | 'history', afterSwitch?: () => void) => {
+      if (nextSubTab === smsSubTab) return;
+      if (smsSubTab === 'settings' && (smsSettingsSave.isDirty || smsSettingsSave.isSaving)) {
+        const leave = window.confirm(
+          'You have unsaved SMS Settings changes. Switch section and discard your unsaved changes?'
+        );
+        if (!leave) return;
+        smsSettingsSave.resetToSaved();
+      }
+      setSmsSubTab(nextSubTab);
+      afterSwitch?.();
+    },
+    [smsSubTab, smsSettingsSave]
+  );
 
   useEffect(() => {
     if (!isBoardingEnabled && activeTab === 'boarding') {
@@ -439,13 +705,13 @@ export const AdminPortal: React.FC = () => {
     setSmsLoading(true);
     try {
       const res = await apiFetch('/api/admin/sms/settings');
-      setSmsSettings(res);
+      smsSettingsSave.syncFromServer(res);
     } catch (err: any) {
       setError(err.message);
     } finally {
       setSmsLoading(false);
     }
-  }, []);
+  }, [smsSettingsSave.syncFromServer]);
 
   const loadSmsHistory = useCallback(async () => {
     try {
@@ -456,12 +722,20 @@ export const AdminPortal: React.FC = () => {
     }
   }, []);
 
+  const [smsBalanceLoading, setSmsBalanceLoading] = useState(false);
+  const [smsBalanceError, setSmsBalanceError] = useState<string | null>(null);
+
   const loadSmsBalance = useCallback(async (refresh = false) => {
+    setSmsBalanceLoading(true);
+    setSmsBalanceError(null);
     try {
       const res = await apiFetch(`/api/admin/sms/balance${refresh ? '?refresh=true' : ''}`);
       setSmsBalance(res);
     } catch (err: any) {
+      setSmsBalanceError(err?.message || 'Unable to load monthly SMS usage summary.');
       console.error('Error loading SMS balance:', err);
+    } finally {
+      setSmsBalanceLoading(false);
     }
   }, []);
 
@@ -596,7 +870,7 @@ export const AdminPortal: React.FC = () => {
     setSettingsLoading(true);
     try {
       const res = await apiFetch('/api/admin/settings');
-      setSettingsForm({
+      schoolSettingsSave.syncFromServer({
         name: res.name || '',
         phone: res.phone || '',
         address: res.address || '',
@@ -611,7 +885,7 @@ export const AdminPortal: React.FC = () => {
     } finally {
       setSettingsLoading(false);
     }
-  }, []);
+  }, [schoolSettingsSave.syncFromServer]);
 
   useEffect(() => {
     if (activeTab === 'attendance') {
@@ -657,13 +931,227 @@ export const AdminPortal: React.FC = () => {
     return true;
   });
 
+  // Filtered teachers
+  const filteredTeachers = teachers.filter((t: any) => {
+    const isActive = t.is_active === undefined ? true : Boolean(t.is_active);
+    if (teacherFilterStatus === 'active' && !isActive) return false;
+    if (teacherFilterStatus === 'inactive' && isActive) return false;
+    return true;
+  });
+
+  // Filtered parents
+  const parentRelationshipOptions: string[] = Array.from(
+    new Set([
+      ...SUPPORTED_PARENT_RELATIONSHIPS,
+      ...parents.flatMap((p: any) =>
+        Array.isArray(p.linked_students)
+          ? p.linked_students
+              .map((st: any) => (st.relationship_type || 'Parent / Guardian').trim())
+              .filter(Boolean)
+          : []
+      ),
+    ])
+  );
+
+  const filteredParents = parents.filter((p: any) => {
+    const linked = Array.isArray(p.linked_students) ? p.linked_students : [];
+    if (parentFilterLinkStatus === 'linked' && linked.length === 0) return false;
+    if (parentFilterLinkStatus === 'unlinked' && linked.length > 0) return false;
+    if (parentFilterRelationship) {
+      const targetRel = parentFilterRelationship.trim().toLowerCase();
+      const hasRel = linked.some((st: any) =>
+        (st.relationship_type || 'Parent / Guardian').toLowerCase().includes(targetRel)
+      );
+      if (!hasRel) return false;
+    }
+    return true;
+  });
+
+  // Fallback map teacher ID -> class-teacher class names (preferring backend teacher.assigned_classes)
+  const teacherAssignedClassesMap: Record<number, string[]> = {};
+  classes.forEach((c: any) => {
+    if (c.class_teacher_id) {
+      const tid = Number(c.class_teacher_id);
+      if (!teacherAssignedClassesMap[tid]) teacherAssignedClassesMap[tid] = [];
+      if (c.name && !teacherAssignedClassesMap[tid].includes(c.name)) {
+        teacherAssignedClassesMap[tid].push(c.name);
+      }
+    }
+  });
+
+  const handleDownloadRegisterCsv = async (kind: 'students' | 'teachers' | 'parents') => {
+    setExportingRegister(kind);
+    setError(null);
+    try {
+      if (kind === 'students') {
+        await downloadRegisterCsv(
+          '/api/admin/students/export.csv',
+          {
+            search: studentSearch,
+            class_id: studentFilterClass,
+            status: studentFilterStatus,
+          },
+          'student-register.csv'
+        );
+      } else if (kind === 'teachers') {
+        await downloadRegisterCsv(
+          '/api/admin/teachers/export.csv',
+          {
+            search: teacherSearch,
+            status: teacherFilterStatus,
+          },
+          'teacher-register.csv'
+        );
+      } else {
+        await downloadRegisterCsv(
+          '/api/admin/parents/export.csv',
+          {
+            search: parentSearch,
+            link_status: parentFilterLinkStatus,
+            relationship: parentFilterRelationship,
+          },
+          'parent-register.csv'
+        );
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Unable to download register CSV.');
+    } finally {
+      setExportingRegister(null);
+    }
+  };
+
+  const handlePrintStudents = () => {
+    const matching = filteredStudents.filter((s: any) => matchesStudentSearch(s, studentSearch));
+
+    const filters: string[] = [];
+    if (studentFilterClass) {
+      const clsObj = classes.find((c: any) => String(c.id) === String(studentFilterClass));
+      filters.push(`Class: ${clsObj?.name || studentFilterClass}`);
+    }
+    if (studentFilterStatus) {
+      filters.push(`Status: ${studentFilterStatus}`);
+    }
+    if (studentSearch.trim()) {
+      filters.push(`Search: "${studentSearch.trim()}"`);
+    }
+
+    printRegisterReport({
+      title: 'Student Register',
+      school,
+      filterSummary: filters,
+      rows: matching,
+      columns: [
+        { header: '#', accessor: (_, idx) => idx + 1, width: '32px' },
+        { header: 'Admission No', accessor: (s) => s.admission_no },
+        { header: 'Full Name', accessor: (s) => s.full_name || `${s.first_name || ''} ${s.last_name || ''}`.trim() },
+        { header: 'Class', accessor: (s) => s.class_name || 'Unassigned' },
+        { header: 'Gender', accessor: (s) => s.gender || '—' },
+        { header: 'Date of Birth', accessor: (s) => s.dob || '—' },
+        { header: 'Phone', accessor: (s) => s.phone || '—' },
+        {
+          header: 'Parent / Guardian',
+          accessor: (s) =>
+            Array.isArray(s.guardians) && s.guardians.length > 0
+              ? s.guardians.map((g: any) => `${g.full_name}${g.phone ? ` (${g.phone})` : ''}`).join('; ')
+              : s.parent_phone || '—',
+        },
+        { header: 'Status', accessor: (s) => (s.status || 'active').toUpperCase() },
+      ],
+    });
+  };
+
+  const handlePrintTeachers = () => {
+    const matching = filteredTeachers.filter((t: any) =>
+      matchesTeacherSearch(t, teacherSearch, teacherAssignedClassesMap)
+    );
+
+    const filters: string[] = [];
+    if (teacherFilterStatus) {
+      filters.push(`Status: ${teacherFilterStatus === 'active' ? 'Active' : 'Inactive'}`);
+    }
+    if (teacherSearch.trim()) {
+      filters.push(`Search: "${teacherSearch.trim()}"`);
+    }
+
+    printRegisterReport({
+      title: 'Teacher Register',
+      school,
+      filterSummary: filters,
+      rows: matching,
+      columns: [
+        { header: '#', accessor: (_, idx) => idx + 1, width: '32px' },
+        { header: 'Staff No', accessor: (t) => t.staff_no },
+        { header: 'Full Name', accessor: (t) => t.full_name || `${t.first_name || ''} ${t.last_name || ''}`.trim() },
+        { header: 'Email', accessor: (t) => t.email || '—' },
+        { header: 'Phone', accessor: (t) => t.phone || '—' },
+        { header: 'Gender', accessor: (t) => t.gender || '—' },
+        { header: 'Specialization', accessor: (t) => t.subject_specialization || 'General' },
+        {
+          header: 'Assigned Classes',
+          accessor: (t) => getTeacherAssignedClasses(t, teacherAssignedClassesMap).join(', ') || '—',
+        },
+        { header: 'Status', accessor: (t) => (t.is_active === false ? 'Inactive' : 'Active') },
+      ],
+    });
+  };
+
+  const handlePrintParents = () => {
+    const matching = filteredParents.filter((p: any) => matchesParentSearch(p, parentSearch));
+
+    const filters: string[] = [];
+    if (parentFilterLinkStatus) {
+      filters.push(`Link Status: ${parentFilterLinkStatus === 'linked' ? 'Linked to Child' : 'Unlinked'}`);
+    }
+    if (parentFilterRelationship) {
+      filters.push(`Relationship: ${parentFilterRelationship}`);
+    }
+    if (parentSearch.trim()) {
+      filters.push(`Search: "${parentSearch.trim()}"`);
+    }
+
+    printRegisterReport({
+      title: 'Parent Register',
+      school,
+      filterSummary: filters,
+      rows: matching,
+      columns: [
+        { header: '#', accessor: (_, idx) => idx + 1, width: '32px' },
+        { header: 'Full Name', accessor: (p) => p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() },
+        { header: 'Username', accessor: (p) => p.username || '—' },
+        { header: 'Phone', accessor: (p) => p.phone || '—' },
+        { header: 'Email', accessor: (p) => p.email || '—' },
+        {
+          header: 'Linked Children',
+          accessor: (p) =>
+            Array.isArray(p.linked_students) && p.linked_students.length > 0
+              ? p.linked_students
+                  .map(
+                    (st: any) =>
+                      `${st.full_name || st.name || `${st.first_name || ''} ${st.last_name || ''}`.trim()} (${st.class_name || 'Class'})`
+                  )
+                  .join('; ')
+              : 'No child linked',
+        },
+        {
+          header: 'Relationships',
+          accessor: (p) =>
+            Array.isArray(p.linked_students) && p.linked_students.length > 0
+              ? Array.from(
+                  new Set(p.linked_students.map((st: any) => st.relationship_type || 'Parent / Guardian'))
+                ).join('; ')
+              : '—',
+        },
+      ],
+    });
+  };
+
   return (
     <AppLayout
       title="School Administration"
       subtitle="Manage students, staff, academics, timetables, and school fee collections"
       navItems={ADMIN_NAV.filter((item) => item.id !== 'boarding' || isBoardingEnabled)}
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={handleSelectTab}
       actions={
         <>
           <Button
@@ -880,11 +1368,23 @@ export const AdminPortal: React.FC = () => {
               <ModernStatCard
                 icon="bi-wallet2"
                 label="SMS Credit Balance"
-                value={`${smsBalance?.currency || 'EUR'} ${Number(smsBalance?.balance || 0).toFixed(2)}`}
+                value={
+                  smsBalance?.dry_run
+                    ? 'Dry-Run (Credits)'
+                    : `${Math.round(Number(smsBalance?.balance || 0)).toLocaleString()} Credits`
+                }
                 variant="blue"
                 trend={{
-                  text: 'EasySendSMS Live',
-                  positive: true,
+                  text: smsBalance?.low_balance
+                    ? 'Low Credit Balance'
+                    : smsSettings?.live_sending_active
+                    ? 'Spindle SMS Live'
+                    : smsSettings?.is_dry_run || smsBalance?.dry_run
+                    ? 'Dry-Run / Test Mode'
+                    : smsBalance?.provider_connected
+                    ? 'Spindle Connected (Paused)'
+                    : 'SMS Not Active',
+                  positive: Boolean(smsSettings?.live_sending_active && !smsBalance?.low_balance),
                 }}
                 onClick={() => setActiveTab('sms')}
               />
@@ -1092,6 +1592,26 @@ export const AdminPortal: React.FC = () => {
                 <option value="archived">Archived</option>
               </select>
               <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-download"
+                disabled={exportingRegister === 'students'}
+                onClick={() => handleDownloadRegisterCsv('students')}
+              >
+                {exportingRegister === 'students' ? 'Exporting...' : 'Download CSV'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-printer"
+                onClick={handlePrintStudents}
+              >
+                Print Register
+              </Button>
+              <Button
+                type="button"
                 variant="accent"
                 size="sm"
                 icon="bi-person-plus-fill"
@@ -1104,8 +1624,12 @@ export const AdminPortal: React.FC = () => {
         >
           <DataTable
             rows={filteredStudents}
+            resetKey={`${studentFilterClass}|${studentFilterStatus}`}
             searchKeys={['first_name', 'last_name', 'admission_no', 'class_name', 'phone', 'parent_phone']}
-            searchPlaceholder="Search by name, admission no, class, or phone..."
+            searchValue={studentSearch}
+            onSearchChange={setStudentSearch}
+            searchFilter={matchesStudentSearch}
+            searchPlaceholder="Search by name, admission no, class, phone, or guardian..."
             columns={[
               {
                 header: 'Admission No',
@@ -1261,23 +1785,60 @@ export const AdminPortal: React.FC = () => {
           title="Teaching Staff"
           subtitle="Manage teachers, phone contacts, email, subject specializations, and active status"
           actions={
-            <Button
-              variant="accent"
-              size="sm"
-              icon="bi-person-plus-fill"
-              onClick={() => {
-                setTeacherPhoneError(null);
-                setTeacherModalOpen(true);
-              }}
-            >
-              Register Teacher
-            </Button>
+            <div className="d-flex gap-2 flex-wrap align-items-center">
+              <select
+                className="edu-select"
+                style={{ width: 'auto', minWidth: 140 }}
+                aria-label="Filter teachers by status"
+                value={teacherFilterStatus}
+                onChange={(e) => setTeacherFilterStatus(e.target.value)}
+              >
+                <option value="">All Statuses</option>
+                <option value="active">Active</option>
+                <option value="inactive">Inactive</option>
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-download"
+                disabled={exportingRegister === 'teachers'}
+                onClick={() => handleDownloadRegisterCsv('teachers')}
+              >
+                {exportingRegister === 'teachers' ? 'Exporting...' : 'Download CSV'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-printer"
+                onClick={handlePrintTeachers}
+              >
+                Print Register
+              </Button>
+              <Button
+                type="button"
+                variant="accent"
+                size="sm"
+                icon="bi-person-plus-fill"
+                onClick={() => {
+                  setTeacherPhoneError(null);
+                  setTeacherModalOpen(true);
+                }}
+              >
+                Register Teacher
+              </Button>
+            </div>
           }
         >
           <DataTable
-            rows={teachers}
+            rows={filteredTeachers}
+            resetKey={teacherFilterStatus}
             searchKeys={['first_name', 'last_name', 'staff_no', 'subject_specialization', 'phone', 'email']}
-            searchPlaceholder="Search teachers by name, staff no, subject, or phone..."
+            searchValue={teacherSearch}
+            onSearchChange={setTeacherSearch}
+            searchFilter={(t, q) => matchesTeacherSearch(t, q, teacherAssignedClassesMap)}
+            searchPlaceholder="Search teachers by name, staff no, subject, class, or phone..."
             columns={[
               { header: 'Staff No', render: (t) => <Badge variant="mustard">{t.staff_no}</Badge> },
               {
@@ -1295,6 +1856,23 @@ export const AdminPortal: React.FC = () => {
                 ),
               },
               { header: 'Specialization', render: (t) => t.subject_specialization || 'General' },
+              {
+                header: 'Assigned Classes',
+                render: (t) => {
+                  const assigned = getTeacherAssignedClasses(t, teacherAssignedClassesMap);
+                  return assigned.length > 0 ? (
+                    <div className="d-flex flex-wrap gap-1">
+                      {assigned.map((clsName) => (
+                        <Badge key={clsName} variant="blue">
+                          {clsName}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-muted">—</span>
+                  );
+                },
+              },
               { header: 'Phone Number', render: (t) => t.phone || '—' },
               {
                 header: 'Status',
@@ -1361,17 +1939,64 @@ export const AdminPortal: React.FC = () => {
           title="Parent Accounts & Student Links"
           subtitle="Provision parent access, monitor mobile credentials, and link children to guardian profiles"
           actions={
-            <Button
-              variant="accent"
-              size="sm"
-              icon="bi-person-plus-fill"
-              onClick={() => {
-                setParentForm(emptyParentForm);
-                setParentModalOpen(true);
-              }}
-            >
-              Provision Parent Account
-            </Button>
+            <div className="d-flex gap-2 flex-wrap align-items-center">
+              <select
+                className="edu-select"
+                style={{ width: 'auto', minWidth: 150 }}
+                aria-label="Filter parents by child link status"
+                value={parentFilterLinkStatus}
+                onChange={(e) => setParentFilterLinkStatus(e.target.value)}
+              >
+                <option value="">All Parents</option>
+                <option value="linked">Linked to Child</option>
+                <option value="unlinked">Unlinked</option>
+              </select>
+              <select
+                className="edu-select"
+                style={{ width: 'auto', minWidth: 165 }}
+                aria-label="Filter parents by relationship"
+                value={parentFilterRelationship}
+                onChange={(e) => setParentFilterRelationship(e.target.value)}
+              >
+                <option value="">All Relationships</option>
+                {parentRelationshipOptions.map((rel) => (
+                  <option key={rel} value={rel}>
+                    {rel}
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-download"
+                disabled={exportingRegister === 'parents'}
+                onClick={() => handleDownloadRegisterCsv('parents')}
+              >
+                {exportingRegister === 'parents' ? 'Exporting...' : 'Download CSV'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                icon="bi-printer"
+                onClick={handlePrintParents}
+              >
+                Print Register
+              </Button>
+              <Button
+                type="button"
+                variant="accent"
+                size="sm"
+                icon="bi-person-plus-fill"
+                onClick={() => {
+                  setParentForm(emptyParentForm);
+                  setParentModalOpen(true);
+                }}
+              >
+                Provision Parent Account
+              </Button>
+            </div>
           }
         >
           <div className="row g-3 mb-4">
@@ -1401,9 +2026,13 @@ export const AdminPortal: React.FC = () => {
           </div>
 
           <DataTable
-            rows={parents}
+            rows={filteredParents}
+            resetKey={`${parentFilterLinkStatus}|${parentFilterRelationship}`}
             searchKeys={['first_name', 'middle_name', 'last_name', 'phone', 'email', 'username']}
-            searchPlaceholder="Search parents by name, phone, email, or username..."
+            searchValue={parentSearch}
+            onSearchChange={setParentSearch}
+            searchFilter={matchesParentSearch}
+            searchPlaceholder="Search parents by name, phone, email, username, or child..."
             columns={[
               {
                 header: 'Parent Name',
@@ -1514,7 +2143,7 @@ export const AdminPortal: React.FC = () => {
                 className="row g-2 mb-3"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleAction('/api/admin/classes', classForm, () =>
+                  handleAction('/api/admin/classes', classForm, () => {
                     setClassForm({
                       name: '',
                       capacity: '40',
@@ -1522,8 +2151,9 @@ export const AdminPortal: React.FC = () => {
                       academic_year: new Date().getFullYear().toString(),
                       class_teacher_id: '',
                       grading_scale: '',
-                    })
-                  );
+                    });
+                    loadClassTeachers();
+                  });
                 }}
               >
                 <div className="col-sm-5">
@@ -3150,6 +3780,7 @@ export const AdminPortal: React.FC = () => {
 
             <DataTable
               rows={resOverview?.results || []}
+              resetKey={`${resExamFilter}|${resClassFilter}|${resSubjFilter}`}
               columns={[
                 { header: 'Admission No', render: (r) => <span className="fw-bold">{r.admission_no}</span> },
                 { header: 'Student', render: (r) => <span className="fw-bold">{r.student_name}</span> },
@@ -3257,6 +3888,7 @@ export const AdminPortal: React.FC = () => {
           ) : (
             <DataTable
               rows={rcData?.student_cards || []}
+              resetKey={`${rcClassId}|${rcTermId}`}
               columns={[
                 { header: 'Admission No', render: (s) => <span className="fw-bold">{s.admission_no}</span> },
                 { header: 'Student Name', render: (s) => <span className="fw-bold">{s.name}</span> },
@@ -3306,6 +3938,23 @@ export const AdminPortal: React.FC = () => {
                               const detail = await apiFetch(
                                 `/api/report-cards/${s.id}/${effectiveTermId}?include_drafts=1`
                               );
+                              const initialSubjects = (detail.subjects || []).map((row: any) => ({
+                                ...row,
+                                marks: String(row.marks ?? ''),
+                                remarks: row.remarks || '',
+                              }));
+                              const initialDraft: ReportCardEditDraft = {
+                                subjects: initialSubjects,
+                                newSubjectId: '',
+                                newExamId: detail.term_exams?.[0]?.id
+                                  ? String(detail.term_exams[0].id)
+                                  : '',
+                                newMarks: '',
+                                newRemarks: '',
+                                classTeacherRemark: detail.class_teacher_remark || '',
+                                headteacherRemark: detail.headteacher_remark || '',
+                              };
+                              rcEditSave.syncFromServer(initialDraft, { force: true });
                               setRcEditModal({
                                 studentId: s.id,
                                 termId: effectiveTermId,
@@ -3314,19 +3963,8 @@ export const AdminPortal: React.FC = () => {
                                 className: detail.student?.class_name || '',
                                 termName: detail.term?.name || '',
                                 gradingScaleLabel: detail.grading_scale_label || 'ECZ CBC (1–5)',
-                                subjects: (detail.subjects || []).map((row: any) => ({
-                                  ...row,
-                                  marks: String(row.marks ?? ''),
-                                  remarks: row.remarks || '',
-                                })),
                                 availableSubjects: detail.available_subjects || [],
                                 termExams: detail.term_exams || [],
-                                newSubjectId: '',
-                                newExamId: detail.term_exams?.[0]?.id ? String(detail.term_exams[0].id) : '',
-                                newMarks: '',
-                                newRemarks: '',
-                                classTeacherRemark: detail.class_teacher_remark || '',
-                                headteacherRemark: detail.headteacher_remark || '',
                               });
                             } catch (err: any) {
                               setError(err?.message || 'Unable to load report card details for editing.');
@@ -3359,6 +3997,8 @@ export const AdminPortal: React.FC = () => {
         </Card>
       )}
 
+      {activeTab === 'report-cards' && <ReportCardAssetsPanel />}
+
       {/* ══════════════════════════════════════════════════════════════════
           11. SCHOOL SETTINGS
          ══════════════════════════════════════════════════════════════════ */}
@@ -3371,12 +4011,9 @@ export const AdminPortal: React.FC = () => {
             <LoadingState message="Loading school settings..." />
           ) : (
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                handleAction('/api/admin/settings', settingsForm, () => {
-                  setBoardingEnabled(Boolean(settingsForm.boarding_enabled));
-                  loadSettings();
-                });
+                await schoolSettingsSave.save();
               }}
             >
               <div className="row g-3">
@@ -3482,10 +4119,34 @@ export const AdminPortal: React.FC = () => {
                   </div>
                 </div>
               </div>
-              <div className="d-flex justify-content-end mt-4">
-                <Button type="submit" variant="accent" icon="bi-check-circle-fill">
-                  Save School Settings
-                </Button>
+              <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-4 pt-3 border-top">
+                <SaveStateIndicator
+                  status={schoolSettingsSave.status}
+                  error={schoolSettingsSave.error}
+                  lastSavedAt={schoolSettingsSave.lastSavedAt}
+                />
+                <div className="d-flex align-items-center gap-2">
+                  {(schoolSettingsSave.isDirty || schoolSettingsSave.status === 'error') && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={schoolSettingsSave.isSaving}
+                      onClick={schoolSettingsSave.resetToSaved}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                  <Button
+                    type="submit"
+                    variant="accent"
+                    icon="bi-check-circle-fill"
+                    aria-busy={schoolSettingsSave.isSaving}
+                    disabled={schoolSettingsSave.isSaving || !schoolSettingsSave.isDirty}
+                  >
+                    {schoolSettingsSave.isSaving ? 'Saving...' : 'Save School Settings'}
+                  </Button>
+                </div>
               </div>
             </form>
           )}
@@ -3682,7 +4343,7 @@ export const AdminPortal: React.FC = () => {
                             try {
                               await apiFetch(`/api/admin/class-teachers/${a.id}`, { method: 'DELETE' });
                               setMessage(`Class Teacher allocation revoked for ${a.class_name}.`);
-                              loadClassTeachers();
+                              await Promise.all([loadClassTeachers(), loadOverview()]);
                             } catch (err: any) {
                               setError(err.message);
                             }
@@ -3770,25 +4431,44 @@ export const AdminPortal: React.FC = () => {
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
-          SMS & PARENT COMMUNICATION (EASYSENDSMS) TAB
+          SMS & PARENT COMMUNICATION (SPINDLE SMS) TAB
          ══════════════════════════════════════════════════════════════════ */}
       {activeTab === 'sms' && (
         <>
           <div className="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-4">
             <div>
-              <div className="d-flex align-items-center gap-2 mb-1">
-                <h2 className="h4 fw-bold text-dark mb-0">SMS & Parent Communication (EasySendSMS)</h2>
-                {smsSettings?.is_dry_run && (
+              <div className="d-flex flex-wrap align-items-center gap-2 mb-1">
+                <h2 className="h4 fw-bold text-dark mb-0">SMS & Parent Communication (Spindle SMS)</h2>
+                {smsSettings?.live_sending_active ? (
+                  <span className="badge bg-success-subtle text-success-emphasis border border-success px-2 py-1" style={{ borderRadius: '0.5rem' }}>
+                    <i className="bi bi-broadcast me-1" /> Real SMS Sending Enabled
+                  </span>
+                ) : smsSettings?.is_dry_run || smsBalance?.dry_run ? (
                   <span className="badge bg-info-subtle text-info-emphasis border border-info px-2 py-1" style={{ borderRadius: '0.5rem' }}>
                     <i className="bi bi-shield-check me-1" /> Dry-Run / Test Mode Active
                   </span>
+                ) : (
+                  <span className="badge bg-secondary-subtle text-secondary-emphasis border border-secondary px-2 py-1" style={{ borderRadius: '0.5rem' }}>
+                    <i className="bi bi-pause-circle me-1" /> SMS Sending Disabled
+                  </span>
                 )}
-                <span className="badge bg-primary-subtle text-primary border border-primary px-2 py-1" style={{ borderRadius: '0.5rem' }}>
-                  EasySendSMS REST API
-                </span>
+                {smsBalance?.provider_connected ? (
+                  <span className="badge bg-primary-subtle text-primary border border-primary px-2 py-1" style={{ borderRadius: '0.5rem' }}>
+                    <i className="bi bi-plug-fill me-1" /> Spindle Connected
+                  </span>
+                ) : (
+                  <span className="badge bg-warning-subtle text-warning-emphasis border border-warning px-2 py-1" style={{ borderRadius: '0.5rem' }}>
+                    <i className="bi bi-plug me-1" /> {smsSettings?.api_key_configured ? 'Spindle Key Set (Dry-Run)' : 'Provider Not Connected'}
+                  </span>
+                )}
+                {smsBalance?.low_balance && (
+                  <span className="badge bg-danger-subtle text-danger-emphasis border border-danger px-2 py-1" style={{ borderRadius: '0.5rem' }}>
+                    <i className="bi bi-exclamation-octagon-fill me-1" /> Low Credit Balance
+                  </span>
+                )}
               </div>
               <p className="text-muted small mb-0">
-                Automated parent communication engine powered by official EasySendSMS REST API. Manages fee reminders, repeated absenteeism alerts, and direct guardian call logging.
+                Automated parent communication engine powered by Spindle SMS REST API. Manages fee reminders, repeated absenteeism alerts, and direct guardian call logging.
               </p>
             </div>
             <div className="d-flex gap-2">
@@ -3809,7 +4489,7 @@ export const AdminPortal: React.FC = () => {
                 onClick={() =>
                   setTestSmsModal({
                     phone: '',
-                    message: 'SchoolStacks SMS Test: EasySendSMS automated parent notification gateway is fully operational.',
+                    message: 'SchoolStacks SMS Test: Spindle SMS automated parent notification gateway is configured.',
                   })
                 }
               >
@@ -3823,72 +4503,148 @@ export const AdminPortal: React.FC = () => {
               <StatCard
                 icon="bi-wallet2"
                 label="SMS Credit Balance"
-                value={`${smsBalance?.currency || 'EUR'} ${Number(smsBalance?.balance || 0).toFixed(2)}`}
-                variant="blue"
+                value={
+                  smsBalance?.dry_run
+                    ? 'Dry-Run (Credits)'
+                    : `${Math.round(Number(smsBalance?.balance || 0)).toLocaleString()} Credits`
+                }
+                variant={smsBalance?.low_balance ? 'mustard' : 'blue'}
               />
             </div>
             <div className="col-sm-6 col-xl-3">
               <StatCard
                 icon="bi-send-check-fill"
-                label="Total SMS Sent"
-                value={smsHistory?.metrics?.total_sent || 0}
+                label="Accepted / Sent"
+                value={`${smsHistory?.metrics?.accepted || 0} / ${smsHistory?.metrics?.total_sent || 0}`}
                 variant="blue"
               />
             </div>
             <div className="col-sm-6 col-xl-3">
               <StatCard
-                icon="bi-check-all"
-                label="Delivered"
-                value={`${smsHistory?.metrics?.delivered || 0} (${smsHistory?.metrics?.total_sent ? Math.round(((smsHistory.metrics.delivered || 0) / smsHistory.metrics.total_sent) * 100) : 100}%)`}
-                variant="blue"
+                icon="bi-hourglass-split"
+                label="Held for Review"
+                value={smsHistory?.metrics?.held_for_review || 0}
+                variant="mustard"
               />
             </div>
             <div className="col-sm-6 col-xl-3">
               <StatCard
                 icon="bi-exclamation-triangle"
-                label="Failed / Undelivered"
-                value={smsHistory?.metrics?.failed || 0}
+                label="Failed / Blocked"
+                value={(smsHistory?.metrics?.failed || 0) + (smsHistory?.metrics?.blocked || 0)}
                 variant="mustard"
               />
             </div>
           </div>
+
+          {/* Monthly Included SMS Allowance Summary (WP4-2, read-only) */}
+          <Card
+            title="Monthly Included SMS Allowance"
+            subtitle={
+              smsBalance?.monthly_sms_usage?.period_key
+                ? `Billing Period: ${smsBalance.monthly_sms_usage.period_key} • Automatically reflects mid-month plan upgrades`
+                : 'School-scoped monthly SMS credit allocation from your active subscription plan'
+            }
+            actions={
+              smsBalance?.monthly_sms_usage ? (
+                <div className="d-flex flex-wrap align-items-center gap-2">
+                  <Badge variant="blue">
+                    Plan: {String(smsBalance.monthly_sms_usage.plan || 'free').toUpperCase()}
+                  </Badge>
+                  <Badge variant={smsBalance.monthly_sms_usage.subscription_active ? 'success' : 'danger'}>
+                    {smsBalance.monthly_sms_usage.subscription_active ? 'Subscription Active' : 'Subscription Inactive'}
+                  </Badge>
+                </div>
+              ) : undefined
+            }
+          >
+            {smsBalanceLoading && !smsBalance?.monthly_sms_usage ? (
+              <LoadingState message="Loading monthly SMS allowance summary..." />
+            ) : smsBalanceError ? (
+              <AlertBanner
+                variant="danger"
+                message={smsBalanceError}
+                onDismiss={() => setSmsBalanceError(null)}
+              />
+            ) : smsBalance?.monthly_sms_usage ? (
+              <div className="row g-3">
+                <div className="col-6 col-md-3">
+                  <div className="p-3 rounded-3 border bg-light h-100">
+                    <div className="text-muted small fw-semibold">Monthly Allowance</div>
+                    <div className="fs-5 fw-bold text-dark mt-1">
+                      {Number(smsBalance.monthly_sms_usage.allowance_credits || 0).toLocaleString()}
+                    </div>
+                    <div className="text-muted" style={{ fontSize: '0.75rem' }}>Credits / month</div>
+                  </div>
+                </div>
+                <div className="col-6 col-md-3">
+                  <div className="p-3 rounded-3 border bg-light h-100">
+                    <div className="text-muted small fw-semibold">Consumed</div>
+                    <div className="fs-5 fw-bold text-primary mt-1">
+                      {Number(smsBalance.monthly_sms_usage.consumed_credits || 0).toLocaleString()}
+                    </div>
+                    <div className="text-muted" style={{ fontSize: '0.75rem' }}>Settled this period</div>
+                  </div>
+                </div>
+                <div className="col-6 col-md-3">
+                  <div className="p-3 rounded-3 border bg-light h-100">
+                    <div className="text-muted small fw-semibold">Reserved</div>
+                    <div className="fs-5 fw-bold text-warning-emphasis mt-1">
+                      {Number(smsBalance.monthly_sms_usage.reserved_credits || 0).toLocaleString()}
+                    </div>
+                    <div className="text-muted" style={{ fontSize: '0.75rem' }}>In-flight / held</div>
+                  </div>
+                </div>
+                <div className="col-6 col-md-3">
+                  <div className="p-3 rounded-3 border bg-light h-100">
+                    <div className="text-muted small fw-semibold">Available</div>
+                    <div
+                      className={`fs-5 fw-bold mt-1 ${
+                        Number(smsBalance.monthly_sms_usage.available_credits || 0) > 0
+                          ? 'text-success'
+                          : 'text-danger'
+                      }`}
+                    >
+                      {Number(smsBalance.monthly_sms_usage.available_credits || 0).toLocaleString()}
+                    </div>
+                    <div className="text-muted" style={{ fontSize: '0.75rem' }}>Remaining credits</div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-muted small">
+                Monthly SMS allowance summary is currently unavailable for this workspace context.
+              </div>
+            )}
+          </Card>
 
           {/* Sub-navigation tabs */}
           <div className="d-flex gap-2 mb-4 border-bottom pb-2">
             <button
               type="button"
               className={`btn btn-sm ${smsSubTab === 'settings' ? 'btn-primary' : 'btn-light'}`}
-              onClick={() => setSmsSubTab('settings')}
+              onClick={() => handleSelectSmsSubTab('settings')}
             >
               <i className="bi bi-gear-fill me-1" /> Gateway Settings
             </button>
             <button
               type="button"
               className={`btn btn-sm ${smsSubTab === 'reminders' ? 'btn-primary' : 'btn-light'}`}
-              onClick={() => {
-                setSmsSubTab('reminders');
-                loadFeeReminders();
-              }}
+              onClick={() => handleSelectSmsSubTab('reminders', loadFeeReminders)}
             >
               <i className="bi bi-cash-stack me-1" /> Automated Fee Reminders
             </button>
             <button
               type="button"
               className={`btn btn-sm ${smsSubTab === 'absenteeism' ? 'btn-primary' : 'btn-light'}`}
-              onClick={() => {
-                setSmsSubTab('absenteeism');
-                loadAbsenteeism();
-              }}
+              onClick={() => handleSelectSmsSubTab('absenteeism', loadAbsenteeism)}
             >
               <i className="bi bi-person-x-fill me-1" /> Repeated Absenteeism Alerts
             </button>
             <button
               type="button"
               className={`btn btn-sm ${smsSubTab === 'history' ? 'btn-primary' : 'btn-light'}`}
-              onClick={() => {
-                setSmsSubTab('history');
-                loadSmsHistory();
-              }}
+              onClick={() => handleSelectSmsSubTab('history', loadSmsHistory)}
             >
               <i className="bi bi-journal-text me-1" /> Message History Ledger
             </button>
@@ -3896,22 +4652,14 @@ export const AdminPortal: React.FC = () => {
 
           {/* Sub-tab 1: Settings */}
           {smsSubTab === 'settings' && (
-            <Card title="EasySendSMS Integration & Automated Dispatch Configuration" subtitle="Configure school Sender ID, scheduling thresholds, and message templates.">
+            <Card title="Spindle SMS Integration & Automated Dispatch Configuration" subtitle="Configure school Sender ID, scheduling thresholds, and message templates (max 918 characters per message).">
               {smsLoading ? (
                 <LoadingState message="Loading SMS settings..." />
               ) : (
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    try {
-                      await apiFetch('/api/admin/sms/settings', {
-                        method: 'PUT',
-                        body: JSON.stringify(smsSettings),
-                      });
-                      setMessage('SMS configuration saved successfully.');
-                    } catch (err: any) {
-                      setError(err.message);
-                    }
+                    await smsSettingsSave.save();
                   }}
                 >
                   <div className="row g-3">
@@ -3929,7 +4677,7 @@ export const AdminPortal: React.FC = () => {
                         </label>
                       </div>
                       <small className="text-muted d-block mt-1">
-                        When enabled, automated fee reminders and absenteeism notices are sent via EasySendSMS.
+                        When enabled, automated fee reminders and absenteeism notices are dispatched via Spindle SMS.
                       </small>
                     </div>
 
@@ -3938,12 +4686,17 @@ export const AdminPortal: React.FC = () => {
                       <input
                         type="text"
                         className="edu-input"
-                        placeholder="e.g. SchoolStacks or Hillcrest"
+                        placeholder="e.g. PVT or Hillcrest"
                         maxLength={11}
                         value={smsSettings?.sender_id || ''}
                         onChange={(e) => setSmsSettings({ ...smsSettings, sender_id: e.target.value })}
                       />
-                      <small className="text-muted">Maximum 11 alphanumeric characters approved on EasySendSMS.</small>
+                      <small className="text-muted d-block">
+                        1–11 alphanumeric characters (no spaces) approved on Spindle SMS, or shared sender <code>PVT</code>.
+                        {smsBalance?.approved_sender_ids?.length > 0 && (
+                          <> Approved: <strong>{smsBalance.approved_sender_ids.join(', ')}</strong>.</>
+                        )}
+                      </small>
                     </div>
 
                     <div className="col-12"><hr /></div>
@@ -4064,10 +4817,34 @@ export const AdminPortal: React.FC = () => {
                       <small className="text-muted">After this window, only school administrators can modify attendance.</small>
                     </div>
 
-                    <div className="col-12 d-flex justify-content-end mt-4">
-                      <Button type="submit" variant="accent" icon="bi-check-circle-fill">
-                        Save SMS Settings
-                      </Button>
+                    <div className="col-12 d-flex flex-wrap align-items-center justify-content-between gap-2 mt-4 pt-3 border-top">
+                      <SaveStateIndicator
+                        status={smsSettingsSave.status}
+                        error={smsSettingsSave.error}
+                        lastSavedAt={smsSettingsSave.lastSavedAt}
+                      />
+                      <div className="d-flex align-items-center gap-2">
+                        {(smsSettingsSave.isDirty || smsSettingsSave.status === 'error') && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={smsSettingsSave.isSaving}
+                            onClick={smsSettingsSave.resetToSaved}
+                          >
+                            Cancel
+                          </Button>
+                        )}
+                        <Button
+                          type="submit"
+                          variant="accent"
+                          icon="bi-check-circle-fill"
+                          aria-busy={smsSettingsSave.isSaving}
+                          disabled={smsSettingsSave.isSaving || !smsSettingsSave.isDirty}
+                        >
+                          {smsSettingsSave.isSaving ? 'Saving...' : 'Save SMS Settings'}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 </form>
@@ -4227,8 +5004,8 @@ export const AdminPortal: React.FC = () => {
           {/* Sub-tab 4: Message History */}
           {smsSubTab === 'history' && (
             <Card
-              title="SMS Message Ledger & Delivery Status"
-              subtitle="Audited outbound SMS records with real-time delivery status correlation"
+              title="SMS Message Ledger & Dispatch Status"
+              subtitle="School-scoped outbound SMS records. Note: Spindle SMS confirms network acceptance (Accepted / Sent), not handset delivery."
               actions={
                 <Button size="sm" variant="outline" onClick={loadSmsHistory} icon="bi-arrow-clockwise">
                   Reload Ledger
@@ -4247,14 +5024,41 @@ export const AdminPortal: React.FC = () => {
                     header: 'Status',
                     render: (m) => {
                       let bVar: any = 'neutral';
-                      if (m.status === 'delivered') bVar = 'success';
-                      else if (m.status === 'sent') bVar = 'blue';
-                      else if (m.status === 'failed') bVar = 'danger';
-                      return <Badge variant={bVar}>{m.status}</Badge>;
+                      let label = m.status;
+                      if (m.status === 'sent') {
+                        bVar = 'blue';
+                        label = 'Accepted / Sent';
+                      } else if (m.status === 'held_for_review') {
+                        bVar = 'mustard';
+                        label = 'Held for Review';
+                      } else if (m.status === 'blocked') {
+                        bVar = 'danger';
+                        label = 'Blocked by Filter';
+                      } else if (m.status === 'delivered') {
+                        bVar = 'success';
+                        label = 'Delivered (Legacy)';
+                      } else if (m.status === 'pending' || m.status === 'queued') {
+                        bVar = 'mustard';
+                      } else if (['failed', 'undelivered', 'expired', 'rejected'].includes(m.status)) {
+                        bVar = 'danger';
+                      }
+                      return (
+                        <div>
+                          <Badge variant={bVar}>{label}</Badge>
+                          {m.error_message && m.status !== 'sent' && (
+                            <div className="small text-muted mt-1" title={m.error_message}>
+                              {m.error_message.slice(0, 40)}
+                            </div>
+                          )}
+                        </div>
+                      );
                     },
                   },
-                  { header: 'Cost (ZMW)', render: (m) => Number(m.cost || 0).toFixed(4) },
-                  { header: 'Provider ID', render: (m) => <span className="small text-muted">{m.provider_message_id || '—'}</span> },
+                  {
+                    header: 'Credits',
+                    render: (m) => `${Number(m.cost || 0).toFixed(m.provider === 'spindle' ? 0 : 4)}`,
+                  },
+                  { header: 'Provider', render: (m) => <span className="small text-muted">{m.provider || 'spindle'}</span> },
                 ]}
               />
             </Card>
@@ -4280,17 +5084,22 @@ export const AdminPortal: React.FC = () => {
         <BoardingAccommodationPanel
           schoolName={school?.name || data?.school?.name || 'SchoolStacks'}
           students={data?.students || []}
+          onUnsavedChange={setBoardingHasUnsaved}
         />
       )}
 
       {activeTab === 'staff-roll-call' && (
         <StaffRollCallPanel
           schoolName={school?.name || data?.school?.name || 'SchoolStacks'}
+          onUnsavedChange={setStaffRollCallHasUnsaved}
         />
       )}
 
       {activeTab === 'profile' && (
-        <UnifiedProfilePanel onProfileSaved={loadOverview} />
+        <UnifiedProfilePanel
+          onProfileSaved={loadOverview}
+          onUnsavedChange={setProfileHasUnsaved}
+        />
       )}
 
       {/* ══════════════════════════════════════════════════════════════════
@@ -5454,21 +6263,64 @@ export const AdminPortal: React.FC = () => {
           onClose={() => setClassToEdit(null)}
         >
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              handleAction(
-                `/api/admin/classes/${classToEdit.id}`,
-                classToEdit,
-                () => setClassToEdit(null),
-                'PUT'
-              );
+              setClassToEdit((prev: any) => (prev ? { ...prev, modal_error: null, submitting: true } : prev));
+              try {
+                const res = await apiFetch(`/api/admin/classes/${classToEdit.id}`, {
+                  method: 'PUT',
+                  body: JSON.stringify({
+                    name: classToEdit.name,
+                    capacity: classToEdit.capacity,
+                    grade_level: classToEdit.grade_level || '',
+                    academic_year: classToEdit.academic_year || '',
+                    class_teacher_id: classToEdit.class_teacher_id ?? '',
+                    grading_scale: classToEdit.grading_scale || '',
+                    is_override: Boolean(classToEdit.is_override),
+                    override_reason: classToEdit.override_reason || '',
+                  }),
+                });
+                setMessage(res.message || 'Class updated successfully.');
+                setClassToEdit(null);
+                await Promise.all([loadOverview(), loadClassTeachers()]);
+              } catch (err: any) {
+                if (err.requires_override) {
+                  setClassToEdit((prev: any) =>
+                    prev
+                      ? {
+                          ...prev,
+                          submitting: false,
+                          is_override: true,
+                          conflict_message: err.message,
+                          modal_error: null,
+                        }
+                      : prev
+                  );
+                } else {
+                  setClassToEdit((prev: any) =>
+                    prev
+                      ? {
+                          ...prev,
+                          submitting: false,
+                          modal_error: err.message || 'Failed to update class.',
+                        }
+                      : prev
+                  );
+                }
+              }
             }}
           >
+            {classToEdit.modal_error && (
+              <div className="alert alert-danger p-2 small mb-3" role="alert">
+                <i className="bi bi-exclamation-triangle-fill me-1" />
+                {classToEdit.modal_error}
+              </div>
+            )}
             <FormField label="Class Name" required>
               <input
                 className="edu-input"
                 value={classToEdit.name}
-                onChange={(e) => setClassToEdit({ ...classToEdit, name: e.target.value })}
+                onChange={(e) => setClassToEdit({ ...classToEdit, name: e.target.value, modal_error: null })}
                 required
               />
             </FormField>
@@ -5479,7 +6331,7 @@ export const AdminPortal: React.FC = () => {
                     type="number"
                     className="edu-input"
                     value={classToEdit.capacity}
-                    onChange={(e) => setClassToEdit({ ...classToEdit, capacity: e.target.value })}
+                    onChange={(e) => setClassToEdit({ ...classToEdit, capacity: e.target.value, modal_error: null })}
                     required
                   />
                 </FormField>
@@ -5491,7 +6343,7 @@ export const AdminPortal: React.FC = () => {
                     placeholder="e.g. Grade 11"
                     value={classToEdit.grade_level || ''}
                     onChange={(e) =>
-                      setClassToEdit({ ...classToEdit, grade_level: e.target.value })
+                      setClassToEdit({ ...classToEdit, grade_level: e.target.value, modal_error: null })
                     }
                   />
                 </FormField>
@@ -5502,7 +6354,14 @@ export const AdminPortal: React.FC = () => {
                 className="edu-select"
                 value={classToEdit.class_teacher_id || ''}
                 onChange={(e) =>
-                  setClassToEdit({ ...classToEdit, class_teacher_id: e.target.value })
+                  setClassToEdit({
+                    ...classToEdit,
+                    class_teacher_id: e.target.value,
+                    is_override: false,
+                    override_reason: '',
+                    conflict_message: null,
+                    modal_error: null,
+                  })
                 }
               >
                 <option value="">-- None Assigned --</option>
@@ -5515,12 +6374,43 @@ export const AdminPortal: React.FC = () => {
                   ))}
               </select>
             </FormField>
+            {classToEdit.conflict_message && (
+              <div className="alert alert-warning p-2 small mb-3">
+                <i className="bi bi-shield-exclamation me-1" />
+                <strong>Policy Conflict:</strong> {classToEdit.conflict_message}
+              </div>
+            )}
+            {classToEdit.is_override && (
+              <div className="p-3 mb-3 border border-warning rounded-3 bg-warning-subtle">
+                <div className="form-check mb-2">
+                  <input
+                    className="form-check-input"
+                    type="checkbox"
+                    id="editClassOverrideCheck"
+                    checked={Boolean(classToEdit.is_override)}
+                    onChange={(e) => setClassToEdit({ ...classToEdit, is_override: e.target.checked })}
+                  />
+                  <label className="form-check-label fw-bold small" htmlFor="editClassOverrideCheck">
+                    Authorize Administrative Multi-Class Override
+                  </label>
+                </div>
+                <label className="edu-label">Override Reason (Required)</label>
+                <textarea
+                  className="edu-input"
+                  rows={2}
+                  required
+                  placeholder="State the administrative reason (e.g. temporary staff shortage, department head assignment)..."
+                  value={classToEdit.override_reason || ''}
+                  onChange={(e) => setClassToEdit({ ...classToEdit, override_reason: e.target.value, modal_error: null })}
+                />
+              </div>
+            )}
             <FormField label="ECZ Grading Scale Override">
               <select
                 className="edu-select"
                 value={classToEdit.grading_scale || ''}
                 onChange={(e) =>
-                  setClassToEdit({ ...classToEdit, grading_scale: e.target.value })
+                  setClassToEdit({ ...classToEdit, grading_scale: e.target.value, modal_error: null })
                 }
               >
                 <option value="">-- Inherit School Default --</option>
@@ -5532,8 +6422,8 @@ export const AdminPortal: React.FC = () => {
               <Button type="button" variant="outline" onClick={() => setClassToEdit(null)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary">
-                Save Class
+              <Button type="submit" variant="primary" disabled={Boolean(classToEdit.submitting)}>
+                {classToEdit.submitting ? 'Saving...' : 'Save Class'}
               </Button>
             </div>
           </form>
@@ -6811,34 +7701,61 @@ export const AdminPortal: React.FC = () => {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              setAssignCtModal((prev: any) => (prev ? { ...prev, modal_error: null, submitting: true } : prev));
               try {
-                await apiFetch('/api/admin/class-teachers', {
+                const res = await apiFetch('/api/admin/class-teachers', {
                   method: 'POST',
-                  body: JSON.stringify(assignCtModal),
+                  body: JSON.stringify({
+                    class_id: assignCtModal.class_id,
+                    teacher_id: assignCtModal.teacher_id,
+                    academic_year: assignCtModal.academic_year,
+                    is_override: Boolean(assignCtModal.is_override),
+                    override_reason: assignCtModal.override_reason || '',
+                  }),
                 });
-                setMessage('Class Teacher assigned successfully.');
+                setMessage(res.message || 'Class Teacher assigned successfully.');
                 setAssignCtModal(null);
-                loadClassTeachers();
+                await Promise.all([loadClassTeachers(), loadOverview()]);
               } catch (err: any) {
                 if (err.requires_override) {
-                  setAssignCtModal((prev: any) => ({
-                    ...prev,
-                    is_override: true,
-                    conflict_message: err.message,
-                  }));
+                  setAssignCtModal((prev: any) =>
+                    prev
+                      ? {
+                          ...prev,
+                          submitting: false,
+                          is_override: true,
+                          conflict_message: err.message,
+                          modal_error: null,
+                        }
+                      : prev
+                  );
                 } else {
-                  setError(err.message);
+                  setAssignCtModal((prev: any) =>
+                    prev
+                      ? {
+                          ...prev,
+                          submitting: false,
+                          modal_error: err.message || 'Failed to assign class teacher.',
+                        }
+                      : prev
+                  );
                 }
               }
             }}
           >
+            {assignCtModal.modal_error && (
+              <div className="alert alert-danger p-2 small mb-3" role="alert">
+                <i className="bi bi-exclamation-triangle-fill me-1" />
+                {assignCtModal.modal_error}
+              </div>
+            )}
             <div className="mb-3">
               <label className="edu-label">Academic Year</label>
               <input
                 type="text"
                 className="edu-input"
                 value={assignCtModal.academic_year}
-                onChange={(e) => setAssignCtModal({ ...assignCtModal, academic_year: e.target.value })}
+                onChange={(e) => setAssignCtModal({ ...assignCtModal, academic_year: e.target.value, modal_error: null })}
                 required
               />
             </div>
@@ -6848,7 +7765,23 @@ export const AdminPortal: React.FC = () => {
               <select
                 className="edu-select"
                 value={assignCtModal.class_id}
-                onChange={(e) => setAssignCtModal({ ...assignCtModal, class_id: e.target.value })}
+                onChange={(e) => {
+                  const cid = Number(e.target.value);
+                  const tid = Number(assignCtModal.teacher_id);
+                  const conflict = tid
+                    ? ctData?.allocations?.find((a: any) => a.teacher_id === tid && Number(a.class_id) !== cid)
+                    : null;
+                  setAssignCtModal({
+                    ...assignCtModal,
+                    class_id: e.target.value,
+                    is_override: false,
+                    override_reason: '',
+                    modal_error: null,
+                    conflict_message: conflict
+                      ? `Teacher is already Class Teacher for ${conflict.class_name}. 1-class-per-teacher policy applies.`
+                      : null,
+                  });
+                }}
                 required
               >
                 <option value="">-- Select Class --</option>
@@ -6871,17 +7804,22 @@ export const AdminPortal: React.FC = () => {
                   setAssignCtModal({
                     ...assignCtModal,
                     teacher_id: e.target.value,
+                    is_override: false,
+                    override_reason: '',
+                    modal_error: null,
                     conflict_message: conflict ? `Teacher is already Class Teacher for ${conflict.class_name}. 1-class-per-teacher policy applies.` : null,
                   });
                 }}
                 required
               >
                 <option value="">-- Select Teacher --</option>
-                {teachers.map((t: any) => (
-                  <option key={t.id} value={t.id}>
-                    {t.first_name} {t.last_name} ({t.staff_no || t.subject_specialization || 'Staff'})
-                  </option>
-                ))}
+                {teachers
+                  .filter((t: any) => t.is_active)
+                  .map((t: any) => (
+                    <option key={t.id} value={t.id}>
+                      {t.first_name} {t.last_name} ({t.staff_no || t.subject_specialization || 'Staff'})
+                    </option>
+                  ))}
               </select>
             </div>
 
@@ -6899,7 +7837,7 @@ export const AdminPortal: React.FC = () => {
                     className="form-check-input"
                     type="checkbox"
                     id="overrideCheck"
-                    checked={assignCtModal.is_override}
+                    checked={Boolean(assignCtModal.is_override)}
                     onChange={(e) => setAssignCtModal({ ...assignCtModal, is_override: e.target.checked })}
                   />
                   <label className="form-check-label fw-bold small" htmlFor="overrideCheck">
@@ -6913,7 +7851,7 @@ export const AdminPortal: React.FC = () => {
                   required
                   placeholder="State the administrative reason (e.g. temporary staff shortage, department head assignment)..."
                   value={assignCtModal.override_reason || ''}
-                  onChange={(e) => setAssignCtModal({ ...assignCtModal, override_reason: e.target.value })}
+                  onChange={(e) => setAssignCtModal({ ...assignCtModal, override_reason: e.target.value, modal_error: null })}
                 />
               </div>
             )}
@@ -6922,8 +7860,8 @@ export const AdminPortal: React.FC = () => {
               <Button type="button" variant="outline" onClick={() => setAssignCtModal(null)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="accent" icon="bi-check-circle-fill">
-                Confirm Allocation
+              <Button type="submit" variant="accent" icon="bi-check-circle-fill" disabled={Boolean(assignCtModal.submitting)}>
+                {assignCtModal.submitting ? 'Saving...' : 'Confirm Allocation'}
               </Button>
             </div>
           </form>
@@ -7338,68 +8276,37 @@ export const AdminPortal: React.FC = () => {
         <Modal
           open={Boolean(rcEditModal)}
           title={`Edit Report Card — ${rcEditModal.studentName} (${rcEditModal.admissionNo})`}
-          onClose={() => setRcEditModal(null)}
+          onClose={handleCloseRcEditModal}
         >
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              setRcEditSaving(true);
-              setError(null);
-              try {
-                const subjectsPayload = [
-                  ...(rcEditModal.subjects || []).map((row: any) => ({
-                    result_id: row.result_id,
-                    marks: row.marks,
-                    remarks: row.remarks,
-                    status: row.status || 'published',
-                  })),
-                ];
-                if (rcEditModal.newSubjectId && String(rcEditModal.newMarks).trim() !== '') {
-                  subjectsPayload.push({
-                    subject_id: Number(rcEditModal.newSubjectId),
-                    exam_id: rcEditModal.newExamId ? Number(rcEditModal.newExamId) : undefined,
-                    marks: rcEditModal.newMarks,
-                    remarks: rcEditModal.newRemarks,
-                    status: 'published',
-                  });
-                }
-                const res = await apiFetch(
-                  `/api/admin/report-cards/${rcEditModal.studentId}/${rcEditModal.termId}`,
-                  {
-                    method: 'PUT',
-                    body: JSON.stringify({
-                      subjects: subjectsPayload,
-                      class_teacher_remark: rcEditModal.classTeacherRemark,
-                      headteacher_remark: rcEditModal.headteacherRemark,
-                    }),
-                  }
-                );
-                setMessage(res.message || 'Report card updated successfully.');
-                setRcEditModal(null);
-                await loadReportCards(rcClassId, rcTermId);
-              } catch (err: any) {
-                setError(err?.message || 'Failed to save report card changes.');
-              } finally {
-                setRcEditSaving(false);
-              }
+              await rcEditSave.save();
             }}
           >
-            <div className="d-flex justify-content-between align-items-center mb-3 p-2 rounded bg-light border small">
+            <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 p-2 rounded bg-light border small">
               <div>
                 <strong>{rcEditModal.className}</strong> &bull; {rcEditModal.termName}
               </div>
-              <Badge variant="blue">{rcEditModal.gradingScaleLabel}</Badge>
+              <div className="d-flex align-items-center gap-2">
+                <Badge variant="blue">{rcEditModal.gradingScaleLabel}</Badge>
+                <SaveStateIndicator
+                  status={rcEditSave.status}
+                  error={rcEditSave.error}
+                  lastSavedAt={rcEditSave.lastSavedAt}
+                />
+              </div>
             </div>
 
             <div className="mb-3">
               <label className="edu-label fw-bold mb-2">Subject Marks & Remarks (0–100%)</label>
-              {(rcEditModal.subjects || []).length === 0 ? (
+              {(rcEditSave.draft.subjects || []).length === 0 ? (
                 <div className="small text-muted border rounded p-2 mb-2 bg-light">
                   No subject scores recorded yet for this term. You can add a subject score below.
                 </div>
               ) : (
                 <div className="d-flex flex-column gap-2 mb-2">
-                  {rcEditModal.subjects.map((row: any, idx: number) => (
+                  {rcEditSave.draft.subjects.map((row, idx) => (
                     <div key={row.result_id || idx} className="border rounded p-2 bg-white">
                       <div className="d-flex justify-content-between align-items-center mb-1">
                         <span className="fw-bold small">{row.subject_name}</span>
@@ -7416,11 +8323,15 @@ export const AdminPortal: React.FC = () => {
                             step="0.01"
                             className="edu-input py-1"
                             placeholder="Score"
+                            disabled={rcEditSave.isSaving}
                             value={row.marks}
                             onChange={(e) => {
-                              const next = [...rcEditModal.subjects];
-                              next[idx] = { ...next[idx], marks: e.target.value };
-                              setRcEditModal({ ...rcEditModal, subjects: next });
+                              const val = e.target.value;
+                              rcEditSave.setDraft((prev) => {
+                                const next = [...prev.subjects];
+                                next[idx] = { ...next[idx], marks: val };
+                                return { ...prev, subjects: next };
+                              });
                             }}
                             required
                           />
@@ -7429,11 +8340,15 @@ export const AdminPortal: React.FC = () => {
                           <input
                             className="edu-input py-1"
                             placeholder="Subject remark (optional)"
+                            disabled={rcEditSave.isSaving}
                             value={row.remarks}
                             onChange={(e) => {
-                              const next = [...rcEditModal.subjects];
-                              next[idx] = { ...next[idx], remarks: e.target.value };
-                              setRcEditModal({ ...rcEditModal, subjects: next });
+                              const val = e.target.value;
+                              rcEditSave.setDraft((prev) => {
+                                const next = [...prev.subjects];
+                                next[idx] = { ...next[idx], remarks: val };
+                                return { ...prev, subjects: next };
+                              });
                             }}
                           />
                         </div>
@@ -7450,10 +8365,9 @@ export const AdminPortal: React.FC = () => {
                     <div className="col-md-5">
                       <select
                         className="edu-select py-1"
-                        value={rcEditModal.newSubjectId}
-                        onChange={(e) =>
-                          setRcEditModal({ ...rcEditModal, newSubjectId: e.target.value })
-                        }
+                        disabled={rcEditSave.isSaving}
+                        value={rcEditSave.draft.newSubjectId}
+                        onChange={(e) => rcEditSave.updateField('newSubjectId', e.target.value)}
                       >
                         <option value="">-- Optional Subject --</option>
                         {rcEditModal.availableSubjects.map((sb: any) => (
@@ -7466,10 +8380,9 @@ export const AdminPortal: React.FC = () => {
                     <div className="col-md-4">
                       <select
                         className="edu-select py-1"
-                        value={rcEditModal.newExamId}
-                        onChange={(e) =>
-                          setRcEditModal({ ...rcEditModal, newExamId: e.target.value })
-                        }
+                        disabled={rcEditSave.isSaving}
+                        value={rcEditSave.draft.newExamId}
+                        onChange={(e) => rcEditSave.updateField('newExamId', e.target.value)}
                       >
                         {rcEditModal.termExams.map((ex: any) => (
                           <option key={ex.id} value={ex.id}>
@@ -7486,10 +8399,9 @@ export const AdminPortal: React.FC = () => {
                         step="0.01"
                         className="edu-input py-1"
                         placeholder="Score %"
-                        value={rcEditModal.newMarks}
-                        onChange={(e) =>
-                          setRcEditModal({ ...rcEditModal, newMarks: e.target.value })
-                        }
+                        disabled={rcEditSave.isSaving}
+                        value={rcEditSave.draft.newMarks}
+                        onChange={(e) => rcEditSave.updateField('newMarks', e.target.value)}
                       />
                     </div>
                   </div>
@@ -7502,10 +8414,9 @@ export const AdminPortal: React.FC = () => {
                 className="edu-input"
                 rows={2}
                 placeholder="Leave blank to use automatic scale-based assessment remark"
-                value={rcEditModal.classTeacherRemark}
-                onChange={(e) =>
-                  setRcEditModal({ ...rcEditModal, classTeacherRemark: e.target.value })
-                }
+                disabled={rcEditSave.isSaving}
+                value={rcEditSave.draft.classTeacherRemark}
+                onChange={(e) => rcEditSave.updateField('classTeacherRemark', e.target.value)}
               />
             </FormField>
 
@@ -7514,20 +8425,37 @@ export const AdminPortal: React.FC = () => {
                 className="edu-input"
                 rows={2}
                 placeholder="Leave blank to use automatic advancement remark"
-                value={rcEditModal.headteacherRemark}
-                onChange={(e) =>
-                  setRcEditModal({ ...rcEditModal, headteacherRemark: e.target.value })
-                }
+                disabled={rcEditSave.isSaving}
+                value={rcEditSave.draft.headteacherRemark}
+                onChange={(e) => rcEditSave.updateField('headteacherRemark', e.target.value)}
               />
             </FormField>
 
-            <div className="d-flex justify-content-end gap-2 mt-3">
-              <Button type="button" variant="outline" onClick={() => setRcEditModal(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" variant="primary" icon="bi-check2-circle" disabled={rcEditSaving}>
-                {rcEditSaving ? 'Saving...' : 'Save Report Card'}
-              </Button>
+            <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-3">
+              <SaveStateIndicator
+                status={rcEditSave.status}
+                error={rcEditSave.error}
+                lastSavedAt={rcEditSave.lastSavedAt}
+              />
+              <div className="d-flex gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={rcEditSave.isSaving}
+                  onClick={handleCloseRcEditModal}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  icon="bi-check2-circle"
+                  disabled={rcEditSave.isSaving || !rcEditSave.isDirty}
+                  aria-busy={rcEditSave.isSaving}
+                >
+                  {rcEditSave.isSaving ? 'Saving...' : 'Save Report Card'}
+                </Button>
+              </div>
             </div>
           </form>
         </Modal>

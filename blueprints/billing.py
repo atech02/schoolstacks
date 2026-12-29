@@ -31,6 +31,7 @@ from utils import (
     calculate_balance,
     generate_unique_reference,
     parse_zmw_amount,
+    plan_feature_required,
     send_notification,
 )
 from services.lipila import LipilaClient, LipilaError, normalize_zambia_phone
@@ -491,9 +492,12 @@ def checkout(plan, cycle):
     db.session.add(sub)
     db.session.commit()
 
-    callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or url_for(
-        "billing.webhook_lipila", _external=True
+    is_prod_lipila = bool(current_app.config.get("IS_PRODUCTION")) or (
+        str(current_app.config.get("LIPILA_ENV") or "").strip().lower() == "production"
     )
+    callback_url = (current_app.config.get("LIPILA_CALLBACK_URL") or "").strip()
+    if not callback_url and not is_prod_lipila:
+        callback_url = url_for("billing.webhook_lipila", _external=True)
     back_url = url_for("billing.payment_status", reference_id=reference_id, _external=True)
     narration = f"EduManage {plan.title()} ({cycle}) - {school.name}"
 
@@ -547,6 +551,7 @@ def checkout(plan, cycle):
 
 @billing.route("/fee-checkout/<int:student_id>/<int:term_id>", methods=["GET", "POST"])
 @login_required
+@plan_feature_required("starter")
 def fee_checkout(student_id, term_id):
     student, school = _authorize_student_fee_access(student_id)
     term = Term.query.filter_by(id=term_id, school_id=school.id).first_or_404()
@@ -602,9 +607,12 @@ def fee_checkout(student_id, term_id):
         db.session.add(payment)
         db.session.commit()
 
-        callback_url = current_app.config.get("LIPILA_CALLBACK_URL") or url_for(
-            "billing.webhook_lipila", _external=True
+        is_prod_lipila = bool(current_app.config.get("IS_PRODUCTION")) or (
+            str(current_app.config.get("LIPILA_ENV") or "").strip().lower() == "production"
         )
+        callback_url = (current_app.config.get("LIPILA_CALLBACK_URL") or "").strip()
+        if not callback_url and not is_prod_lipila:
+            callback_url = url_for("billing.webhook_lipila", _external=True)
         back_url = url_for("billing.payment_status", reference_id=reference_id, _external=True)
 
         try:
