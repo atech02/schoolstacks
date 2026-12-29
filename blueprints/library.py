@@ -32,6 +32,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
 from extensions import csrf, db, limiter
+from utils import sanitize_csv_cell
 from models import (
     ActivityLog,
     LibraryAccessionSequence,
@@ -474,7 +475,7 @@ def _csv_response(filename: str, headers: list[str], rows: list[list]) -> Respon
     writer = csv.writer(buf)
     writer.writerow(headers)
     for row in rows:
-        writer.writerow(["" if v is None else v for v in row])
+        writer.writerow([sanitize_csv_cell(v) for v in row])
     resp = Response(buf.getvalue(), mimetype="text/csv; charset=utf-8")
     resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp

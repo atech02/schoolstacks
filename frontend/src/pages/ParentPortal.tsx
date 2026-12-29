@@ -21,6 +21,7 @@ import {
 import { getDeadlineStatus } from '../utils/deadlines';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
+import { ParentBoardingPanel } from '../components/PortalBoardingView';
 
 const PARENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -92,6 +93,14 @@ export const ParentPortal: React.FC = () => {
       setLoadingNotifs(false);
     }
   }, []);
+
+  const isBoardingEnabled = Boolean(school?.boarding_enabled);
+
+  useEffect(() => {
+    if (!isBoardingEnabled && activeTab === 'boarding') {
+      setActiveTab('dashboard');
+    }
+  }, [isBoardingEnabled, activeTab]);
 
   useEffect(() => {
     loadOverview();
@@ -170,7 +179,24 @@ export const ParentPortal: React.FC = () => {
     );
   });
 
-  const activeNavMeta = PARENT_NAV.find((n) => n.id === activeTab) || PARENT_NAV[0];
+  const parentNavItems: NavItem[] = (
+    isBoardingEnabled
+      ? [
+          ...PARENT_NAV.slice(0, PARENT_NAV.length - 1),
+          {
+            id: 'boarding',
+            label: 'Boarding Accommodation',
+            icon: 'bi-house-door-fill',
+            section: 'CAMPUS',
+          },
+          PARENT_NAV[PARENT_NAV.length - 1],
+        ]
+      : PARENT_NAV
+  ).map((item) =>
+    item.id === 'notifications' && unreadCount > 0 ? { ...item, badge: unreadCount } : item
+  );
+
+  const activeNavMeta = parentNavItems.find((n) => n.id === activeTab) || parentNavItems[0];
 
   return (
     <AppLayout
@@ -180,9 +206,7 @@ export const ParentPortal: React.FC = () => {
           ? `${child.first_name} ${child.last_name} • ${child.class_name} • ${school?.name || child.school_name || 'SchoolStacks'}`
           : 'Family Portal'
       }
-      navItems={PARENT_NAV.map((item) =>
-        item.id === 'notifications' && unreadCount > 0 ? { ...item, badge: unreadCount } : item
-      )}
+      navItems={parentNavItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       actions={
@@ -210,7 +234,11 @@ export const ParentPortal: React.FC = () => {
     >
       <AlertBanner variant="danger" message={error} onDismiss={() => setError(null)} />
 
-      {!child && activeTab !== 'profile' && activeTab !== 'notifications' && activeTab !== 'announcements' ? (
+      {!child &&
+      activeTab !== 'profile' &&
+      activeTab !== 'notifications' &&
+      activeTab !== 'announcements' &&
+      activeTab !== 'boarding' ? (
         <Card title="No Linked Student Found">
           <div className="p-4 text-center">
             <i className="bi bi-people text-muted fs-1 mb-3 d-block" />
@@ -617,6 +645,7 @@ export const ParentPortal: React.FC = () => {
                   <Card title={`Attendance Log — ${child.first_name} ${child.last_name}`}>
                     <DataTable
                       rows={childAttendance}
+                      resetKey={selectedChildId ?? ''}
                       columns={[
                         { header: 'Date', render: (a) => <span className="fw-semibold">{a.date}</span> },
                         {
@@ -697,6 +726,7 @@ export const ParentPortal: React.FC = () => {
             >
               <DataTable
                 rows={childResults}
+                resetKey={selectedChildId ?? ''}
                 columns={[
                   { header: 'Subject', render: (r) => <span className="fw-bold">{r.subject}</span> },
                   { header: 'Exam', render: (r) => r.exam },
@@ -729,6 +759,7 @@ export const ParentPortal: React.FC = () => {
             >
               <DataTable
                 rows={childExams}
+                resetKey={selectedChildId ?? ''}
                 columns={[
                   { header: 'Examination', render: (ex) => <span className="fw-bold">{ex.name}</span> },
                   { header: 'Term', render: (ex) => ex.term_name },
@@ -804,6 +835,7 @@ export const ParentPortal: React.FC = () => {
             >
               <DataTable
                 rows={childAssignments}
+                resetKey={selectedChildId ?? ''}
                 columns={[
                   {
                     header: 'Assignment',
@@ -946,6 +978,7 @@ export const ParentPortal: React.FC = () => {
               ) : (
                 <DataTable
                   rows={filteredNotes}
+                  resetKey={`${selectedChildId ?? ''}|${notesSearch}`}
                   columns={[
                     {
                       header: 'Title & Topic',
@@ -999,6 +1032,7 @@ export const ParentPortal: React.FC = () => {
             >
               <DataTable
                 rows={childMaterials}
+                resetKey={selectedChildId ?? ''}
                 columns={[
                   {
                     header: 'Title & Description',
@@ -1110,6 +1144,7 @@ export const ParentPortal: React.FC = () => {
                 <Card title="Payment History & Receipts">
                   <DataTable
                     rows={childPayments}
+                    resetKey={selectedChildId ?? ''}
                     columns={[
                       { header: 'Term', render: (p) => p.term_name },
                       { header: 'Amount', render: (p) => `K${Number(p.amount_paid || 0).toFixed(2)}` },
@@ -1205,6 +1240,11 @@ export const ParentPortal: React.FC = () => {
               title="Academic Calendar"
               subtitle="School dates, examinations, and assignment deadlines for your linked children (read-only)"
             />
+          )}
+
+          {/* ══ 12c. BOARDING ACCOMMODATION (READ-ONLY) ══ */}
+          {isBoardingEnabled && activeTab === 'boarding' && (
+            <ParentBoardingPanel />
           )}
 
           {/* ══ 13. PROFILE & SETTINGS ══ */}

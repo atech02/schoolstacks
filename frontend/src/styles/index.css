@@ -836,6 +836,10 @@ textarea:focus-visible {
   isolation: isolate;
 }
 
+.shadergradient-hero-stage h1 {
+  color: #FFFFFF;
+}
+
 /* Layer 2 — ShaderGradient WebGL Canvas */
 .shadergradient-mount {
   position: absolute;
@@ -1881,5 +1885,54 @@ textarea:focus-visible {
   }
   .edu-stat-value-modern {
     font-size: 1.55rem;
+  }
+}
+
+/* ── Print Styles (A4 Register & Report Printouts) ── */
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 12mm 10mm;
+  }
+  .edu-sidebar,
+  .edu-topbar,
+  .edu-mobile-drawer,
+  .edu-modal-backdrop,
+  .edu-btn,
+  .no-print,
+  nav,
+  aside,
+  button {
+    display: none !important;
+  }
+  .edu-main,
+  .edu-content,
+  .edu-card {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  .edu-table-wrap {
+    overflow: visible !important;
+    border: none !important;
+  }
+  .edu-table {
+    width: 100% !important;
+    font-size: 8.5pt !important;
+  }
+  .edu-table thead {
+    display: table-header-group;
+  }
+  .edu-table tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+  .edu-table th,
+  .edu-table td {
+    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 }

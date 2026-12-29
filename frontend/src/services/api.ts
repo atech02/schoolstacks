@@ -65,14 +65,37 @@ export class ApiError extends Error {
   subscriptionExpired?: boolean;
   code?: string;
   data?: any;
+  payload?: Record<string, any>;
+  requires_override?: boolean;
+  conflict_class?: string;
 
-  constructor(message: string, status: number, subscriptionExpired = false, code?: string, data?: any) {
+  constructor(
+    message: string,
+    status: number,
+    subscriptionExpired = false,
+    code?: string,
+    data?: any,
+    payload?: Record<string, any>
+  ) {
     super(message);
     this.status = status;
     this.subscriptionExpired = subscriptionExpired;
     this.code = code;
     this.data = data;
+    this.payload = payload;
+    this.requires_override = Boolean(payload?.requires_override);
+    this.conflict_class = payload?.conflict_class;
   }
+}
+
+let _cachedCsrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null) {
+  _cachedCsrfToken = token ? String(token).trim() : null;
+}
+
+export function getCsrfToken(): string | null {
+  return _cachedCsrfToken;
 }
 
 export async function apiFetch<T = any>(
@@ -82,6 +105,16 @@ export async function apiFetch<T = any>(
   const headers = new Headers(options.headers || {});
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+  const method = (options.method || 'GET').toUpperCase();
+  if (
+    _cachedCsrfToken &&
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    method !== 'OPTIONS' &&
+    !headers.has('X-CSRFToken')
+  ) {
+    headers.set('X-CSRFToken', _cachedCsrfToken);
   }
 
   const response = await fetch(path, {
@@ -118,8 +151,13 @@ export async function apiFetch<T = any>(
       response.status,
       Boolean(payload?.subscription_expired),
       payload?.code,
-      payload?.data
+      payload?.data,
+      payload && typeof payload === 'object' ? payload : undefined
     );
+  }
+
+  if (payload && typeof payload === 'object' && typeof payload.csrf_token === 'string') {
+    setCsrfToken(payload.csrf_token);
   }
 
   return payload as T;

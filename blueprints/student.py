@@ -40,6 +40,7 @@ from utils import (
     student_required,
     get_current_school_id,
     calculate_balance,
+    plan_feature_required,
     calculate_grade,
     calculate_overall_performance,
     evaluate_grade,
@@ -223,6 +224,7 @@ def materials():
 # ── Report Card PDF / Printable HTML ───────────────────────────────────────────
 @student.route("/report-card/<int:student_id>/<int:term_id>")
 @login_required
+@plan_feature_required("starter")
 def report_card_pdf(student_id, term_id):
     if current_user.role == "superadmin" and not current_user.school_id:
         s = db.session.get(Student, student_id)
@@ -358,11 +360,16 @@ def report_card_pdf(student_id, term_id):
     safe_adm = secure_filename(s.admission_no or f"student_{s.id}") or f"student_{s.id}"
     safe_term = secure_filename(term.name or f"term_{term.id}") or f"term_{term.id}"
 
+    # Stage 8B WP3: School-managed report-card signatures & official stamp (degrades safely per slot)
+    from services.report_card_assets import load_report_card_render_assets
+    rc_assets = load_report_card_render_assets(school_id)
+
     html = render_template(
         "student/report_card_pdf.html",
         student=s,
         school=school,
         safe_logo_url=safe_logo_url,
+        rc_assets=rc_assets,
         term=term,
         academic_year=academic_year_label,
         report=report,

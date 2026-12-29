@@ -252,6 +252,7 @@ def upload_file(
     allowed_extensions: set[str] | None = None,
     subpath: str | None = None,
     validate_content: bool = False,
+    forced_content_type: str | None = None,
 ) -> dict:
     """
     Validate and upload a Werkzeug FileStorage object to persistent Private Vercel Blob
@@ -276,7 +277,12 @@ def upload_file(
     )
     if validate_content:
         validate_submission_content(raw_bytes, ext)
-    content_type = getattr(file_storage, "mimetype", None) or guessed_ctype or "application/octet-stream"
+    content_type = (
+        forced_content_type
+        or getattr(file_storage, "mimetype", None)
+        or guessed_ctype
+        or "application/octet-stream"
+    )
     pathname = build_object_pathname(school_id, category, original_name, subpath=subpath)
 
     token = _get_blob_token()
@@ -341,7 +347,7 @@ def _put_vercel_blob_private(*, pathname: str, data: bytes, content_type: str, t
     )
 
     try:
-        resp = requests.put(url, data=data, headers=headers, timeout=30)
+        resp = requests.put(url, data=data, headers=headers, timeout=30, allow_redirects=False)
     except requests.RequestException as exc:
         logger.error(
             "storage_op=upload_private filename=%s size=%s content_type=%s status=network_error error=%s",
@@ -353,6 +359,13 @@ def _put_vercel_blob_private(*, pathname: str, data: bytes, content_type: str, t
         raise StorageError("Unable to reach persistent file storage. Please try again.") from exc
 
     vercel_req_id = getattr(resp, "headers", {}).get("x-vercel-id", "") if hasattr(resp, "headers") else ""
+    if 300 <= resp.status_code < 400:
+        logger.error(
+            "storage_op=upload_private filename=%s http_status=%s error_code=redirect_blocked",
+            os.path.basename(pathname),
+            resp.status_code,
+        )
+        raise StorageError("Unexpected redirect from persistent file storage.")
     if resp.status_code not in (200, 201):
         err_code, user_msg = _extract_blob_error_detail(resp)
         logger.error(
@@ -518,11 +531,14 @@ def verify_private_blob(
     headers = _build_api_headers(token, store_id)
 
     try:
-        resp = requests.get(head_url, headers=headers, timeout=20)
+        resp = requests.get(head_url, headers=headers, timeout=20, allow_redirects=False)
     except requests.RequestException as exc:
         logger.error("storage_op=verify_private status=network_error error=%s", type(exc).__name__)
         raise StorageError("Unable to verify uploaded file with persistent storage.") from exc
 
+    if 300 <= resp.status_code < 400:
+        logger.error("storage_op=verify_private http_status=%s error_code=redirect_blocked", resp.status_code)
+        raise StorageError("Unexpected redirect from persistent storage.")
     if resp.status_code == 404:
         raise StorageFileNotFoundError("Uploaded file could not be found in private storage.")
     if resp.status_code != 200:
@@ -552,7 +568,149 @@ def verify_private_blob(
     }
 
 
-def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tuple[io.BytesIO, str]:
+def _default_local_dirs() -> list[str]:
+    dirs = [
+        current_app.config.get("CLASSROOM_NOTES_UPLOAD"),
+        current_app.config.get("UPLOAD_FOLDER"),
+        current_app.config.get("ASSIGNMENT_UPLOAD"),
+        current_app.config.get("SUBMISSION_UPLOAD"),
+        current_app.config.get("AVATAR_UPLOAD"),
+        current_app.config.get("REPORT_CARD_ASSETS_UPLOAD"),
+    ]
+    return [d for d in dirs if d]
+
+
+def _validate_private_blob_destination(blob_url: str) -> tuple[str, str]:
+    """
+    Ensure a remote Blob URL is a valid HTTPS URL pointing to the configured
+    private Vercel Blob store before ever sending BLOB_READ_WRITE_TOKEN.
+    Enforces exact store-ID hostname match and rejects percent-encoded or
+    ambiguous path traversal sequences.
+    Returns (host, raw_path).
+    """
+    import re
+    from urllib.parse import unquote
+
+    if not blob_url or any(ord(ch) < 32 or ch in ("\x7f", "\\") for ch in blob_url):
+        raise ValueError("Invalid stored file reference.")
+
+    parsed = urlparse(blob_url)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError("Private storage references must use HTTPS.")
+    if parsed.username or parsed.password:
+        raise ValueError("Private storage references must not contain credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in storage reference.") from exc
+    if port not in (None, 443):
+        raise ValueError("Private storage references must use standard HTTPS port 443.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Unexpected query or fragment in private storage reference.")
+
+    host = (parsed.hostname or "").lower()
+    suffix = ".private.blob.vercel-storage.com"
+    if not host.endswith(suffix):
+        raise ValueError("Storage reference does not belong to private Vercel Blob storage.")
+
+    prefix_label = host[: -len(suffix)]
+    if not prefix_label or "." in prefix_label or not re.fullmatch(r"[a-z0-9-]+", prefix_label):
+        raise ValueError("Storage reference hostname is malformed or contains unexpected subdomains.")
+
+    token = _get_blob_token()
+    store_id = _parse_store_id(token)
+    if store_id:
+        expected_host = f"{store_id.lower()}{suffix}"
+        if host != expected_host:
+            raise ValueError("Storage reference does not match the configured private Blob store.")
+
+    raw_path = parsed.path or ""
+    if not raw_path or not raw_path.startswith("/"):
+        raise ValueError("Storage reference path is invalid.")
+    # Canonical Vercel Blob paths never require percent-encoding; reject '%' to block
+    # %2f, %5c, %2e, and double-encoding (%25) traversal ambiguity.
+    if "%" in raw_path or "\\" in raw_path or "//" in raw_path:
+        raise ValueError("Storage reference path contains disallowed encoding or separators.")
+    if unquote(raw_path) != raw_path:
+        raise ValueError("Storage reference path is not in canonical form.")
+    segments = raw_path.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        raise ValueError("Storage reference path contains disallowed dot segments.")
+
+    return host, raw_path
+
+
+def validate_school_blob_ref(
+    stored_ref: str | None,
+    school_id: int,
+    category: str,
+    *,
+    expected_subpath: str | None = None,
+    local_dirs: list[str] | None = None,
+) -> str:
+    """
+    Validate that `stored_ref` belongs strictly to `school_id` and `category`
+    (and optional `expected_subpath`) before any authenticated Blob or local
+    download/deletion operation.
+    """
+    from urllib.parse import unquote
+
+    if not stored_ref or not isinstance(stored_ref, str):
+        raise ValueError("Storage reference is missing.")
+    ref = stored_ref.strip()
+    if not ref or any(ord(ch) < 32 or ch in ("\x7f", "\\") for ch in ref):
+        raise ValueError("Storage reference contains invalid characters.")
+
+    safe_cat = secure_filename(category)
+    if not safe_cat:
+        raise ValueError("Invalid storage category.")
+
+    rel_prefix = f"schools/{int(school_id)}/{safe_cat}/"
+    if expected_subpath:
+        clean_parts = [secure_filename(p) for p in expected_subpath.strip("/").split("/") if p.strip()]
+        clean_parts = [p for p in clean_parts if p and p not in (".", "..")]
+        if not clean_parts:
+            raise ValueError("Invalid storage subpath.")
+        rel_prefix = f"{rel_prefix}{'/'.join(clean_parts)}/"
+
+    if is_blob_url(ref):
+        _, raw_path = _validate_private_blob_destination(ref)
+        expected_blob_prefix = f"/{rel_prefix}"
+        if not raw_path.startswith(expected_blob_prefix) or len(raw_path) <= len(expected_blob_prefix):
+            raise ValueError("Storage reference does not match authorized school and category scope.")
+        return ref
+
+    # Local dev / test reference validation
+    if ref.startswith("/") or (len(ref) >= 2 and ref[0].isalpha() and ref[1] == ":"):
+        raise ValueError("Absolute filesystem paths are not permitted as storage references.")
+    if "%" in ref or "//" in ref or unquote(ref) != ref:
+        raise ValueError("Encoded or non-canonical paths are not permitted in storage references.")
+    if any(seg in (".", "..") for seg in ref.split("/")):
+        raise ValueError("Path traversal is not permitted in storage references.")
+    if not ref.startswith(rel_prefix) or len(ref) <= len(rel_prefix):
+        raise ValueError("Local storage reference does not match authorized school and category scope.")
+
+    candidate_dirs = [d for d in (local_dirs or []) if d] or _default_local_dirs()
+    for root in candidate_dirs:
+        root_real = os.path.realpath(root)
+        target_real = os.path.realpath(os.path.join(root_real, ref.replace("/", os.sep)))
+        try:
+            if os.path.commonpath([root_real, target_real]) == root_real and target_real != root_real:
+                return ref
+        except ValueError:
+            continue
+
+    raise ValueError("Local storage reference resolves outside configured upload directories.")
+
+
+def download_file(
+    stored_ref: str,
+    *,
+    local_dirs: list[str] | None = None,
+    school_id: int | None = None,
+    category: str | None = None,
+    expected_subpath: str | None = None,
+) -> tuple[io.BytesIO, str]:
     """
     Fetch file bytes from Private Vercel Blob (using server-side Bearer auth)
     or local storage (for dev/test or legacy local paths).
@@ -562,7 +720,17 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
     if not stored_ref:
         raise StorageFileNotFoundError("No file reference recorded.")
 
+    if school_id is not None and category is not None:
+        stored_ref = validate_school_blob_ref(
+            stored_ref,
+            school_id,
+            category,
+            expected_subpath=expected_subpath,
+            local_dirs=local_dirs,
+        )
+
     if is_blob_url(stored_ref):
+        _validate_private_blob_destination(stored_ref)
         token = _get_blob_token()
         if not token:
             raise StorageConfigurationError(
@@ -571,11 +739,14 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
         store_id = _parse_store_id(token)
         headers = _build_api_headers(token, store_id)
         try:
-            resp = requests.get(stored_ref, headers=headers, timeout=30)
+            resp = requests.get(stored_ref, headers=headers, timeout=30, allow_redirects=False)
         except requests.RequestException as exc:
             logger.error("storage_op=download_private status=network_error error=%s", type(exc).__name__)
             raise StorageError("Unable to retrieve file from persistent storage.") from exc
 
+        if 300 <= resp.status_code < 400:
+            logger.error("storage_op=download_private http_status=%s error_code=redirect_blocked", resp.status_code)
+            raise StorageError("Unexpected redirect from persistent storage.")
         if resp.status_code == 404:
             raise StorageFileNotFoundError("Requested file was not found in persistent storage.")
         if resp.status_code != 200:
@@ -594,14 +765,7 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
     # Local dev / test / legacy filesystem lookup (strictly confined to configured upload roots)
     candidate_dirs = [d for d in (local_dirs or []) if d]
     if not candidate_dirs:
-        candidate_dirs = [
-            current_app.config.get("CLASSROOM_NOTES_UPLOAD"),
-            current_app.config.get("UPLOAD_FOLDER"),
-            current_app.config.get("ASSIGNMENT_UPLOAD"),
-            current_app.config.get("SUBMISSION_UPLOAD"),
-            current_app.config.get("AVATAR_UPLOAD"),
-        ]
-        candidate_dirs = [d for d in candidate_dirs if d]
+        candidate_dirs = _default_local_dirs()
 
     normalized_ref = stored_ref.lstrip("/\\")
     for root in candidate_dirs:
@@ -618,7 +782,14 @@ def download_file(stored_ref: str, *, local_dirs: list[str] | None = None) -> tu
     raise StorageFileNotFoundError("File not found in storage.")
 
 
-def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) -> bool:
+def delete_file(
+    stored_ref: str | None,
+    *,
+    local_dirs: list[str] | None = None,
+    school_id: int | None = None,
+    category: str | None = None,
+    expected_subpath: str | None = None,
+) -> bool:
     """
     Delete a file from Private Vercel Blob (`POST https://vercel.com/api/blob/delete`)
     or local storage. Logs cleanup failures safely for retry without crashing DB transactions.
@@ -626,7 +797,29 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
     if not stored_ref:
         return True
 
+    if school_id is not None and category is not None:
+        try:
+            stored_ref = validate_school_blob_ref(
+                stored_ref,
+                school_id,
+                category,
+                expected_subpath=expected_subpath,
+                local_dirs=local_dirs,
+            )
+        except ValueError:
+            logger.warning(
+                "storage_op=delete_blocked school_id=%s category=%s reason=invalid_or_cross_tenant_ref",
+                school_id,
+                category,
+            )
+            return False
+
     if is_blob_url(stored_ref):
+        try:
+            _validate_private_blob_destination(stored_ref)
+        except ValueError:
+            logger.warning("storage_op=delete_private result=blocked reason=invalid_blob_destination")
+            return False
         token = _get_blob_token()
         if not token:
             logger.warning("storage_op=delete_private result=skipped reason=missing_token")
@@ -636,7 +829,16 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
         url = f"{api_base}/delete"
         headers = _build_api_headers(token, store_id, extra={"Content-Type": "application/json"})
         try:
-            resp = requests.post(url, json={"urls": [stored_ref]}, headers=headers, timeout=20)
+            resp = requests.post(
+                url,
+                json={"urls": [stored_ref]},
+                headers=headers,
+                timeout=20,
+                allow_redirects=False,
+            )
+            if 300 <= resp.status_code < 400:
+                logger.warning("storage_op=delete_private http_status=%s error_code=redirect_blocked", resp.status_code)
+                return False
             if resp.status_code in (200, 204, 404):
                 logger.info("storage_op=delete_private http_status=%s result=ok", resp.status_code)
                 return True
@@ -655,14 +857,7 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
     # Local dev / test delete
     candidate_dirs = [d for d in (local_dirs or []) if d]
     if not candidate_dirs:
-        candidate_dirs = [
-            current_app.config.get("CLASSROOM_NOTES_UPLOAD"),
-            current_app.config.get("UPLOAD_FOLDER"),
-            current_app.config.get("ASSIGNMENT_UPLOAD"),
-            current_app.config.get("SUBMISSION_UPLOAD"),
-            current_app.config.get("AVATAR_UPLOAD"),
-        ]
-        candidate_dirs = [d for d in candidate_dirs if d]
+        candidate_dirs = _default_local_dirs()
 
     normalized_ref = stored_ref.lstrip("/\\")
     for root in candidate_dirs:
@@ -675,7 +870,7 @@ def delete_file(stored_ref: str | None, *, local_dirs: list[str] | None = None) 
                 os.remove(target_abs)
                 return True
             except OSError as exc:
-                logger.warning("storage_op=delete_local error=%s", exc)
+                logger.warning("storage_op=delete_local error=%s", type(exc).__name__)
                 return False
     return True
 

@@ -5,12 +5,13 @@ Verifies fail-closed authentication, constant-time secret comparison,
 malformed header rejection, secret non-exposure, and zero SMS execution
 on every rejected request.
 """
+from datetime import timedelta
 import hmac
 import logging
 import pytest
 from app import create_app
 from extensions import db
-from models import School, SMSSettings
+from models import School, SMSSettings, utc_now
 
 
 @pytest.fixture
@@ -27,6 +28,8 @@ def cron_app(monkeypatch):
             name="Cron Test Academy",
             subdomain="crontest",
             email="admin@crontest.edu",
+            plan="growth",
+            subscription_ends_at=utc_now() + timedelta(days=30),
             is_active=True,
         )
         db.session.add(school)

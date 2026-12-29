@@ -1,17 +1,39 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../services/api';
+import { useSaveState } from '../hooks/useSaveState';
 import { AlertBanner, Badge, Button, Card, ConfirmDialog, FormField, LoadingState, Modal, StatCard } from './ui';
+import { SaveStateIndicator } from './ui/SaveStateIndicator';
 
 interface BoardingAccommodationPanelProps {
   schoolName: string;
   students: Array<{ id: number; admission_no: string; full_name?: string; first_name?: string; last_name?: string; class_name?: string }>;
+  onUnsavedChange?: (dirtyOrSaving: boolean) => void;
 }
 
 type BoardingTab = 'overview' | 'houses' | 'rooms_beds' | 'allocations' | 'history' | 'reports';
 
+export interface BoardingHouseDraft {
+  id: number | null;
+  name: string;
+  code: string;
+  gender_policy: string;
+  warden_name: string;
+  description: string;
+}
+
+export const EMPTY_BOARDING_HOUSE_DRAFT: BoardingHouseDraft = {
+  id: null,
+  name: '',
+  code: '',
+  gender_policy: 'mixed',
+  warden_name: '',
+  description: '',
+};
+
 export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProps> = ({
   schoolName,
   students,
+  onUnsavedChange,
 }) => {
   const [subTab, setSubTab] = useState<BoardingTab>('overview');
   const [loading, setLoading] = useState(true);
@@ -26,15 +48,16 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
   const [reportType, setReportType] = useState<string>('occupancy');
   const [reportData, setReportData] = useState<any>(null);
 
+  // In-flight locks for boarding write mutations
+  const [roomSaving, setRoomSaving] = useState(false);
+  const [bedSaving, setBedSaving] = useState(false);
+  const [bedStatusSavingId, setBedStatusSavingId] = useState<number | null>(null);
+  const [allocSaving, setAllocSaving] = useState(false);
+  const [checkoutSaving, setCheckoutSaving] = useState(false);
+  const [transferSaving, setTransferSaving] = useState(false);
+  const [archiveSaving, setArchiveSaving] = useState(false);
+
   // Forms
-  const [houseForm, setHouseForm] = useState({
-    id: null as number | null,
-    name: '',
-    code: '',
-    gender_policy: 'mixed',
-    warden_name: '',
-    description: '',
-  });
   const [roomForm, setRoomForm] = useState({
     house_id: '',
     room_number: '',
@@ -131,33 +154,75 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
   const availableBeds = beds.filter((b) => b.status === 'available' && !b.is_occupied);
   const activeAllocations = allocations.filter((a) => a.status === 'active');
 
-  const handleSaveHouse = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setMessage(null);
-    try {
-      if (houseForm.id) {
-        await apiFetch(`/api/boarding/houses/${houseForm.id}`, {
+  const houseSave = useSaveState<BoardingHouseDraft>({
+    initialValue: EMPTY_BOARDING_HOUSE_DRAFT,
+    enabled: true,
+    warnOnUnload: true,
+    onSave: async (submitted) => {
+      setError(null);
+      setMessage(null);
+      if (submitted.id) {
+        await apiFetch(`/api/boarding/houses/${submitted.id}`, {
           method: 'PUT',
-          body: JSON.stringify(houseForm),
+          body: JSON.stringify(submitted),
         });
         setMessage('Boarding house updated.');
       } else {
         await apiFetch('/api/boarding/houses', {
           method: 'POST',
-          body: JSON.stringify(houseForm),
+          body: JSON.stringify(submitted),
         });
         setMessage('Boarding house created.');
       }
-      setHouseForm({ id: null, name: '', code: '', gender_policy: 'mixed', warden_name: '', description: '' });
       await loadAll();
-    } catch (err: any) {
-      setError(err?.message || 'Could not save boarding house.');
+      return { ...EMPTY_BOARDING_HOUSE_DRAFT };
+    },
+  });
+
+  const houseForm = houseSave.draft;
+  const setHouseForm = houseSave.setDraft;
+
+  const anyBoardingMutationActive =
+    houseSave.isSaving ||
+    roomSaving ||
+    bedSaving ||
+    bedStatusSavingId !== null ||
+    allocSaving ||
+    checkoutSaving ||
+    transferSaving ||
+    archiveSaving;
+
+  useEffect(() => {
+    onUnsavedChange?.(houseSave.isDirty || anyBoardingMutationActive);
+  }, [onUnsavedChange, houseSave.isDirty, anyBoardingMutationActive]);
+
+  useEffect(() => {
+    return () => {
+      onUnsavedChange?.(false);
+    };
+  }, [onUnsavedChange]);
+
+  const handleSelectSubTab = (nextTab: BoardingTab) => {
+    if (nextTab === subTab) return;
+    if (subTab === 'houses' && (houseSave.isDirty || houseSave.isSaving)) {
+      if (houseSave.isSaving) return;
+      const leave = window.confirm(
+        'You have unsaved Boarding House changes. Switch tab and discard your unsaved changes?'
+      );
+      if (!leave) return;
+      houseSave.syncFromServer({ ...EMPTY_BOARDING_HOUSE_DRAFT }, { force: true });
     }
+    setSubTab(nextTab);
+  };
+
+  const handleSaveHouse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await houseSave.save();
   };
 
   const handleConfirmArchive = async () => {
-    if (!archiveConfirm.id) return;
+    if (archiveSaving || !archiveConfirm.id) return;
+    setArchiveSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -172,11 +237,15 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
     } catch (err: any) {
       setError(err?.message || `Could not archive ${archiveConfirm.kind}.`);
       setArchiveConfirm({ open: false, kind: 'house', id: null, label: '' });
+    } finally {
+      setArchiveSaving(false);
     }
   };
 
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (roomSaving) return;
+    setRoomSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -195,11 +264,15 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not create room.');
+    } finally {
+      setRoomSaving(false);
     }
   };
 
   const handleCreateBeds = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (bedSaving) return;
+    setBedSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -213,10 +286,14 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not create beds.');
+    } finally {
+      setBedSaving(false);
     }
   };
 
   const handleBedStatusChange = async (bedId: number, status: string) => {
+    if (bedStatusSavingId !== null) return;
+    setBedStatusSavingId(bedId);
     setError(null);
     setMessage(null);
     try {
@@ -225,11 +302,15 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not update bed status.');
+    } finally {
+      setBedStatusSavingId(null);
     }
   };
 
   const handleAllocate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (allocSaving) return;
+    setAllocSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -247,12 +328,15 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not allocate student.');
+    } finally {
+      setAllocSaving(false);
     }
   };
 
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!checkoutModal.allocation) return;
+    if (checkoutSaving || !checkoutModal.allocation) return;
+    setCheckoutSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -265,12 +349,15 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not check out student.');
+    } finally {
+      setCheckoutSaving(false);
     }
   };
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!transferModal.allocation) return;
+    if (transferSaving || !transferModal.allocation) return;
+    setTransferSaving(true);
     setError(null);
     setMessage(null);
     try {
@@ -287,6 +374,8 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
       await loadAll();
     } catch (err: any) {
       setError(err?.message || 'Could not transfer student.');
+    } finally {
+      setTransferSaving(false);
     }
   };
 
@@ -361,7 +450,7 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
               background: subTab === t.id ? '#002583' : undefined,
               borderColor: subTab === t.id ? '#002583' : undefined,
             }}
-            onClick={() => setSubTab(t.id)}
+            onClick={() => handleSelectSubTab(t.id)}
           >
             <i className={`bi ${t.icon} me-1`} />
             {t.label}
@@ -415,29 +504,54 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
           <div className="col-12 col-lg-4">
             <Card title={houseForm.id ? 'Edit Boarding House' : 'Add Boarding House'}>
               <form onSubmit={handleSaveHouse} className="d-flex flex-column gap-2">
+                <SaveStateIndicator
+                  status={houseSave.status}
+                  error={houseSave.error}
+                  lastSavedAt={houseSave.lastSavedAt}
+                />
                 <FormField label="House / Hostel Name">
-                  <input className="edu-input" required value={houseForm.name} onChange={(e) => setHouseForm({ ...houseForm, name: e.target.value })} placeholder="e.g. Zambezi Boys Hostel" />
+                  <input className="edu-input" required disabled={houseSave.isSaving} value={houseForm.name} onChange={(e) => setHouseForm({ ...houseForm, name: e.target.value })} placeholder="e.g. Zambezi Boys Hostel" />
                 </FormField>
                 <FormField label="House Code">
-                  <input className="edu-input" required value={houseForm.code} onChange={(e) => setHouseForm({ ...houseForm, code: e.target.value.toUpperCase() })} placeholder="e.g. ZAM-B" />
+                  <input className="edu-input" required disabled={houseSave.isSaving} value={houseForm.code} onChange={(e) => setHouseForm({ ...houseForm, code: e.target.value.toUpperCase() })} placeholder="e.g. ZAM-B" />
                 </FormField>
                 <FormField label="Gender Policy">
-                  <select className="edu-select" value={houseForm.gender_policy} onChange={(e) => setHouseForm({ ...houseForm, gender_policy: e.target.value })}>
+                  <select className="edu-select" disabled={houseSave.isSaving} value={houseForm.gender_policy} onChange={(e) => setHouseForm({ ...houseForm, gender_policy: e.target.value })}>
                     <option value="boys">Boys</option>
                     <option value="girls">Girls</option>
                     <option value="mixed">Mixed</option>
                   </select>
                 </FormField>
                 <FormField label="Warden / Matron Name">
-                  <input className="edu-input" value={houseForm.warden_name} onChange={(e) => setHouseForm({ ...houseForm, warden_name: e.target.value })} placeholder="Optional" />
+                  <input className="edu-input" disabled={houseSave.isSaving} value={houseForm.warden_name} onChange={(e) => setHouseForm({ ...houseForm, warden_name: e.target.value })} placeholder="Optional" />
                 </FormField>
                 <FormField label="Description">
-                  <textarea className="edu-input" rows={2} value={houseForm.description} onChange={(e) => setHouseForm({ ...houseForm, description: e.target.value })} />
+                  <textarea className="edu-input" rows={2} disabled={houseSave.isSaving} value={houseForm.description} onChange={(e) => setHouseForm({ ...houseForm, description: e.target.value })} />
                 </FormField>
                 <div className="d-flex gap-2 mt-1">
-                  <Button type="submit" variant="primary">{houseForm.id ? 'Update House' : 'Create House'}</Button>
-                  {houseForm.id && (
-                    <Button type="button" variant="outline" onClick={() => setHouseForm({ id: null, name: '', code: '', gender_policy: 'mixed', warden_name: '', description: '' })}>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={houseSave.isSaving || !houseSave.isDirty}
+                    aria-busy={houseSave.isSaving}
+                  >
+                    {houseSave.isSaving ? 'Saving...' : houseForm.id ? 'Update House' : 'Create House'}
+                  </Button>
+                  {(houseForm.id || houseSave.isDirty) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={houseSave.isSaving}
+                      onClick={() => {
+                        if (houseSave.isDirty) {
+                          const discard = window.confirm(
+                            'Discard your unsaved Boarding House changes?'
+                          );
+                          if (!discard) return;
+                        }
+                        houseSave.syncFromServer({ ...EMPTY_BOARDING_HOUSE_DRAFT }, { force: true });
+                      }}
+                    >
                       Cancel
                     </Button>
                   )}
@@ -468,10 +582,36 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
                         <td>{h.room_count} rm / {h.bed_count} beds</td>
                         <td>{h.occupied_count} / {h.bed_count}</td>
                         <td className="d-flex gap-1">
-                          <Button size="sm" variant="outline" onClick={() => setHouseForm({ id: h.id, name: h.name, code: h.code, gender_policy: h.gender_policy, warden_name: h.warden_name || '', description: h.description || '' })}>Edit</Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={houseSave.isSaving || archiveSaving}
+                            onClick={() => {
+                              if (houseSave.isDirty) {
+                                const discard = window.confirm(
+                                  'You have unsaved Boarding House changes. Edit another house and discard your unsaved changes?'
+                                );
+                                if (!discard) return;
+                              }
+                              houseSave.syncFromServer(
+                                {
+                                  id: h.id,
+                                  name: h.name,
+                                  code: h.code,
+                                  gender_policy: h.gender_policy,
+                                  warden_name: h.warden_name || '',
+                                  description: h.description || '',
+                                },
+                                { force: true }
+                              );
+                            }}
+                          >
+                            Edit
+                          </Button>
                           <Button
                             size="sm"
                             variant="danger"
+                            disabled={archiveSaving}
                             onClick={() =>
                               setArchiveConfirm({
                                 open: true,
@@ -522,7 +662,11 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
                     <input className="edu-input" value={roomForm.floor} onChange={(e) => setRoomForm({ ...roomForm, floor: e.target.value })} placeholder="e.g. Ground Floor" />
                   </FormField>
                 </div>
-                <div className="col-12"><Button type="submit" variant="primary">Create Room</Button></div>
+                <div className="col-12">
+                  <Button type="submit" variant="primary" disabled={roomSaving} aria-busy={roomSaving}>
+                    {roomSaving ? 'Creating Room...' : 'Create Room'}
+                  </Button>
+                </div>
               </form>
             </Card>
 
@@ -558,7 +702,11 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
                     <FormField label="Bed Code"><input className="edu-input" required value={bedForm.bed_code} onChange={(e) => setBedForm({ ...bedForm, bed_code: e.target.value })} placeholder="e.g. B01" /></FormField>
                   </div>
                 )}
-                <div className="col-12"><Button type="submit" variant="accent">Add Bed(s)</Button></div>
+                <div className="col-12">
+                  <Button type="submit" variant="accent" disabled={bedSaving} aria-busy={bedSaving}>
+                    {bedSaving ? 'Adding Beds...' : 'Add Bed(s)'}
+                  </Button>
+                </div>
               </form>
             </Card>
           </div>
@@ -630,6 +778,7 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
                           {!b.is_occupied && (
                             <select
                               className="form-select form-select-sm"
+                              disabled={bedStatusSavingId === b.id}
                               value={b.status}
                               onChange={(e) => handleBedStatusChange(b.id, e.target.value)}
                             >
@@ -680,7 +829,9 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
                 <FormField label="Notes">
                   <input className="edu-input" value={allocForm.notes} onChange={(e) => setAllocForm({ ...allocForm, notes: e.target.value })} placeholder="Optional notes" />
                 </FormField>
-                <Button type="submit" variant="primary">Allocate Bed</Button>
+                <Button type="submit" variant="primary" disabled={allocSaving} aria-busy={allocSaving}>
+                  {allocSaving ? 'Allocating...' : 'Allocate Bed'}
+                </Button>
               </form>
             </Card>
           </div>
@@ -838,28 +989,42 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
         </Card>
       )}
 
-      <Modal open={checkoutModal.open} title="Check Out Student" onClose={() => setCheckoutModal({ ...checkoutModal, open: false })}>
+      <Modal
+        open={checkoutModal.open}
+        title="Check Out Student"
+        onClose={() => {
+          if (!checkoutSaving) setCheckoutModal({ ...checkoutModal, open: false });
+        }}
+      >
         <form onSubmit={handleCheckout} className="d-flex flex-column gap-2">
           <p className="small text-muted mb-1">
             Checking out <strong>{checkoutModal.allocation?.student_name}</strong> from {checkoutModal.allocation?.house_name} / Rm {checkoutModal.allocation?.room_number} / Bed {checkoutModal.allocation?.bed_code}.
           </p>
           <FormField label="Check-Out Date">
-            <input className="edu-input" type="date" required value={checkoutModal.check_out_date} onChange={(e) => setCheckoutModal({ ...checkoutModal, check_out_date: e.target.value })} />
+            <input className="edu-input" type="date" required disabled={checkoutSaving} value={checkoutModal.check_out_date} onChange={(e) => setCheckoutModal({ ...checkoutModal, check_out_date: e.target.value })} />
           </FormField>
           <FormField label="Notes">
-            <input className="edu-input" value={checkoutModal.notes} onChange={(e) => setCheckoutModal({ ...checkoutModal, notes: e.target.value })} />
+            <input className="edu-input" disabled={checkoutSaving} value={checkoutModal.notes} onChange={(e) => setCheckoutModal({ ...checkoutModal, notes: e.target.value })} />
           </FormField>
-          <Button type="submit" variant="danger">Confirm Check-Out</Button>
+          <Button type="submit" variant="danger" disabled={checkoutSaving} aria-busy={checkoutSaving}>
+            {checkoutSaving ? 'Checking Out...' : 'Confirm Check-Out'}
+          </Button>
         </form>
       </Modal>
 
-      <Modal open={transferModal.open} title="Transfer Student to New Bed" onClose={() => setTransferModal({ ...transferModal, open: false })}>
+      <Modal
+        open={transferModal.open}
+        title="Transfer Student to New Bed"
+        onClose={() => {
+          if (!transferSaving) setTransferModal({ ...transferModal, open: false });
+        }}
+      >
         <form onSubmit={handleTransfer} className="d-flex flex-column gap-2">
           <p className="small text-muted mb-1">
             Transferring <strong>{transferModal.allocation?.student_name}</strong> from {transferModal.allocation?.house_name} / Rm {transferModal.allocation?.room_number} / Bed {transferModal.allocation?.bed_code}.
           </p>
           <FormField label="Target Available Bed">
-            <select className="edu-select" required value={transferModal.target_bed_id} onChange={(e) => setTransferModal({ ...transferModal, target_bed_id: e.target.value })}>
+            <select className="edu-select" required disabled={transferSaving} value={transferModal.target_bed_id} onChange={(e) => setTransferModal({ ...transferModal, target_bed_id: e.target.value })}>
               <option value="">Select vacant bed...</option>
               {availableBeds.map((b) => (
                 <option key={b.id} value={b.id}>{b.house_name} &bull; Rm {b.room_number} &bull; Bed {b.bed_code}</option>
@@ -867,12 +1032,14 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
             </select>
           </FormField>
           <FormField label="Transfer Date">
-            <input className="edu-input" type="date" required value={transferModal.transfer_date} onChange={(e) => setTransferModal({ ...transferModal, transfer_date: e.target.value })} />
+            <input className="edu-input" type="date" required disabled={transferSaving} value={transferModal.transfer_date} onChange={(e) => setTransferModal({ ...transferModal, transfer_date: e.target.value })} />
           </FormField>
           <FormField label="Transfer Reason / Notes">
-            <input className="edu-input" value={transferModal.notes} onChange={(e) => setTransferModal({ ...transferModal, notes: e.target.value })} />
+            <input className="edu-input" disabled={transferSaving} value={transferModal.notes} onChange={(e) => setTransferModal({ ...transferModal, notes: e.target.value })} />
           </FormField>
-          <Button type="submit" variant="primary">Confirm Atomic Transfer</Button>
+          <Button type="submit" variant="primary" disabled={transferSaving} aria-busy={transferSaving}>
+            {transferSaving ? 'Transferring...' : 'Confirm Atomic Transfer'}
+          </Button>
         </form>
       </Modal>
 
@@ -882,8 +1049,9 @@ export const BoardingAccommodationPanel: React.FC<BoardingAccommodationPanelProp
         message={`Are you sure you want to archive "${archiveConfirm.label}"? It will no longer be available for new allocations, while all historical boarding records remain preserved. Archiving is blocked if any active student allocations exist.`}
         confirmLabel="Confirm Archive"
         confirmVariant="danger"
+        loading={archiveSaving}
         onConfirm={handleConfirmArchive}
-        onClose={() => setArchiveConfirm({ open: false, kind: 'house', id: null, label: '' })}
+        onClose={() => setArchiveConfirm((prev) => (archiveSaving ? prev : { open: false, kind: 'house', id: null, label: '' }))}
       />
     </div>
   );

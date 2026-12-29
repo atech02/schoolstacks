@@ -27,7 +27,115 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'schools', label: 'Tenant Schools', icon: 'bi-buildings', section: 'MANAGEMENT' },
   { id: 'subscriptions', label: 'SaaS Subscriptions', icon: 'bi-credit-card-2-front', section: 'BILLING & PLANS' },
   { id: 'activity', label: 'Audit & Activity Monitor', icon: 'bi-activity', section: 'SYSTEM AUDIT' },
+  { id: 'readiness', label: 'Production Readiness', icon: 'bi-shield-check', section: 'SYSTEM AUDIT' },
+  { id: 'reconciliation', label: 'Reconciliation Queue', icon: 'bi-check2-square', section: 'SYSTEM AUDIT' },
 ];
+
+interface ReconciliationSmsItem {
+  id: number;
+  school_id: number;
+  school_name: string;
+  usage_id: number;
+  sms_message_id: number | null;
+  reserved_credits: number;
+  settled_credits: number;
+  status: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+interface ReconciliationEmailItem {
+  id: number;
+  school_id: number;
+  school_name: string;
+  warning_id: number;
+  warning_type: string | null;
+  recipient_masked: string;
+  delivery_status: string;
+  attempt_count: number;
+  claimed_at: string | null;
+  sent_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+interface ReconciliationListPayload<T> {
+  items: T[];
+  pagination: { page: number; per_page: number; total: number; pages: number };
+  supported_actions: Record<string, Record<string, string>>;
+}
+
+type ReadinessStatus = 'ready' | 'warning' | 'not_configured' | 'error';
+
+interface ReadinessCategory {
+  id: string;
+  name: string;
+  status: ReadinessStatus;
+  explanation: string;
+  remediation: string;
+  details: Record<string, unknown>;
+  evaluated_at: string;
+}
+
+interface ReadinessPayload {
+  overall_status: ReadinessStatus;
+  environment: string;
+  evaluated_at: string;
+  summary: {
+    ready: number;
+    warning: number;
+    not_configured: number;
+    error: number;
+    total: number;
+  };
+  categories: ReadinessCategory[];
+}
+
+function readinessBadgeVariant(status: ReadinessStatus): 'success' | 'mustard' | 'danger' | 'neutral' {
+  switch (status) {
+    case 'ready':
+      return 'success';
+    case 'warning':
+      return 'mustard';
+    case 'error':
+      return 'danger';
+    case 'not_configured':
+    default:
+      return 'neutral';
+  }
+}
+
+function readinessStatusLabel(status: ReadinessStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'Ready';
+    case 'warning':
+      return 'Warning';
+    case 'not_configured':
+      return 'Not Configured';
+    case 'error':
+      return 'Error';
+    default:
+      return 'Unknown';
+  }
+}
+
+function readinessCategoryIcon(id: string): string {
+  switch (id) {
+    case 'lipila':
+      return 'bi-credit-card-2-front';
+    case 'spindle_sms':
+      return 'bi-chat-dots';
+    case 'vercel_blob':
+      return 'bi-cloud-check';
+    case 'scheduler_cron':
+      return 'bi-clock-history';
+    case 'app_config':
+      return 'bi-sliders';
+    default:
+      return 'bi-shield-check';
+  }
+}
 
 const ACTIVITY_CATEGORIES = [
   { value: 'all', label: 'All Categories' },
@@ -151,6 +259,10 @@ export const SuperadminPortal: React.FC = () => {
     ? 'activity'
     : pathParts[0] === 'subscriptions'
     ? 'subscriptions'
+    : pathParts[0] === 'readiness'
+    ? 'readiness'
+    : pathParts[0] === 'reconciliation'
+    ? 'reconciliation'
     : 'overview';
 
   const handleSelectTab = (tabId: string) => {
@@ -195,6 +307,27 @@ export const SuperadminPortal: React.FC = () => {
     q: '',
     page: 1,
   });
+
+  // Production Readiness Diagnostics state (WP-8C-1 — manual refresh only, no polling)
+  const [readinessData, setReadinessData] = useState<ReadinessPayload | null>(null);
+  const [loadingReadiness, setLoadingReadiness] = useState<boolean>(false);
+  const [readinessError, setReadinessError] = useState<string | null>(null);
+
+  // Reconciliation Queue state (WP-8C-2 — manual refresh only, no polling, explicit confirmation)
+  const [smsReconData, setSmsReconData] = useState<ReconciliationListPayload<ReconciliationSmsItem> | null>(null);
+  const [emailReconData, setEmailReconData] = useState<ReconciliationListPayload<ReconciliationEmailItem> | null>(null);
+  const [loadingRecon, setLoadingRecon] = useState<boolean>(false);
+  const [reconError, setReconError] = useState<string | null>(null);
+  const [reconMessage, setReconMessage] = useState<string | null>(null);
+  const [reconTarget, setReconTarget] = useState<
+    | { kind: 'sms'; item: ReconciliationSmsItem }
+    | { kind: 'email'; item: ReconciliationEmailItem }
+    | null
+  >(null);
+  const [reconAction, setReconAction] = useState<string>('');
+  const [reconReasonCode, setReconReasonCode] = useState<string>('');
+  const [reconNote, setReconNote] = useState<string>('');
+  const [submittingRecon, setSubmittingRecon] = useState<boolean>(false);
 
   // Confirmation Modals for Sensitive Superadmin Actions
   const [statusModalSchool, setStatusModalSchool] = useState<any | null>(null);
@@ -268,6 +401,19 @@ export const SuperadminPortal: React.FC = () => {
     [activityFilter]
   );
 
+  const loadReadiness = useCallback(async () => {
+    setLoadingReadiness(true);
+    setReadinessError(null);
+    try {
+      const res: ReadinessPayload = await apiFetch('/api/superadmin/readiness');
+      setReadinessData(res);
+    } catch {
+      setReadinessError('Unable to load production readiness diagnostics. Please try again.');
+    } finally {
+      setLoadingReadiness(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
@@ -283,6 +429,99 @@ export const SuperadminPortal: React.FC = () => {
       loadPlatformActivity(activityFilter);
     }
   }, [activeNavTab, activityFilter, loadPlatformActivity]);
+
+  const loadReconciliationQueues = useCallback(async () => {
+    setLoadingRecon(true);
+    setReconError(null);
+    try {
+      const [smsRes, emailRes] = await Promise.all([
+        apiFetch('/api/superadmin/reconciliation/sms-reservations?per_page=25'),
+        apiFetch('/api/superadmin/reconciliation/email-dispatches?per_page=25'),
+      ]);
+      setSmsReconData(smsRes);
+      setEmailReconData(emailRes);
+    } catch {
+      setReconError('Unable to load reconciliation queues. Please try again.');
+    } finally {
+      setLoadingRecon(false);
+    }
+  }, []);
+
+  const openReconModal = (
+    target: { kind: 'sms'; item: ReconciliationSmsItem } | { kind: 'email'; item: ReconciliationEmailItem }
+  ) => {
+    const actionsMap =
+      target.kind === 'sms'
+        ? smsReconData?.supported_actions || {}
+        : emailReconData?.supported_actions || {};
+    const firstAction = Object.keys(actionsMap)[0] || '';
+    const firstReason = firstAction ? Object.keys(actionsMap[firstAction] || {})[0] || '' : '';
+    setReconTarget(target);
+    setReconAction(firstAction);
+    setReconReasonCode(firstReason);
+    setReconNote('');
+    setReconError(null);
+  };
+
+  const handleReconActionChange = (nextAction: string) => {
+    setReconAction(nextAction);
+    const actionsMap =
+      reconTarget?.kind === 'sms'
+        ? smsReconData?.supported_actions || {}
+        : emailReconData?.supported_actions || {};
+    const firstReason = Object.keys(actionsMap[nextAction] || {})[0] || '';
+    setReconReasonCode(firstReason);
+  };
+
+  const handleSubmitReconciliation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reconTarget || submittingRecon) return;
+    if (!reconAction || !reconReasonCode) {
+      setReconError('Please select a supported reconciliation action and reason code.');
+      return;
+    }
+
+    setSubmittingRecon(true);
+    setReconError(null);
+    setReconMessage(null);
+    try {
+      const endpoint =
+        reconTarget.kind === 'sms'
+          ? `/api/superadmin/reconciliation/sms-reservations/${reconTarget.item.id}`
+          : `/api/superadmin/reconciliation/email-dispatches/${reconTarget.item.id}`;
+      const res = await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({
+          school_id: reconTarget.item.school_id,
+          action: reconAction,
+          reason_code: reconReasonCode,
+          note: reconNote.trim() || undefined,
+        }),
+      });
+      setReconMessage(
+        `Reconciled ${reconTarget.kind === 'sms' ? 'SMS reservation' : 'email dispatch'} #${reconTarget.item.id} (${res.previous_state} -> ${res.resulting_state}).`
+      );
+      setReconTarget(null);
+      setReconNote('');
+      await loadReconciliationQueues();
+    } catch (err: any) {
+      setReconError(err?.message || 'Reconciliation request could not be completed.');
+    } finally {
+      setSubmittingRecon(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeNavTab === 'readiness') {
+      loadReadiness();
+    }
+  }, [activeNavTab, loadReadiness]);
+
+  useEffect(() => {
+    if (activeNavTab === 'reconciliation') {
+      loadReconciliationQueues();
+    }
+  }, [activeNavTab, loadReconciliationQueues]);
 
   const handleConfirmStatusChange = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -479,6 +718,7 @@ export const SuperadminPortal: React.FC = () => {
     >
       <DataTable
         rows={filteredSchools}
+        resetKey={`${schoolStatusFilter}|${schoolPlanFilter}`}
         searchKeys={['name', 'subdomain', 'email', 'plan', 'status_label']}
         searchPlaceholder="Search schools by name, subdomain slug, admin email, or plan..."
         columns={[
@@ -1714,6 +1954,289 @@ export const SuperadminPortal: React.FC = () => {
         </div>
       )}
 
+      {/* ── PRODUCTION READINESS DIAGNOSTICS TAB (WP-8C-1) ── */}
+      {!schoolDetailId && activeNavTab === 'readiness' && (
+        <div className="d-flex flex-column gap-4">
+          <Card
+            title="Production Readiness Diagnostics"
+            subtitle="Read-only configuration and operational safety checks across core platform integrations (no secrets exposed, no live provider probes)"
+            actions={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={loadReadiness}
+                disabled={loadingReadiness}
+              >
+                <i className={`bi ${loadingReadiness ? 'bi-hourglass-split' : 'bi-arrow-clockwise'} me-1`} />
+                {loadingReadiness ? 'Refreshing...' : 'Refresh Diagnostics'}
+              </Button>
+            }
+          >
+            {readinessError && (
+              <div className="mb-3">
+                <AlertBanner
+                  variant="danger"
+                  message={readinessError}
+                  onDismiss={() => setReadinessError(null)}
+                />
+              </div>
+            )}
+
+            {loadingReadiness && !readinessData ? (
+              <LoadingState message="Evaluating read-only configuration diagnostics..." />
+            ) : !readinessData || !Array.isArray(readinessData.categories) || readinessData.categories.length === 0 ? (
+              <EmptyState
+                icon="bi-shield-check"
+                title="No Diagnostic Data Available"
+                description="Click Refresh Diagnostics to evaluate current platform configuration readiness."
+                action={
+                  <Button size="sm" variant="primary" onClick={loadReadiness}>
+                    Run Diagnostics
+                  </Button>
+                }
+              />
+            ) : (
+              <>
+                <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 pb-3 mb-3 border-bottom">
+                  <div className="d-flex flex-wrap align-items-center gap-2">
+                    <span className="small text-muted fw-semibold">Overall Status:</span>
+                    <Badge variant={readinessBadgeVariant(readinessData.overall_status)}>
+                      {readinessStatusLabel(readinessData.overall_status)}
+                    </Badge>
+                    <span className="small text-muted ms-2">
+                      Environment:{' '}
+                      <strong className="text-uppercase">{readinessData.environment || 'unknown'}</strong>
+                    </span>
+                  </div>
+                  <span className="small text-muted">
+                    Evaluated: {formatDateTime(readinessData.evaluated_at)}
+                  </span>
+                </div>
+
+                <div className="row g-3 mb-4">
+                  <div className="col-6 col-md-3">
+                    <StatCard
+                      label="Ready"
+                      value={readinessData.summary?.ready ?? 0}
+                      icon="bi-check-circle"
+                      variant="blue"
+                    />
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <StatCard
+                      label="Warnings"
+                      value={readinessData.summary?.warning ?? 0}
+                      icon="bi-exclamation-triangle"
+                      variant="mustard"
+                    />
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <StatCard
+                      label="Not Configured"
+                      value={readinessData.summary?.not_configured ?? 0}
+                      icon="bi-dash-circle"
+                      variant="default"
+                    />
+                  </div>
+                  <div className="col-6 col-md-3">
+                    <StatCard
+                      label="Errors"
+                      value={readinessData.summary?.error ?? 0}
+                      icon="bi-x-octagon"
+                      variant="mustard"
+                    />
+                  </div>
+                </div>
+
+                <div className="row g-3">
+                  {readinessData.categories.map((cat) => (
+                    <div key={cat.id} className="col-12 col-lg-6">
+                      <div
+                        className="p-3 rounded-3 h-100 d-flex flex-column justify-content-between"
+                        style={{
+                          background: '#FFFFFF',
+                          border: '1px solid #E2E8F0',
+                        }}
+                      >
+                        <div>
+                          <div className="d-flex align-items-start justify-content-between gap-2 mb-2">
+                            <div className="d-flex align-items-center gap-2">
+                              <i
+                                className={`bi ${readinessCategoryIcon(cat.id)}`}
+                                style={{ color: 'var(--color-strong-blue)', fontSize: '1.1rem' }}
+                              />
+                              <h6 className="mb-0 fw-semibold" style={{ color: 'var(--color-strong-blue)' }}>
+                                {cat.name}
+                              </h6>
+                            </div>
+                            <Badge variant={readinessBadgeVariant(cat.status)}>
+                              {readinessStatusLabel(cat.status)}
+                            </Badge>
+                          </div>
+                          <p className="small text-dark mb-2">{cat.explanation}</p>
+                        </div>
+
+                        <div
+                          className="p-2 rounded-2 small mt-2"
+                          style={{ background: '#F8FAFC', color: '#475569' }}
+                        >
+                          <strong>Guidance:</strong> {cat.remediation}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* ── RECONCILIATION QUEUE TAB (WP-8C-2) ── */}
+      {!schoolDetailId && activeNavTab === 'reconciliation' && (
+        <div className="d-flex flex-column gap-4">
+          {reconMessage && (
+            <AlertBanner
+              variant="success"
+              message={reconMessage}
+              onDismiss={() => setReconMessage(null)}
+            />
+          )}
+          {reconError && (
+            <AlertBanner
+              variant="danger"
+              message={reconError}
+              onDismiss={() => setReconError(null)}
+            />
+          )}
+
+          <Card
+            title="Uncertain SMS Credit Reservations"
+            subtitle="Explicit, auditable settlement or release of timed-out SMS reservations (never sends SMS)"
+            actions={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={loadReconciliationQueues}
+                disabled={loadingRecon}
+              >
+                <i className={`bi ${loadingRecon ? 'bi-hourglass-split' : 'bi-arrow-clockwise'} me-1`} />
+                {loadingRecon ? 'Refreshing...' : 'Refresh Queue'}
+              </Button>
+            }
+          >
+            {loadingRecon && !smsReconData ? (
+              <LoadingState message="Loading uncertain SMS reservations..." />
+            ) : !smsReconData || smsReconData.items.length === 0 ? (
+              <EmptyState
+                icon="bi-check2-circle"
+                title="No Uncertain SMS Reservations"
+                description="All SMS credit reservations are currently settled, released, or awaiting normal provider completion."
+              />
+            ) : (
+              <div className="table-responsive">
+                <table className="table table-sm align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>School</th>
+                      <th>Reserved Credits</th>
+                      <th>State</th>
+                      <th>Updated</th>
+                      <th className="text-end">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {smsReconData.items.map((item) => (
+                      <tr key={`${item.school_id}-${item.id}`}>
+                        <td>#{item.id}</td>
+                        <td>
+                          {item.school_name}{' '}
+                          <span className="text-muted small">(ID {item.school_id})</span>
+                        </td>
+                        <td>{Number(item.reserved_credits).toFixed(2)}</td>
+                        <td>
+                          <Badge variant="mustard">{item.status}</Badge>
+                        </td>
+                        <td className="small text-muted">{formatDateTime(item.updated_at)}</td>
+                        <td className="text-end">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openReconModal({ kind: 'sms', item })}
+                          >
+                            Reconcile
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+          <Card
+            title="Uncertain Expiry-Warning Email Dispatches"
+            subtitle="Manual state reconciliation after SMTP verification (never resends email; admin-only recipients)"
+          >
+            {loadingRecon && !emailReconData ? (
+              <LoadingState message="Loading uncertain email dispatches..." />
+            ) : !emailReconData || emailReconData.items.length === 0 ? (
+              <EmptyState
+                icon="bi-envelope-check"
+                title="No Uncertain Email Dispatches"
+                description="No subscription-expiry warning email dispatches currently require manual reconciliation."
+              />
+            ) : (
+              <div className="table-responsive">
+                <table className="table table-sm align-middle mb-0">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>School</th>
+                      <th>Warning Type</th>
+                      <th>Admin Recipient</th>
+                      <th>Attempts</th>
+                      <th>State</th>
+                      <th>Updated</th>
+                      <th className="text-end">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {emailReconData.items.map((item) => (
+                      <tr key={`${item.school_id}-${item.id}`}>
+                        <td>#{item.id}</td>
+                        <td>
+                          {item.school_name}{' '}
+                          <span className="text-muted small">(ID {item.school_id})</span>
+                        </td>
+                        <td className="small">{item.warning_type || '—'}</td>
+                        <td className="small">{item.recipient_masked}</td>
+                        <td>{item.attempt_count}</td>
+                        <td>
+                          <Badge variant="mustard">{item.delivery_status}</Badge>
+                        </td>
+                        <td className="small text-muted">{formatDateTime(item.updated_at)}</td>
+                        <td className="text-end">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openReconModal({ kind: 'email', item })}
+                          >
+                            Reconcile
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
       {/* ── MODAL 1: CONFIRM SCHOOL SUSPENSION / REACTIVATION ── */}
       <Modal
         open={Boolean(statusModalSchool)}
@@ -1834,6 +2357,105 @@ export const SuperadminPortal: React.FC = () => {
             </div>
           </form>
         )}
+      </Modal>
+
+      {/* ── MODAL 3: CONFIRM RECONCILIATION ACTION (WP-8C-2) ── */}
+      <Modal
+        open={Boolean(reconTarget)}
+        title={
+          reconTarget?.kind === 'sms'
+            ? `Reconcile SMS Reservation #${reconTarget.item.id}`
+            : `Reconcile Email Dispatch #${reconTarget?.item.id || ''}`
+        }
+        onClose={() => {
+          if (!submittingRecon) setReconTarget(null);
+        }}
+      >
+        {reconTarget && (() => {
+          const actionsMap =
+            reconTarget.kind === 'sms'
+              ? smsReconData?.supported_actions || {}
+              : emailReconData?.supported_actions || {};
+          const reasonsMap = actionsMap[reconAction] || {};
+          return (
+            <form onSubmit={handleSubmitReconciliation}>
+              <div
+                className="p-3 rounded-3 mb-3 small"
+                style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', color: '#334155' }}
+              >
+                <strong>School:</strong> {reconTarget.item.school_name} (ID {reconTarget.item.school_id})
+                <br />
+                {reconTarget.kind === 'sms' ? (
+                  <>
+                    <strong>Reserved Credits:</strong> {Number(reconTarget.item.reserved_credits).toFixed(2)} — Reconciliation updates the credit ledger only and never sends an SMS.
+                  </>
+                ) : (
+                  <>
+                    <strong>Recipient:</strong> {reconTarget.item.recipient_masked} — Reconciliation records verified delivery status only and never resends an email. Select <code>mark_sent</code> only when delivery has been independently confirmed.
+                  </>
+                )}
+              </div>
+
+              <FormField label="Reconciliation Action" required>
+                <select
+                  className="edu-select"
+                  value={reconAction}
+                  onChange={(e) => handleReconActionChange(e.target.value)}
+                  disabled={submittingRecon}
+                  required
+                >
+                  {Object.keys(actionsMap).map((act) => (
+                    <option key={act} value={act}>
+                      {act}
+                    </option>
+                  ))}
+                </select>
+              </FormField>
+
+              <FormField label="Verified Reason Code" required>
+                <select
+                  className="edu-select"
+                  value={reconReasonCode}
+                  onChange={(e) => setReconReasonCode(e.target.value)}
+                  disabled={submittingRecon}
+                  required
+                >
+                  {Object.entries(reasonsMap).map(([code, desc]) => (
+                    <option key={code} value={code}>
+                      {code} — {desc}
+                    </option>
+                  ))}
+                </select>
+              </FormField>
+
+              <FormField label="Optional Audit Note (max 240 chars)">
+                <textarea
+                  className="edu-textarea"
+                  rows={2}
+                  maxLength={240}
+                  placeholder="Optional concise operator reference (never enter secrets or credentials)..."
+                  value={reconNote}
+                  onChange={(e) => setReconNote(e.target.value)}
+                  disabled={submittingRecon}
+                />
+              </FormField>
+
+              <div className="d-flex justify-content-end gap-2 mt-3">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setReconTarget(null)}
+                  disabled={submittingRecon}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" disabled={submittingRecon}>
+                  {submittingRecon ? 'Recording Audit Log...' : 'Confirm Reconciliation'}
+                </Button>
+              </div>
+            </form>
+          );
+        })()}
       </Modal>
     </AppLayout>
   );

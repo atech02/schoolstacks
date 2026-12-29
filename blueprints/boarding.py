@@ -22,6 +22,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
 from extensions import csrf, db, limiter
+from utils import sanitize_csv_cell
 from models import (
     AcademicYear,
     BoardingAllocation,
@@ -98,7 +99,7 @@ def _csv_response(filename: str, headers: list[str], rows: list[list]) -> Respon
     writer = csv.writer(buf)
     writer.writerow(headers)
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([sanitize_csv_cell(v) for v in row])
     return Response(
         buf.getvalue(),
         mimetype="text/csv; charset=utf-8",

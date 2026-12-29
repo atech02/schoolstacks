@@ -1,8 +1,40 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
+import { useSaveState } from '../hooks/useSaveState';
 import { apiFetch, UserInfo } from '../services/api';
 import { Badge, Button, Card } from './ui';
+import { SaveStateIndicator } from './ui/SaveStateIndicator';
 import { ProfilePictureUploader, UserAvatar } from './ProfileAvatar';
+
+interface ProfileFormData {
+  first_name: string;
+  middle_name: string;
+  last_name: string;
+  dob: string;
+  gender: string;
+  email: string;
+  phone: string;
+  street_address: string;
+  city: string;
+  country: string;
+  date_of_entry: string;
+  subject_specialization: string;
+}
+
+const EMPTY_PROFILE_FORM: ProfileFormData = {
+  first_name: '',
+  middle_name: '',
+  last_name: '',
+  dob: '',
+  gender: '',
+  email: '',
+  phone: '',
+  street_address: '',
+  city: '',
+  country: '',
+  date_of_entry: '',
+  subject_specialization: '',
+};
 
 interface ProfileResponse {
   profile: UserInfo;
@@ -12,44 +44,49 @@ interface ProfileResponse {
 
 export const UnifiedProfilePanel: React.FC<{
   onProfileSaved?: () => void;
+  onUnsavedChange?: (dirtyOrSaving: boolean) => void;
   compact?: boolean;
   readOnly?: boolean;
-}> = ({ onProfileSaved, compact = false, readOnly = false }) => {
+}> = ({ onProfileSaved, onUnsavedChange, compact = false, readOnly = false }) => {
   const { user, refreshBootstrap } = useAuth();
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [profile, setProfile] = useState<UserInfo | null>(user);
   const [roleDetails, setRoleDetails] = useState<Record<string, any>>({});
   const [apiCanEdit, setApiCanEdit] = useState<boolean | null>(null);
 
-  const [form, setForm] = useState({
-    first_name: '',
-    middle_name: '',
-    last_name: '',
-    dob: '',
-    gender: '',
-    email: '',
-    phone: '',
-    street_address: '',
-    city: '',
-    country: '',
-    date_of_entry: '',
-    subject_specialization: '',
-  });
+  const role = profile?.role || user?.role || 'user';
+  const isAdminRole = role === 'admin' || role === 'superadmin';
+  const canEdit = !readOnly && (apiCanEdit !== null ? apiCanEdit : isAdminRole);
 
-  const loadProfile = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiFetch<ProfileResponse>('/api/profile');
+  const profileSave = useSaveState<ProfileFormData>({
+    initialValue: EMPTY_PROFILE_FORM,
+    enabled: canEdit,
+    warnOnUnload: canEdit,
+    initialEditing: false,
+    exitEditOnCleanSave: true,
+    onSave: async (submitted) => {
+      const payload: Record<string, any> = {
+        first_name: submitted.first_name,
+        middle_name: submitted.middle_name,
+        last_name: submitted.last_name,
+        dob: submitted.dob,
+        gender: submitted.gender,
+        email: submitted.email,
+        phone: submitted.phone,
+        street_address: submitted.street_address,
+        city: submitted.city,
+        country: submitted.country,
+        date_of_entry: submitted.date_of_entry,
+      };
+      const res = await apiFetch<{ message: string; profile: UserInfo }>('/api/profile', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
       setProfile(res.profile);
-      setRoleDetails(res.role_details || {});
-      if (typeof res.can_edit_profile === 'boolean') {
-        setApiCanEdit(res.can_edit_profile);
-      }
-      setForm({
+      await refreshBootstrap();
+      onProfileSaved?.();
+      return {
         first_name: res.profile.first_name || '',
         middle_name: res.profile.middle_name || '',
         last_name: res.profile.last_name || '',
@@ -61,10 +98,42 @@ export const UnifiedProfilePanel: React.FC<{
         city: res.profile.city || '',
         country: res.profile.country || '',
         date_of_entry: res.profile.date_of_entry || '',
-        subject_specialization: res.role_details?.subject_specialization || '',
-      });
+        subject_specialization: submitted.subject_specialization || '',
+      };
+    },
+  });
+
+  const form = profileSave.draft;
+
+  const loadProfile = async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await apiFetch<ProfileResponse>('/api/profile');
+      setProfile(res.profile);
+      setRoleDetails(res.role_details || {});
+      if (typeof res.can_edit_profile === 'boolean') {
+        setApiCanEdit(res.can_edit_profile);
+      }
+      profileSave.syncFromServer(
+        {
+          first_name: res.profile.first_name || '',
+          middle_name: res.profile.middle_name || '',
+          last_name: res.profile.last_name || '',
+          dob: res.profile.dob || '',
+          gender: res.profile.gender || '',
+          email: res.profile.email || '',
+          phone: res.profile.phone || '',
+          street_address: res.profile.street_address || '',
+          city: res.profile.city || '',
+          country: res.profile.country || '',
+          date_of_entry: res.profile.date_of_entry || '',
+          subject_specialization: res.role_details?.subject_specialization || '',
+        },
+        { force: true }
+      );
     } catch (err: any) {
-      setError(err?.message || 'Unable to load profile details.');
+      setLoadError(err?.message || 'Unable to load profile details.');
     } finally {
       setLoading(false);
     }
@@ -74,43 +143,22 @@ export const UnifiedProfilePanel: React.FC<{
     loadProfile();
   }, []);
 
-  const role = profile?.role || user?.role || 'user';
-  const isAdminRole = role === 'admin' || role === 'superadmin';
-  const canEdit = !readOnly && (apiCanEdit !== null ? apiCanEdit : isAdminRole);
+  useEffect(() => {
+    if (!onUnsavedChange) return;
+    const hasUnsaved = canEdit && (profileSave.isDirty || profileSave.isSaving);
+    onUnsavedChange(hasUnsaved);
+  }, [onUnsavedChange, canEdit, profileSave.isDirty, profileSave.isSaving]);
+
+  useEffect(() => {
+    return () => {
+      onUnsavedChange?.(false);
+    };
+  }, [onUnsavedChange]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
-    setSaving(true);
-    setError(null);
-    setSuccess(null);
-    try {
-      const payload: Record<string, any> = {
-        first_name: form.first_name,
-        middle_name: form.middle_name,
-        last_name: form.last_name,
-        dob: form.dob,
-        gender: form.gender,
-        email: form.email,
-        phone: form.phone,
-        street_address: form.street_address,
-        city: form.city,
-        country: form.country,
-        date_of_entry: form.date_of_entry,
-      };
-      const res = await apiFetch<{ message: string; profile: UserInfo }>('/api/profile', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      setProfile(res.profile);
-      setSuccess(res.message || 'Profile updated successfully.');
-      await refreshBootstrap();
-      onProfileSaved?.();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to update profile.');
-    } finally {
-      setSaving(false);
-    }
+    await profileSave.save();
   };
 
   const handleAvatarUpdated = async (newUrl: string | null) => {
@@ -199,21 +247,38 @@ export const UnifiedProfilePanel: React.FC<{
         )}
       </div>
 
-      {error && (
+      {loadError && (
         <div className="alert alert-danger py-2 px-3 small mb-0" role="alert">
           <i className="bi bi-exclamation-triangle-fill me-1" />
-          {error}
-        </div>
-      )}
-      {success && (
-        <div className="alert alert-success py-2 px-3 small mb-0" role="status">
-          <i className="bi bi-check-circle-fill me-1" />
-          {success}
+          {loadError}
         </div>
       )}
 
-      {canEdit ? (
-        /* Editable Form (Administrators Only) */
+      {canEdit && !profileSave.isEditing && (
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+          <div>
+            {profileSave.lastSavedAt && (
+              <SaveStateIndicator
+                status={profileSave.status}
+                error={profileSave.error}
+                lastSavedAt={profileSave.lastSavedAt}
+              />
+            )}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            icon="bi-pencil-square"
+            onClick={profileSave.enterEditMode}
+          >
+            Edit Profile
+          </Button>
+        </div>
+      )}
+
+      {canEdit && profileSave.isEditing ? (
+        /* Editable Form (Administrators Only, Explicit Edit Mode) */
         <form onSubmit={handleSave}>
           <div className="row g-3">
             <div className="col-md-4">
@@ -222,7 +287,7 @@ export const UnifiedProfilePanel: React.FC<{
                 type="text"
                 className="form-control form-control-sm"
                 value={form.first_name}
-                onChange={(e) => setForm({ ...form, first_name: e.target.value })}
+                onChange={(e) => profileSave.updateField('first_name', e.target.value)}
               />
             </div>
             <div className="col-md-4">
@@ -232,7 +297,7 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="Optional"
                 value={form.middle_name}
-                onChange={(e) => setForm({ ...form, middle_name: e.target.value })}
+                onChange={(e) => profileSave.updateField('middle_name', e.target.value)}
               />
             </div>
             <div className="col-md-4">
@@ -241,7 +306,7 @@ export const UnifiedProfilePanel: React.FC<{
                 type="text"
                 className="form-control form-control-sm"
                 value={form.last_name}
-                onChange={(e) => setForm({ ...form, last_name: e.target.value })}
+                onChange={(e) => profileSave.updateField('last_name', e.target.value)}
               />
             </div>
 
@@ -251,7 +316,7 @@ export const UnifiedProfilePanel: React.FC<{
                 type="date"
                 className="form-control form-control-sm"
                 value={form.dob}
-                onChange={(e) => setForm({ ...form, dob: e.target.value })}
+                onChange={(e) => profileSave.updateField('dob', e.target.value)}
               />
             </div>
             <div className="col-md-4">
@@ -259,7 +324,7 @@ export const UnifiedProfilePanel: React.FC<{
               <select
                 className="form-select form-select-sm"
                 value={form.gender}
-                onChange={(e) => setForm({ ...form, gender: e.target.value })}
+                onChange={(e) => profileSave.updateField('gender', e.target.value)}
               >
                 <option value="">Select gender...</option>
                 <option value="Female">Female</option>
@@ -273,7 +338,7 @@ export const UnifiedProfilePanel: React.FC<{
                 type="date"
                 className="form-control form-control-sm"
                 value={form.date_of_entry}
-                onChange={(e) => setForm({ ...form, date_of_entry: e.target.value })}
+                onChange={(e) => profileSave.updateField('date_of_entry', e.target.value)}
               />
             </div>
 
@@ -284,7 +349,7 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="name@example.com"
                 value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                onChange={(e) => profileSave.updateField('email', e.target.value)}
               />
             </div>
             <div className="col-md-6">
@@ -294,7 +359,7 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="e.g. 0977123456"
                 value={form.phone}
-                onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                onChange={(e) => profileSave.updateField('phone', e.target.value)}
               />
             </div>
 
@@ -305,7 +370,7 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="House / Plot No., Street Name"
                 value={form.street_address}
-                onChange={(e) => setForm({ ...form, street_address: e.target.value })}
+                onChange={(e) => profileSave.updateField('street_address', e.target.value)}
               />
             </div>
 
@@ -316,7 +381,7 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="e.g. Lusaka"
                 value={form.city}
-                onChange={(e) => setForm({ ...form, city: e.target.value })}
+                onChange={(e) => profileSave.updateField('city', e.target.value)}
               />
             </div>
             <div className="col-md-6">
@@ -326,19 +391,42 @@ export const UnifiedProfilePanel: React.FC<{
                 className="form-control form-control-sm"
                 placeholder="e.g. Zambia"
                 value={form.country}
-                onChange={(e) => setForm({ ...form, country: e.target.value })}
+                onChange={(e) => profileSave.updateField('country', e.target.value)}
               />
             </div>
           </div>
 
-          <div className="d-flex justify-content-end mt-3">
-            <Button type="submit" variant="primary" icon="bi-check2-circle" disabled={saving}>
-              {saving ? 'Saving Changes...' : 'Save Profile Changes'}
-            </Button>
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-4 pt-3 border-top">
+            <SaveStateIndicator
+              status={profileSave.status}
+              error={profileSave.error}
+              lastSavedAt={profileSave.lastSavedAt}
+            />
+            <div className="d-flex align-items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={profileSave.isSaving}
+                onClick={profileSave.cancelEdit}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                icon="bi-check2-circle"
+                aria-busy={profileSave.isSaving}
+                disabled={profileSave.isSaving || !profileSave.isDirty}
+              >
+                {profileSave.isSaving ? 'Saving...' : 'Save Changes'}
+              </Button>
+            </div>
           </div>
         </form>
       ) : (
-        /* Read-Only Personal Information Grid (Student, Teacher, Parent Portals) */
+        /* Clean Saved / Read-Only Personal Information Grid */
         <div className="row g-3" data-testid="readonly-profile-details">
           <div className="col-md-4">{readOnlyField('First Name', form.first_name)}</div>
           <div className="col-md-4">{readOnlyField('Middle Name', form.middle_name)}</div>

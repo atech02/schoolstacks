@@ -17,10 +17,15 @@ from flask_login import login_required, current_user
 from werkzeug.utils import secure_filename
 from models import (
     db,
+    School,
     Student,
     SchoolClass,
     Subject,
     Teacher,
+    TeacherAssignment,
+    Timetable,
+    ClassTeacherAllocation,
+    SubstituteAllocation,
     Attendance,
     Material,
     Assignment,
@@ -35,6 +40,8 @@ from models import (
 from utils import (
     teacher_required,
     get_current_school_id,
+    get_school_today,
+    validate_teacher_attendance_date,
     calculate_grade,
     validate_exam_score,
     send_notification,
@@ -93,8 +100,43 @@ def attendance():
 @teacher_required
 def mark_attendance(class_id):
     school_id = get_current_school_id()
+    school = db.session.get(School, school_id)
+    school_today = get_school_today(school)
     school_class = SchoolClass.query.filter_by(id=class_id, school_id=school_id).first_or_404()
     students = Student.query.filter_by(school_id=school_id, class_id=class_id).all()
+
+    if current_user.role == "teacher":
+        teacher_rec = Teacher.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+        if not teacher_rec:
+            abort(403)
+        designated_alloc = ClassTeacherAllocation.query.filter_by(
+            school_id=school_id, class_id=class_id, status="active"
+        ).first()
+        designated_tid = designated_alloc.teacher_id if designated_alloc else school_class.class_teacher_id
+        is_substitute = bool(
+            SubstituteAllocation.query.filter(
+                SubstituteAllocation.school_id == school_id,
+                SubstituteAllocation.class_id == class_id,
+                SubstituteAllocation.substitute_teacher_id == teacher_rec.id,
+                SubstituteAllocation.is_active.is_(True),
+                SubstituteAllocation.start_date <= school_today,
+                SubstituteAllocation.end_date >= school_today,
+            ).first()
+        )
+        if designated_tid is not None:
+            if teacher_rec.id != designated_tid and not is_substitute:
+                abort(403)
+        elif request.method == "POST":
+            has_ta = bool(
+                TeacherAssignment.query.filter_by(
+                    school_id=school_id, teacher_id=teacher_rec.id, class_id=class_id
+                ).first()
+                or Timetable.query.filter_by(
+                    school_id=school_id, teacher_id=teacher_rec.id, class_id=class_id, is_active=True
+                ).first()
+            )
+            if not has_ta and not is_substitute:
+                abort(403)
 
     if request.method == "POST":
         date_str = request.form.get("date")
@@ -107,6 +149,23 @@ def mark_attendance(class_id):
         except (ValueError, TypeError):
             flash("Invalid date format", "danger")
             return redirect(url_for("teacher.mark_attendance", class_id=class_id))
+
+        if current_user.role == "teacher":
+            allowed, _, err_msg, err_status, effective_today = validate_teacher_attendance_date(
+                date_obj, school=school
+            )
+            if not allowed:
+                flash(err_msg, "danger")
+                return (
+                    render_template(
+                        "teacher/mark_attendance.html",
+                        students=students,
+                        class_id=class_id,
+                        school_class=school_class,
+                        today=effective_today,
+                    ),
+                    err_status,
+                )
 
         for student in students:
             status = request.form.get(f"status_{student.id}")
@@ -138,7 +197,7 @@ def mark_attendance(class_id):
         students=students,
         class_id=class_id,
         school_class=school_class,
-        today=datetime.date.today(),
+        today=school_today,
     )
 
 

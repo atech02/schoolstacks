@@ -145,9 +145,9 @@ export const Footer: React.FC = () => {
             </div>
           </div>
 
-          {/* Column 4 — Download School-Magi App */}
+          {/* Column 4 — Download EduManage App */}
           <div className="col-12 col-md-6 col-lg-4">
-            <h6 className="footer-heading">Download School-Magi App</h6>
+            <h6 className="footer-heading">Download EduManage App</h6>
             <div className="footer-pwa-card p-3 rounded-3">
               <div className="d-flex align-items-start gap-2 mb-2">
                 <div className="pwa-badge-icon" aria-hidden="true">
@@ -159,13 +159,13 @@ export const Footer: React.FC = () => {
                 </div>
               </div>
               <p className="footer-pwa-text small mb-3">
-                Install School-Magi on your device for convenient access anytime.
+                Install EduManage on your device for convenient access anytime.
               </p>
               <button
                 type="button"
                 className={`pwa-install-btn w-100 ${isInstalled ? 'installed' : ''}`}
                 onClick={handleInstallClick}
-                aria-label={isInstalled ? 'App already installed' : 'Install School-Magi App'}
+                aria-label={isInstalled ? 'App already installed' : 'Install EduManage App'}
               >
                 {isInstalled ? (
                   <>
@@ -186,7 +186,7 @@ export const Footer: React.FC = () => {
         {/* Bottom Footer Line */}
         <div className="footer-bottom mt-5 pt-4 border-top border-white-10 d-flex flex-column flex-md-row align-items-center justify-content-between gap-2 text-white-50 small">
           <div>
-            &copy; {new Date().getFullYear()} School-Magi &bull; SchoolStacks Platform. All rights reserved.
+            &copy; {new Date().getFullYear()} EduManage. All rights reserved.
           </div>
           <div className="d-flex align-items-center gap-3">
             <span>Built for Zambian &amp; African Schools</span>
@@ -212,7 +212,7 @@ export const Footer: React.FC = () => {
                   <i className="bi bi-phone-vibrate-fill" />
                 </div>
                 <h5 id="pwa-modal-title" className="mb-0 fw-bold" style={{ color: 'var(--color-strong-blue)' }}>
-                  {isInstalled ? 'App Already Installed' : 'Install School-Magi'}
+                  {isInstalled ? 'App Already Installed' : 'Install EduManage'}
                 </h5>
               </div>
               <button
@@ -226,7 +226,7 @@ export const Footer: React.FC = () => {
             {isInstalled ? (
               <div>
                 <p className="text-muted small">
-                  School-Magi is already installed on your device in standalone mode. You can launch it directly from your home screen or application launcher.
+                  EduManage is already installed on your device in standalone mode. You can launch it directly from your home screen or application launcher.
                 </p>
                 <div className="alert alert-success d-flex align-items-center gap-2 small mb-3">
                   <i className="bi bi-check-circle-fill text-success" />
@@ -236,7 +236,7 @@ export const Footer: React.FC = () => {
             ) : isIos ? (
               <div>
                 <p className="text-muted small mb-3">
-                  To install School-Magi on your iPhone or iPad:
+                  To install EduManage on your iPhone or iPad:
                 </p>
                 <ol className="pwa-steps-list small text-muted mb-3 ps-3">
                   <li className="mb-2">
@@ -256,14 +256,14 @@ export const Footer: React.FC = () => {
             ) : (
               <div>
                 <p className="text-muted small mb-3">
-                  To install School-Magi on your Android device or computer:
+                  To install EduManage on your Android device or computer:
                 </p>
                 <ol className="pwa-steps-list small text-muted mb-3 ps-3">
                   <li className="mb-2">
                     Open this website in <strong>Google Chrome</strong>, <strong>Microsoft Edge</strong>, or any Chromium browser.
                   </li>
                   <li className="mb-2">
-                    Click the <strong>Install</strong> icon in the address bar (or select <em>Install School-Magi</em> from the browser menu <strong>&vellip;</strong>).
+                    Click the <strong>Install</strong> icon in the address bar (or select <em>Install EduManage</em> from the browser menu <strong>&vellip;</strong>).
                   </li>
                   <li>
                     Confirm installation when prompted.

@@ -15,6 +15,10 @@
   },
   "crons": [
     {
+      "path": "/api/cron/subscription-expiry-warnings",
+      "schedule": "0 6 * * *"
+    },
+    {
       "path": "/api/cron/daily-sms-tasks",
       "schedule": "0 7 * * *"
     }

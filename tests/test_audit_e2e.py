@@ -327,8 +327,10 @@ def test_e2e_teacher_attendance_assignment_materials_lifecycle(audit_client, see
     assert c_assigned_id in t_class_ids
     assert c_unassigned_id not in t_class_ids
 
-    # 3. Attendance once-per-day roll call
-    date_str = "2026-03-10"
+    # 3. Attendance once-per-day roll call (must use current school date)
+    from utils import get_school_today
+    school_today = get_school_today()
+    date_str = school_today.isoformat()
     res_att1 = audit_client.post(
         f"/api/teacher/attendance/{c_assigned_id}",
         json={
@@ -366,7 +368,7 @@ def test_e2e_teacher_attendance_assignment_materials_lifecycle(audit_client, see
 
     # Verify in DB that only ONE row exists for this student and date
     with audit_client.application.app_context():
-        att_rows = Attendance.query.filter_by(student_id=stu_id, date=datetime.date(2026, 3, 10)).all()
+        att_rows = Attendance.query.filter_by(student_id=stu_id, date=school_today).all()
         assert len(att_rows) == 1
         assert att_rows[0].status == "Absent"
 

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../services/api';
+import { useSaveState } from '../hooks/useSaveState';
 import { AlertBanner, Badge, Button, Card, FormField, LoadingState, Modal } from './ui';
+import { SaveStateIndicator } from './ui/SaveStateIndicator';
 import {
   BarcodeLabelPrintModal,
   BarcodeScannerModal,
@@ -52,7 +54,31 @@ export const LibraryInventoryPanel: React.FC<{
 
   // Dashboard
   const [dashboard, setDashboard] = useState<any>(null);
-  const [seqForm, setSeqForm] = useState({ prefix: 'LIB', pad_width: '6' });
+  const [copySaving, setCopySaving] = useState(false);
+
+  const seqSave = useSaveState<{ prefix: string; pad_width: string }>({
+    initialValue: { prefix: 'LIB', pad_width: '6' },
+    enabled: true,
+    warnOnUnload: true,
+    onSave: async (submitted) => {
+      setError(null);
+      setMessage(null);
+      const r = await apiFetch('/api/library/sequence', {
+        method: 'PUT',
+        body: JSON.stringify(submitted),
+      });
+      setMessage(r.message);
+      const fresh = await apiFetch('/api/library/dashboard');
+      setDashboard(fresh);
+      return {
+        prefix: fresh?.sequence?.prefix || submitted.prefix,
+        pad_width: String(fresh?.sequence?.pad_width || submitted.pad_width),
+      };
+    },
+  });
+  const seqForm = seqSave.draft;
+  const setSeqForm = seqSave.setDraft;
+  const syncSeqFromServer = seqSave.syncFromServer;
 
   // Categories & Shelves
   const [categories, setCategories] = useState<any[]>([]);
@@ -155,9 +181,12 @@ export const LibraryInventoryPanel: React.FC<{
     const res = await apiFetch('/api/library/dashboard');
     setDashboard(res);
     if (res?.sequence) {
-      setSeqForm({ prefix: res.sequence.prefix || 'LIB', pad_width: String(res.sequence.pad_width || 6) });
+      syncSeqFromServer({
+        prefix: res.sequence.prefix || 'LIB',
+        pad_width: String(res.sequence.pad_width || 6),
+      });
     }
-  }, []);
+  }, [syncSeqFromServer]);
 
   const loadCategoriesAndShelves = useCallback(async () => {
     const [cRes, sRes] = await Promise.all([
@@ -433,30 +462,52 @@ export const LibraryInventoryPanel: React.FC<{
                   <Button size="sm" variant="outline" icon="bi-bar-chart-line" onClick={() => setSubTab('reports')}>View Reports</Button>
                 </div>
                 <div className="mt-3 pt-3 border-top">
-                  <div className="small fw-semibold mb-2">School Accession Sequence ({dashboard.sequence?.next_preview})</div>
+                  <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                    <div className="small fw-semibold">School Accession Sequence ({dashboard.sequence?.next_preview})</div>
+                    <SaveStateIndicator
+                      status={seqSave.status}
+                      error={seqSave.error}
+                      lastSavedAt={seqSave.lastSavedAt}
+                    />
+                  </div>
                   <form
                     className="row g-2 align-items-end"
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      try {
-                        const r = await apiFetch('/api/library/sequence', { method: 'PUT', body: JSON.stringify(seqForm) });
-                        setMessage(r.message);
-                        await loadDashboard();
-                      } catch (err) {
-                        flashError(err);
-                      }
+                      await seqSave.save();
                     }}
                   >
                     <div className="col-5 col-sm-4">
                       <label className="small text-muted">Prefix</label>
-                      <input className="edu-input" value={seqForm.prefix} onChange={(e) => setSeqForm({ ...seqForm, prefix: e.target.value })} />
+                      <input
+                        className="edu-input"
+                        disabled={seqSave.isSaving}
+                        value={seqForm.prefix}
+                        onChange={(e) => setSeqForm({ ...seqForm, prefix: e.target.value })}
+                      />
                     </div>
                     <div className="col-4 col-sm-3">
                       <label className="small text-muted">Digits</label>
-                      <input type="number" min={4} max={10} className="edu-input" value={seqForm.pad_width} onChange={(e) => setSeqForm({ ...seqForm, pad_width: e.target.value })} />
+                      <input
+                        type="number"
+                        min={4}
+                        max={10}
+                        className="edu-input"
+                        disabled={seqSave.isSaving}
+                        value={seqForm.pad_width}
+                        onChange={(e) => setSeqForm({ ...seqForm, pad_width: e.target.value })}
+                      />
                     </div>
                     <div className="col-3">
-                      <Button type="submit" size="sm" variant="outline">Save</Button>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="outline"
+                        disabled={seqSave.isSaving || !seqSave.isDirty}
+                        aria-busy={seqSave.isSaving}
+                      >
+                        {seqSave.isSaving ? 'Saving...' : 'Save'}
+                      </Button>
                     </div>
                   </form>
                 </div>
@@ -1549,12 +1600,20 @@ export const LibraryInventoryPanel: React.FC<{
       </Modal>
 
       {/* ── EDIT COPY STATUS / SHELF MODAL ───────────────────────────────── */}
-      <Modal open={Boolean(editingCopy)} title={editingCopy ? `Update Copy ${editingCopy.accession_number}` : ''} onClose={() => setEditingCopy(null)}>
+      <Modal
+        open={Boolean(editingCopy)}
+        title={editingCopy ? `Update Copy ${editingCopy.accession_number}` : ''}
+        onClose={() => {
+          if (!copySaving) setEditingCopy(null);
+        }}
+      >
         {editingCopy && (
           <form
             className="d-flex flex-column gap-2"
             onSubmit={async (e) => {
               e.preventDefault();
+              if (copySaving) return;
+              setCopySaving(true);
               try {
                 const r = await apiFetch(`/api/library/copies/${editingCopy.id}`, {
                   method: 'PUT',
@@ -1571,11 +1630,13 @@ export const LibraryInventoryPanel: React.FC<{
                 await loadDashboard();
               } catch (err) {
                 flashError(err);
+              } finally {
+                setCopySaving(false);
               }
             }}
           >
             <FormField label="Status (Physical Inventory)">
-              <select className="edu-select" value={editingCopy.status} onChange={(e) => setEditingCopy({ ...editingCopy, status: e.target.value })}>
+              <select className="edu-select" disabled={copySaving} value={editingCopy.status} onChange={(e) => setEditingCopy({ ...editingCopy, status: e.target.value })}>
                 <option value="available">Available</option>
                 <option value="damaged">Damaged</option>
                 <option value="missing">Missing</option>
@@ -1584,7 +1645,7 @@ export const LibraryInventoryPanel: React.FC<{
               </select>
             </FormField>
             <FormField label="Condition">
-              <select className="edu-select" value={editingCopy.condition} onChange={(e) => setEditingCopy({ ...editingCopy, condition: e.target.value })}>
+              <select className="edu-select" disabled={copySaving} value={editingCopy.condition} onChange={(e) => setEditingCopy({ ...editingCopy, condition: e.target.value })}>
                 <option value="new">New</option>
                 <option value="good">Good</option>
                 <option value="fair">Fair</option>
@@ -1593,14 +1654,16 @@ export const LibraryInventoryPanel: React.FC<{
               </select>
             </FormField>
             <FormField label="Shelf Location">
-              <select className="edu-select" value={editingCopy.shelf_id || ''} onChange={(e) => setEditingCopy({ ...editingCopy, shelf_id: e.target.value })}>
+              <select className="edu-select" disabled={copySaving} value={editingCopy.shelf_id || ''} onChange={(e) => setEditingCopy({ ...editingCopy, shelf_id: e.target.value })}>
                 <option value="">-- Unassigned --</option>
                 {shelves.map((s) => <option key={s.id} value={s.id}>{s.display_label}</option>)}
               </select>
             </FormField>
             <div className="d-flex justify-content-end gap-2 mt-2">
-              <Button type="button" variant="outline" onClick={() => setEditingCopy(null)}>Cancel</Button>
-              <Button type="submit" variant="primary">Save Copy</Button>
+              <Button type="button" variant="outline" disabled={copySaving} onClick={() => setEditingCopy(null)}>Cancel</Button>
+              <Button type="submit" variant="primary" disabled={copySaving} aria-busy={copySaving}>
+                {copySaving ? 'Saving...' : 'Save Copy'}
+              </Button>
             </div>
           </form>
         )}

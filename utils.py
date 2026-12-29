@@ -2,6 +2,7 @@
 utils.py — Helpers, decorators, multi-tenant enforcement, and plan enforcement
 """
 import os
+import re
 import hmac
 import ipaddress
 import json
@@ -12,9 +13,10 @@ import socket
 import ssl
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, date, timezone, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import redirect, url_for, flash, g, current_app, abort
 from flask_login import current_user
 from sqlalchemy import func
@@ -36,6 +38,89 @@ def get_current_school_id(required=True):
     if required:
         abort(403)
     return None
+
+
+FALLBACK_SCHOOL_TIMEZONE = "Africa/Lusaka"
+
+
+def resolve_school_timezone(school=None):
+    """
+    Resolve the effective timezone for a school using priority:
+      1. school.timezone (if present and valid)
+      2. current_app.config['DEFAULT_SCHOOL_TIMEZONE'] (if valid)
+      3. 'Africa/Lusaka' fallback (or fixed UTC+2 if tzdata is unavailable)
+    """
+    candidates = []
+    if school is not None:
+        target_school = school
+    else:
+        try:
+            target_school = getattr(g, "school", None)
+        except RuntimeError:
+            target_school = None
+    school_tz = getattr(target_school, "timezone", None) if target_school is not None else None
+    if isinstance(school_tz, str) and school_tz.strip():
+        candidates.append(school_tz.strip())
+
+    try:
+        cfg_tz = current_app.config.get("DEFAULT_SCHOOL_TIMEZONE")
+        if isinstance(cfg_tz, str) and cfg_tz.strip():
+            candidates.append(cfg_tz.strip())
+    except RuntimeError:
+        pass
+
+    candidates.append(FALLBACK_SCHOOL_TIMEZONE)
+
+    for tz_name in candidates:
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            continue
+
+    return timezone(timedelta(hours=2))
+
+
+def get_school_now(school=None, now_utc=None) -> datetime:
+    """Return an aware datetime in the school's resolved timezone."""
+    if now_utc is None:
+        base_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        base_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        base_utc = now_utc.astimezone(timezone.utc)
+    return base_utc.astimezone(resolve_school_timezone(school))
+
+
+def get_school_today(school=None, now_utc=None) -> date:
+    """Return the current local calendar date in the school's resolved timezone."""
+    return get_school_now(school=school, now_utc=now_utc).date()
+
+
+def validate_teacher_attendance_date(target_date: date, school=None, now_utc=None):
+    """
+    Enforce that teachers may only mark or modify attendance for the current
+    school-local calendar date.
+
+    Returns: (allowed: bool, code: str | None, message: str | None, status_code: int, school_today: date)
+    """
+    school_today = get_school_today(school=school, now_utc=now_utc)
+    if target_date < school_today:
+        return (
+            False,
+            "PAST_ATTENDANCE_DATE_FORBIDDEN",
+            f"Teachers can only mark attendance for the current school date ({school_today.isoformat()}). Past attendance dates are locked; please contact a school administrator for corrections.",
+            403,
+            school_today,
+        )
+    if target_date > school_today:
+        return (
+            False,
+            "FUTURE_ATTENDANCE_DATE_FORBIDDEN",
+            f"Teachers can only mark attendance for the current school date ({school_today.isoformat()}). Future attendance dates are not permitted.",
+            400,
+            school_today,
+        )
+    return (True, None, None, 200, school_today)
 
 
 # ── ECZ Grading (CBC 1–5 & GCE 1–9) and Multi-Category Fee Balance Helpers ────
@@ -724,7 +809,37 @@ def safe_weasyprint_url_fetcher(url: str, timeout: float = 3.0, ssl_context=None
     """
     Hardened WeasyPrint `url_fetcher` blocking SSRF, DNS-rebinding to private/internal IPs,
     HTTP redirects, and `file://` or arbitrary local filesystem reads.
+
+    Narrowly permits validated base64 raster data URIs (image/png, image/jpeg, image/webp,
+    <= 2 MB decoded, verified magic bytes & structure) for server-embedded report-card assets.
     """
+    if isinstance(url, str) and url.strip().lower().startswith("data:"):
+        import base64
+        import binascii
+        from services.report_card_assets import validate_report_card_image_bytes
+
+        raw_data_uri = url.strip()
+        m = re.match(r"^data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$", raw_data_uri)
+        if not m:
+            raise ValueError("Only base64-encoded PNG, JPEG, or WEBP data URIs are permitted.")
+        declared_mime = m.group(1).lower()
+        b64_payload = re.sub(r"\s+", "", m.group(2))
+        if not b64_payload:
+            raise ValueError("Empty base64 image data URI.")
+        # Fast pre-decode size guard (2 MB binary <= ~2.75 MB base64)
+        if len(b64_payload) > 3 * 1024 * 1024:
+            raise ValueError("Embedded data URI image exceeds the 2 MB limit.")
+        try:
+            decoded = base64.b64decode(b64_payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Invalid base64 encoding in image data URI.") from exc
+        _, verified_mime = validate_report_card_image_bytes(
+            decoded,
+            expected_mime=declared_mime,
+            max_bytes=2 * 1024 * 1024,
+        )
+        return {"string": decoded, "mime_type": verified_mime}
+
     validated = validate_school_logo_url(url)
     if not validated:
         raise ValueError("Empty media URL blocked by safe URL fetcher.")
@@ -1112,6 +1227,8 @@ def verify_email_token(token, max_age=86400):
 def check_plan_limit(resource: str):
     """
     Check whether the current school has hit its plan limit.
+    Locks the School row (`SELECT ... FOR UPDATE`) within the active transaction
+    on PostgreSQL/Neon so concurrent registrations cannot race past the quota.
     resource: 'students' | 'teachers'
     Returns True if allowed, False if at limit.
     """
@@ -1120,7 +1237,13 @@ def check_plan_limit(resource: str):
     school_id = get_current_school_id(required=False)
     if not school_id:
         return True
-    school = db.session.get(School, school_id)
+    school = (
+        db.session.query(School)
+        .filter_by(id=school_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
     if not school:
         return True
 
@@ -1142,25 +1265,43 @@ def plan_feature_required(min_plan: str):
     """
     Decorator: blocks a route if the school's plan is below min_plan.
     Order: free < starter < growth < enterprise
+    - Superadmins retain full administrative access.
+    - API routes (/api/* or JSON requests) receive a 403 JSON response.
+    - HTML routes redirect to the billing plans page.
     """
     plan_order = ["free", "starter", "growth", "enterprise"]
 
     def decorator(f):
         @wraps(f)
         def wrapper(*args, **kwargs):
+            from flask import jsonify, request
             from models import School
+
+            if current_user.is_authenticated and getattr(current_user, "is_superadmin", False):
+                return f(*args, **kwargs)
 
             school = getattr(g, "school", None)
             if not school and current_user.is_authenticated and current_user.school_id:
                 school = db.session.get(School, current_user.school_id)
             if not school:
+                if request.path.startswith("/api/") or request.is_json:
+                    return jsonify({"error": "School workspace required.", "code": "SCHOOL_REQUIRED"}), 403
                 abort(403)
 
-            current_idx = plan_order.index(school.plan) if school.plan in plan_order else 0
+            plan_key = (school.plan or "free").strip().lower()
+            current_idx = plan_order.index(plan_key) if plan_key in plan_order else 0
             required_idx = plan_order.index(min_plan) if min_plan in plan_order else 0
 
             if current_idx < required_idx:
-                flash(f"This feature requires the {min_plan.title()} plan or higher.", "warning")
+                msg = f"This feature requires the {min_plan.title()} plan or higher."
+                if request.path.startswith("/api/") or request.is_json:
+                    return jsonify({
+                        "error": msg,
+                        "code": "PLAN_UPGRADE_REQUIRED",
+                        "required_plan": min_plan,
+                        "current_plan": plan_key,
+                    }), 403
+                flash(msg, "warning")
                 return redirect(url_for("billing.plans"))
 
             return f(*args, **kwargs)
@@ -1509,4 +1650,42 @@ def handle_superadmin_recovery(data: dict | None = None, header_token: str | Non
         "email": sa.email,
         "must_change_password": True,
     }, 200
+
+
+# ── Shared CSV Formula-Injection Sanitization (Stage 7 WP-7-1) ─────────────────
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+(?:\.\d+)?$")
+_CSV_LEADING_CONTROL_AND_SPACE_RE = re.compile(r"^[\x00-\x20]+")
+
+
+def sanitize_csv_cell(value) -> str:
+    """
+    Safely format a CSV data cell and neutralize spreadsheet formula injection
+    (DDE / Excel / LibreOffice formulas) for values whose leading content begins
+    with '=', '+', '-', '@', TAB, or CR — including after leading whitespace or
+    ASCII control characters — while preserving None/empty values, ordinary text,
+    and legitimate numeric values (including negative numbers).
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+
+    text = str(value)
+    if not text:
+        return ""
+
+    # Preserve plain legitimate negative numbers (e.g. "-12", "-45.50")
+    if _CSV_NEGATIVE_NUMBER_RE.fullmatch(text):
+        return text
+
+    effective = _CSV_LEADING_CONTROL_AND_SPACE_RE.sub("", text)
+    if text[0] in _CSV_FORMULA_PREFIXES or (effective and effective[0] in _CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
 
