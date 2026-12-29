@@ -5,7 +5,7 @@
  * - NEVER caches authenticated HTML pages, private school records, Lipila payment endpoints, or POST requests.
  * - Immediately activates new versions and purges outdated caches.
  */
-const CACHE_VERSION = "edumanage-react-v4";
+const CACHE_VERSION = "edumanage-react-v5";
 const PRECACHE_URLS = [
   "/offline",
   "/manifest.json",
