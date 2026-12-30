@@ -22,6 +22,7 @@ import { getDeadlineStatus } from '../utils/deadlines';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 import { ParentBoardingPanel } from '../components/PortalBoardingView';
+import { ParentLibraryPanel } from '../components/PortalLibraryView';
 
 const PARENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -34,6 +35,7 @@ const PARENT_NAV: NavItem[] = [
   { id: 'assignments', label: 'Homework & Assignments', icon: 'bi-clipboard-check-fill', section: 'LEARNING' },
   { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-folder-symlink-fill', section: 'LEARNING' },
+  { id: 'library', label: 'Library Books', icon: 'bi-book', section: 'LEARNING' },
   { id: 'fees', label: 'Fees & Payments', icon: 'bi-credit-card-2-front-fill', section: 'FINANCE' },
   { id: 'announcements', label: 'School Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
   { id: 'notifications', label: 'Notifications', icon: 'bi-bell-fill', section: 'COMMUNICATION' },
@@ -1245,6 +1247,11 @@ export const ParentPortal: React.FC = () => {
           {/* ══ 12c. BOARDING ACCOMMODATION (READ-ONLY) ══ */}
           {isBoardingEnabled && activeTab === 'boarding' && (
             <ParentBoardingPanel />
+          )}
+
+          {/* ══ 12d. LIBRARY BOOKS (LINKED CHILDREN ONLY) ══ */}
+          {activeTab === 'library' && (
+            <ParentLibraryPanel />
           )}
 
           {/* ══ 13. PROFILE & SETTINGS ══ */}

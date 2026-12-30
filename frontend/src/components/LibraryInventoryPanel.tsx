@@ -10,9 +10,12 @@ import {
   PrintableCopyLabel,
   QrCodeSvg,
 } from './LibraryBarcodeTools';
+import { LibraryCirculationPanel } from './LibraryCirculationPanel';
 
 type LibrarySubTab =
   | 'dashboard'
+  | 'circulation'
+  | 'overdue'
   | 'catalogue'
   | 'categories_shelves'
   | 'accession'
@@ -23,6 +26,8 @@ type LibrarySubTab =
 
 const STATUS_BADGE: Record<string, 'success' | 'danger' | 'blue' | 'mustard' | 'neutral'> = {
   available: 'success',
+  issued: 'blue',
+  under_repair: 'mustard',
   damaged: 'mustard',
   lost: 'danger',
   missing: 'danger',
@@ -33,6 +38,8 @@ const REPORT_OPTIONS = [
   { id: 'catalogue', label: 'Complete Catalogue Report' },
   { id: 'copies', label: 'Physical Copy Register' },
   { id: 'accession', label: 'Accession Register' },
+  { id: 'loans', label: 'Borrowing & Loan Register' },
+  { id: 'overdue_loans', label: 'Overdue Loans Report' },
   { id: 'by_category', label: 'Inventory by Category' },
   { id: 'by_shelf', label: 'Inventory by Shelf' },
   { id: 'by_condition', label: 'Inventory by Condition' },
@@ -327,6 +334,8 @@ export const LibraryInventoryPanel: React.FC<{
 
   const navItems: Array<{ id: LibrarySubTab; label: string; icon: string }> = [
     { id: 'dashboard', label: 'Dashboard', icon: 'bi-speedometer2' },
+    { id: 'circulation', label: 'Issue & Return', icon: 'bi-arrow-left-right' },
+    { id: 'overdue', label: 'Overdue Loans', icon: 'bi-exclamation-octagon' },
     { id: 'catalogue', label: 'Catalogue & Copies', icon: 'bi-book-half' },
     { id: 'categories_shelves', label: 'Categories & Shelves', icon: 'bi-grid-3x3-gap' },
     { id: 'accession', label: 'Accession Register', icon: 'bi-journal-bookmark-fill' },
@@ -428,14 +437,15 @@ export const LibraryInventoryPanel: React.FC<{
         <div className="d-flex flex-column gap-3">
           <div className="row g-2 g-md-3">
             {[
-              { label: 'Catalogue Titles', value: dashboard.metrics.total_titles, color: '#002583', icon: 'bi-journal-text' },
+              { label: 'Registered Titles', value: dashboard.metrics.total_titles, color: '#002583', icon: 'bi-journal-text' },
               { label: 'Physical Copies', value: dashboard.metrics.total_copies, color: '#0369A1', icon: 'bi-bookshelf' },
-              { label: 'Available', value: dashboard.metrics.available_copies, color: '#059669', icon: 'bi-check-circle-fill' },
-              { label: 'Damaged', value: dashboard.metrics.damaged_copies, color: '#D97706', icon: 'bi-exclamation-triangle-fill' },
-              { label: 'Missing', value: dashboard.metrics.missing_copies, color: '#DC2626', icon: 'bi-search' },
-              { label: 'Lost / Withdrawn', value: (dashboard.metrics.lost_copies || 0) + (dashboard.metrics.withdrawn_copies || 0), color: '#475569', icon: 'bi-archive-fill' },
+              { label: 'Available Copies', value: dashboard.metrics.available_copies, color: '#059669', icon: 'bi-check-circle-fill' },
+              { label: 'Currently Issued', value: dashboard.metrics.issued_copies ?? 0, color: '#2563EB', icon: 'bi-journal-arrow-up' },
+              { label: 'Overdue Loans', value: dashboard.metrics.overdue_loans ?? 0, color: '#DC2626', icon: 'bi-exclamation-octagon-fill' },
+              { label: 'Damaged Copies', value: dashboard.metrics.damaged_copies, color: '#D97706', icon: 'bi-exclamation-triangle-fill' },
+              { label: 'Lost Copies', value: dashboard.metrics.lost_copies ?? 0, color: '#475569', icon: 'bi-archive-fill' },
             ].map((kpi) => (
-              <div key={kpi.label} className="col-6 col-md-4 col-lg-2">
+              <div key={kpi.label} className="col-6 col-sm-4 col-lg">
                 <div className="bg-white rounded-3 p-3 border h-100 shadow-sm">
                   <div className="d-flex justify-content-between align-items-center mb-1">
                     <span className="small text-muted fw-semibold">{kpi.label}</span>
@@ -454,7 +464,9 @@ export const LibraryInventoryPanel: React.FC<{
             <div className="col-lg-7">
               <Card title="Quick Library Actions" subtitle="Manage physical books, copies, shelves, and stocktakes">
                 <div className="d-flex flex-wrap gap-2">
-                  <Button size="sm" variant="primary" icon="bi-plus-lg" onClick={() => { setEditingBook(null); setBookModalOpen(true); }}>Add Book</Button>
+                  <Button size="sm" variant="primary" icon="bi-journal-arrow-up" onClick={() => setSubTab('circulation')}>Issue / Return Book</Button>
+                  <Button size="sm" variant="outline" icon="bi-exclamation-octagon" onClick={() => setSubTab('overdue')}>Overdue Loans</Button>
+                  <Button size="sm" variant="outline" icon="bi-plus-lg" onClick={() => { setEditingBook(null); setBookModalOpen(true); }}>Add Book</Button>
                   <Button size="sm" variant="outline" icon="bi-search" onClick={() => setSubTab('catalogue')}>Search Catalogue</Button>
                   <Button size="sm" variant="outline" icon="bi-file-earmark-arrow-up" onClick={() => setSubTab('import')}>Import Inventory</Button>
                   <Button size="sm" variant="outline" icon="bi-grid-3x3-gap" onClick={() => setSubTab('categories_shelves')}>Categories &amp; Shelves</Button>
@@ -541,6 +553,111 @@ export const LibraryInventoryPanel: React.FC<{
           </div>
 
           <div className="row g-3">
+            <div className="col-lg-6">
+              <Card
+                title="Recent Issues"
+                subtitle="Latest physical book copies issued to students"
+                actions={<Button size="sm" variant="outline" onClick={() => setSubTab('circulation')}>Manage Loans</Button>}
+              >
+                {(dashboard.recent_issues || []).length === 0 ? (
+                  <p className="small text-muted mb-0">No book loans recorded yet.</p>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {dashboard.recent_issues.slice(0, 6).map((ln: any) => (
+                      <div key={ln.id} className="border rounded-3 p-2 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div>
+                          <div className="fw-semibold small">{ln.book_title}</div>
+                          <div className="text-muted" style={{ fontSize: '12px' }}>
+                            <code>{ln.accession_number}</code> &bull; {ln.student_name} &bull; Due {ln.due_date}
+                          </div>
+                        </div>
+                        <Badge variant={ln.is_overdue ? 'danger' : ln.status === 'issued' ? 'blue' : 'success'}>
+                          {ln.is_overdue ? `Overdue (${ln.overdue_days}d)` : ln.status}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+            <div className="col-lg-6">
+              <Card
+                title="Recent Returns"
+                subtitle="Recently returned or closed physical book loans"
+              >
+                {(dashboard.recent_returns || []).length === 0 ? (
+                  <p className="small text-muted mb-0">No book returns recorded yet.</p>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {dashboard.recent_returns.slice(0, 6).map((ln: any) => (
+                      <div key={ln.id} className="border rounded-3 p-2 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div>
+                          <div className="fw-semibold small">{ln.book_title}</div>
+                          <div className="text-muted" style={{ fontSize: '12px' }}>
+                            <code>{ln.accession_number}</code> &bull; {ln.student_name} &bull; Returned {ln.return_date}
+                          </div>
+                        </div>
+                        <Badge variant={ln.return_condition === 'lost' ? 'danger' : ln.return_condition === 'damaged' ? 'mustard' : 'success'}>
+                          {ln.return_condition || ln.status}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          </div>
+
+          <div className="row g-3">
+            <div className="col-lg-6">
+              <Card
+                title="Overdue Loans"
+                subtitle="Active loans past their due date requiring follow-up"
+                actions={<Button size="sm" variant="outline" onClick={() => setSubTab('overdue')}>View All Overdue</Button>}
+              >
+                {(dashboard.overdue_loans_list || []).length === 0 ? (
+                  <p className="small text-muted mb-0">No overdue books at the moment.</p>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {dashboard.overdue_loans_list.slice(0, 6).map((ln: any) => (
+                      <div key={ln.id} className="border border-danger-subtle rounded-3 p-2 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div>
+                          <div className="fw-semibold small">{ln.book_title}</div>
+                          <div className="text-muted" style={{ fontSize: '12px' }}>
+                            <code>{ln.accession_number}</code> &bull; {ln.student_name} ({ln.student_admission_no}) &bull; Due {ln.due_date}
+                          </div>
+                        </div>
+                        <Badge variant="danger">{ln.overdue_days}d overdue</Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+            <div className="col-lg-6">
+              <Card title="Inventory Requiring Attention" subtitle="Damaged, lost, under-repair, or missing physical copies">
+                {(dashboard.inventory_attention || []).length === 0 ? (
+                  <p className="small text-muted mb-0">All physical inventory copies are in good standing.</p>
+                ) : (
+                  <div className="d-flex flex-column gap-2">
+                    {dashboard.inventory_attention.slice(0, 6).map((c: any) => (
+                      <div key={c.id} className="border rounded-3 p-2 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div>
+                          <div className="fw-semibold small">{c.book?.title}</div>
+                          <div className="text-muted" style={{ fontSize: '12px' }}>
+                            <code>{c.accession_number}</code> &bull; Cond: {c.condition} &bull; {c.shelf_label}
+                          </div>
+                        </div>
+                        <Badge variant={STATUS_BADGE[c.status] || 'mustard'}>{c.status}</Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </div>
+          </div>
+
+          <div className="row g-3">
             <div className="col-lg-7">
               <Card title="Recent Acquisitions" subtitle="Latest physical book copies added to the accession register">
                 {(dashboard.recent_acquisitions || []).length === 0 ? (
@@ -582,6 +699,16 @@ export const LibraryInventoryPanel: React.FC<{
             </div>
           </div>
         </div>
+      )}
+
+      {/* ── 1b. CIRCULATION (ISSUE & RETURN) ─────────────────────────────── */}
+      {subTab === 'circulation' && (
+        <LibraryCirculationPanel mode="circulation" onMutated={() => { loadDashboard().catch(flashError); }} />
+      )}
+
+      {/* ── 1c. OVERDUE MONITORING ───────────────────────────────────────── */}
+      {subTab === 'overdue' && (
+        <LibraryCirculationPanel mode="overdue" onMutated={() => { loadDashboard().catch(flashError); }} />
       )}
 
       {/* ── 2. CATALOGUE & PHYSICAL COPIES ───────────────────────────────── */}
@@ -894,6 +1021,8 @@ export const LibraryInventoryPanel: React.FC<{
               <select className="edu-select" value={accStatusFilter} onChange={(e) => setAccStatusFilter(e.target.value)}>
                 <option value="">All Statuses</option>
                 <option value="available">Available</option>
+                <option value="issued">Issued</option>
+                <option value="under_repair">Under Repair</option>
                 <option value="damaged">Damaged</option>
                 <option value="missing">Missing</option>
                 <option value="lost">Lost</option>
@@ -1615,14 +1744,17 @@ export const LibraryInventoryPanel: React.FC<{
               if (copySaving) return;
               setCopySaving(true);
               try {
+                const payload: Record<string, any> = {
+                  condition: editingCopy.condition,
+                  shelf_id: editingCopy.shelf_id || '',
+                  notes: editingCopy.notes || '',
+                };
+                if (editingCopy.status !== 'issued') {
+                  payload.status = editingCopy.status;
+                }
                 const r = await apiFetch(`/api/library/copies/${editingCopy.id}`, {
                   method: 'PUT',
-                  body: JSON.stringify({
-                    status: editingCopy.status,
-                    condition: editingCopy.condition,
-                    shelf_id: editingCopy.shelf_id || '',
-                    notes: editingCopy.notes || '',
-                  }),
+                  body: JSON.stringify(payload),
                 });
                 setMessage(r.message);
                 setEditingCopy(null);
@@ -1636,13 +1768,20 @@ export const LibraryInventoryPanel: React.FC<{
             }}
           >
             <FormField label="Status (Physical Inventory)">
-              <select className="edu-select" disabled={copySaving} value={editingCopy.status} onChange={(e) => setEditingCopy({ ...editingCopy, status: e.target.value })}>
-                <option value="available">Available</option>
-                <option value="damaged">Damaged</option>
-                <option value="missing">Missing</option>
-                <option value="lost">Lost</option>
-                <option value="withdrawn">Withdrawn</option>
-              </select>
+              {editingCopy.status === 'issued' ? (
+                <div className="p-2 rounded-3 border bg-light small text-muted">
+                  <strong>Issued</strong> — Process the book return in the <em>Issue &amp; Return</em> tab to change availability status.
+                </div>
+              ) : (
+                <select className="edu-select" disabled={copySaving} value={editingCopy.status} onChange={(e) => setEditingCopy({ ...editingCopy, status: e.target.value })}>
+                  <option value="available">Available</option>
+                  <option value="under_repair">Under Repair</option>
+                  <option value="damaged">Damaged</option>
+                  <option value="missing">Missing</option>
+                  <option value="lost">Lost</option>
+                  <option value="withdrawn">Withdrawn</option>
+                </select>
+              )}
             </FormField>
             <FormField label="Condition">
               <select className="edu-select" disabled={copySaving} value={editingCopy.condition} onChange={(e) => setEditingCopy({ ...editingCopy, condition: e.target.value })}>
@@ -1651,6 +1790,7 @@ export const LibraryInventoryPanel: React.FC<{
                 <option value="fair">Fair</option>
                 <option value="poor">Poor</option>
                 <option value="damaged">Damaged</option>
+                <option value="lost">Lost</option>
               </select>
             </FormField>
             <FormField label="Shelf Location">

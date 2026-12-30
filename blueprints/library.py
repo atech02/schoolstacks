@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
+from urllib.parse import urlparse
+
 from flask import Blueprint, Response, current_app, jsonify, request, send_file
 from flask_login import current_user, login_required
 from sqlalchemy import func, or_
@@ -39,11 +41,15 @@ from models import (
     LibraryBook,
     LibraryBookCopy,
     LibraryCategory,
+    LibraryLoan,
     LibraryShelf,
     LibraryStaffPermission,
     LibraryStocktake,
     LibraryStocktakeScan,
+    Parent,
+    ParentStudent,
     School,
+    Student,
     Teacher,
     User,
     utc_now,
@@ -61,11 +67,83 @@ library = Blueprint("library", __name__, url_prefix="/api/library")
 csrf.exempt(library)
 
 # ── Constants & Validation Tables ──────────────────────────────────────────────
-ALLOWED_COPY_STATUSES = ("available", "damaged", "lost", "missing", "withdrawn")
-ALLOWED_COPY_CONDITIONS = ("new", "good", "fair", "poor", "damaged")
+ALLOWED_COPY_STATUSES = ("available", "issued", "under_repair", "damaged", "lost", "missing", "withdrawn")
+MANUAL_COPY_STATUSES = ("available", "under_repair", "damaged", "lost", "missing", "withdrawn")
+ALLOWED_COPY_CONDITIONS = ("new", "good", "fair", "poor", "damaged", "lost")
+ALLOWED_LOAN_STATUSES = ("issued", "returned", "lost")
+ALLOWED_RETURN_CONDITIONS = ("good", "damaged", "lost")
 ALLOWED_ACQUISITION_TYPES = ("purchased", "donated", "transferred", "other")
 ALLOWED_STOCKTAKE_SCOPES = ("all", "library", "section", "shelf", "category")
 ALLOWED_STOCKTAKE_STATUSES = ("draft", "in_progress", "completed", "cancelled")
+
+
+def _normalize_library_origin_host_port(scheme: str, hostname: str | None, port: int | None) -> str | None:
+    host = (hostname or "").strip().lower()
+    if not host:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    if port is None or port == default_port:
+        return host
+    return f"{host}:{port}"
+
+
+def _is_allowed_library_origin_url(raw_url: str, *, is_prod: bool, allowed_hosts: set[str]) -> bool:
+    if not raw_url or any(ord(ch) < 32 or ch in ("\x7f", "\\") for ch in raw_url):
+        return False
+    parsed = urlparse(raw_url)
+    scheme = (parsed.scheme or "").lower()
+    if is_prod:
+        if scheme != "https":
+            return False
+    else:
+        if scheme not in ("http", "https"):
+            return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    norm = _normalize_library_origin_host_port(scheme, parsed.hostname, port)
+    return bool(norm and norm in allowed_hosts)
+
+
+@library.before_request
+def _enforce_library_same_origin():
+    """
+    Enforce same-origin Origin/Referer checks on state-changing Library API requests.
+    In production (`IS_PRODUCTION=True`), Origin/Referer must use HTTPS.
+    Origin takes strict precedence over Referer; reverse-proxy forwarded headers are never trusted.
+    """
+    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return None
+    origin = (request.headers.get("Origin") or "").strip()
+    referer = (request.headers.get("Referer") or "").strip()
+    if not origin and not referer:
+        return None
+
+    is_prod = bool(current_app.config.get("IS_PRODUCTION"))
+    req_scheme = "https" if is_prod else (request.scheme or "http").lower()
+    req_parsed = urlparse(f"{req_scheme}://{request.host}")
+    try:
+        req_port = req_parsed.port
+    except ValueError:
+        req_port = None
+    req_norm = _normalize_library_origin_host_port(req_scheme, req_parsed.hostname, req_port)
+
+    allowed_hosts: set[str] = set()
+    if req_norm:
+        allowed_hosts.add(req_norm)
+    if not is_prod:
+        allowed_hosts.update({"localhost:5173", "127.0.0.1:5173"})
+
+    check_url = origin if origin else referer
+    if not _is_allowed_library_origin_url(check_url, is_prod=is_prod, allowed_hosts=allowed_hosts):
+        return jsonify({
+            "error": "Cross-origin or insecure state-changing request rejected.",
+            "code": "INVALID_ORIGIN",
+        }), 403
+    return None
 
 SUGGESTED_DEFAULT_CATEGORIES = (
     ("Mathematics", "MATH"),
@@ -694,6 +772,45 @@ def api_library_dashboard():
         .first()
     )
 
+    today = datetime.date.today()
+    overdue_q = LibraryLoan.query.filter(
+        LibraryLoan.school_id == school_id,
+        LibraryLoan.status == "issued",
+        LibraryLoan.due_date < today,
+    )
+    overdue_count = overdue_q.count()
+    overdue_loans_list = (
+        overdue_q.order_by(LibraryLoan.due_date.asc(), LibraryLoan.id.asc())
+        .limit(15)
+        .all()
+    )
+    recent_issues = (
+        LibraryLoan.query.filter_by(school_id=school_id)
+        .order_by(LibraryLoan.created_at.desc(), LibraryLoan.id.desc())
+        .limit(10)
+        .all()
+    )
+    recent_returns = (
+        LibraryLoan.query.filter(
+            LibraryLoan.school_id == school_id,
+            LibraryLoan.status.in_(["returned", "lost"]),
+            LibraryLoan.return_date.isnot(None),
+        )
+        .order_by(LibraryLoan.return_date.desc(), LibraryLoan.updated_at.desc())
+        .limit(10)
+        .all()
+    )
+    attention_copies = (
+        LibraryBookCopy.query.filter(
+            LibraryBookCopy.school_id == school_id,
+            LibraryBookCopy.status.in_(["damaged", "lost", "under_repair", "missing"]),
+            LibraryBookCopy.is_archived.is_(False),
+        )
+        .order_by(LibraryBookCopy.updated_at.desc(), LibraryBookCopy.id.desc())
+        .limit(15)
+        .all()
+    )
+
     seq = LibraryAccessionSequence.query.filter_by(school_id=school_id).first()
     prefix = seq.prefix if seq else "LIB"
     next_num = seq.next_number if seq else 1
@@ -705,6 +822,9 @@ def api_library_dashboard():
             "archived_titles": archived_titles,
             "total_copies": total_copies,
             "available_copies": status_counts.get("available", 0),
+            "issued_copies": status_counts.get("issued", 0),
+            "under_repair_copies": status_counts.get("under_repair", 0),
+            "overdue_loans": overdue_count,
             "damaged_copies": status_counts.get("damaged", 0),
             "lost_copies": status_counts.get("lost", 0),
             "withdrawn_copies": status_counts.get("withdrawn", 0),
@@ -715,6 +835,10 @@ def api_library_dashboard():
         },
         "active_stocktake": _serialize_stocktake(active_stocktake) if active_stocktake else None,
         "recent_acquisitions": [_serialize_copy(c, include_book=True) for c in recent_copies],
+        "recent_issues": [_serialize_loan(ln, today=today) for ln in recent_issues],
+        "recent_returns": [_serialize_loan(ln, today=today) for ln in recent_returns],
+        "overdue_loans_list": [_serialize_loan(ln, today=today) for ln in overdue_loans_list],
+        "inventory_attention": [_serialize_copy(c, include_book=True) for c in attention_copies],
         "recent_activities": [
             {
                 "id": lg.id,
@@ -1468,9 +1592,9 @@ def api_library_copies():
         return jsonify({"error": "Quantity must be between 1 and 100 copies per batch."}), 400
 
     status_val = (data.get("status") or "available").strip().lower()
-    if status_val not in ALLOWED_COPY_STATUSES:
+    if status_val not in MANUAL_COPY_STATUSES:
         return jsonify({
-            "error": f"Invalid copy status '{status_val}'. Allowed statuses: {', '.join(ALLOWED_COPY_STATUSES)}.",
+            "error": f"Invalid copy status '{status_val}'. Allowed statuses: {', '.join(MANUAL_COPY_STATUSES)}.",
             "code": "INVALID_COPY_STATUS",
         }), 400
 
@@ -1616,92 +1740,163 @@ def api_library_copy_detail(copy_id: int):
     if err:
         return err
 
-    cp = LibraryBookCopy.query.filter_by(id=copy_id, school_id=school_id).first()
-    if not cp:
-        return jsonify({"error": "Physical copy not found in your school."}), 404
-
     if request.method == "GET":
+        cp = LibraryBookCopy.query.filter_by(id=copy_id, school_id=school_id).first()
+        if not cp:
+            return jsonify({"error": "Physical copy not found in your school."}), 404
         return jsonify({"copy": _serialize_copy(cp, include_book=True)})
 
     if request.method == "DELETE":
-        cp.status = "withdrawn"
-        cp.is_archived = True
+        db.session.rollback()
+        if db.engine.dialect.name == "sqlite":
+            db.session.execute(db.text("BEGIN IMMEDIATE"))
+        try:
+            cp = (
+                db.session.query(LibraryBookCopy)
+                .filter_by(id=copy_id, school_id=school_id)
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            if not cp:
+                db.session.rollback()
+                return jsonify({"error": "Physical copy not found in your school."}), 404
+            active_loan = (
+                db.session.query(LibraryLoan)
+                .filter_by(school_id=school_id, copy_id=cp.id, status="issued")
+                .first()
+            )
+            if active_loan or cp.status == "issued":
+                db.session.rollback()
+                return jsonify({
+                    "error": f"Copy {cp.accession_number} is currently issued on an active loan. Process the return before withdrawing.",
+                    "code": "COPY_CURRENTLY_ISSUED",
+                }), 409
+            cp.status = "withdrawn"
+            cp.is_archived = True
+            record_activity(
+                "library",
+                "copy_withdrawn",
+                f"Withdrew physical copy {cp.accession_number} (accession record preserved permanently).",
+                school_id=school_id,
+                target_type="library_copy",
+                target_id=cp.accession_number,
+                commit=False,
+            )
+            db.session.commit()
+            return jsonify({
+                "message": f"Copy {cp.accession_number} marked as withdrawn. Accession number will never be recycled.",
+                "copy": _serialize_copy(cp, include_book=True),
+            })
+        except Exception:
+            db.session.rollback()
+            raise
+
+    data = request.get_json(silent=True) or {}
+    # Pre-validate input fields before acquiring row locks
+    st_val = None
+    if "status" in data:
+        st_val = (data.get("status") or "").strip().lower()
+        if st_val not in MANUAL_COPY_STATUSES:
+            return jsonify({
+                "error": f"Invalid copy status '{st_val}'. Allowed: {', '.join(MANUAL_COPY_STATUSES)}.",
+                "code": "INVALID_COPY_STATUS",
+            }), 400
+    cond_val = None
+    if "condition" in data:
+        cond_val = (data.get("condition") or "").strip().lower()
+        if cond_val not in ALLOWED_COPY_CONDITIONS:
+            return jsonify({"error": f"Invalid condition. Allowed: {', '.join(ALLOWED_COPY_CONDITIONS)}."}), 400
+    acq_val = None
+    if "acquisition_type" in data:
+        acq_val = (data.get("acquisition_type") or "").strip().lower()
+        if acq_val not in ALLOWED_ACQUISITION_TYPES:
+            return jsonify({"error": f"Invalid acquisition_type. Allowed: {', '.join(ALLOWED_ACQUISITION_TYPES)}."}), 400
+    acq_date = None
+    if "acquisition_date" in data:
+        try:
+            acq_date = _parse_optional_date(data.get("acquisition_date"), "Acquisition date")
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    price_val = None
+    if "purchase_price" in data:
+        try:
+            price_val = _parse_optional_price(data.get("purchase_price"))
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+    target_shelf_id = None
+    has_shelf_update = "shelf_id" in data
+    if has_shelf_update and data.get("shelf_id") not in (None, ""):
+        try:
+            sid = int(data.get("shelf_id"))
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid shelf_id."}), 400
+        sh = LibraryShelf.query.filter_by(id=sid, school_id=school_id).first()
+        if not sh:
+            return jsonify({"error": "Shelf location does not belong to your school."}), 404
+        target_shelf_id = sh.id
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+    try:
+        cp = (
+            db.session.query(LibraryBookCopy)
+            .filter_by(id=copy_id, school_id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not cp:
+            db.session.rollback()
+            return jsonify({"error": "Physical copy not found in your school."}), 404
+
+        if st_val is not None:
+            active_loan = (
+                db.session.query(LibraryLoan)
+                .filter_by(school_id=school_id, copy_id=cp.id, status="issued")
+                .first()
+            )
+            if active_loan or cp.status == "issued":
+                db.session.rollback()
+                return jsonify({
+                    "error": f"Copy {cp.accession_number} is currently issued. Process the return to change its availability status.",
+                    "code": "COPY_CURRENTLY_ISSUED",
+                }), 409
+            cp.status = st_val
+            if st_val == "withdrawn":
+                cp.is_archived = True
+        if cond_val is not None:
+            cp.condition = cond_val
+        if acq_val is not None:
+            cp.acquisition_type = acq_val
+        if "acquisition_date" in data:
+            cp.acquisition_date = acq_date
+        if "purchase_price" in data:
+            cp.purchase_price = price_val
+        if "supplier_or_donor" in data:
+            cp.supplier_or_donor = (data.get("supplier_or_donor") or "").strip()[:150] or None
+        if "currency" in data:
+            cp.currency = (data.get("currency") or "ZMW").strip().upper()[:10] or "ZMW"
+        if has_shelf_update:
+            cp.shelf_id = target_shelf_id
+        if "notes" in data:
+            cp.notes = (data.get("notes") or "").strip()[:1000] or None
+
         record_activity(
             "library",
-            "copy_withdrawn",
-            f"Withdrew physical copy {cp.accession_number} (accession record preserved permanently).",
+            "copy_updated",
+            f"Updated physical copy {cp.accession_number} (status={cp.status}, condition={cp.condition}).",
             school_id=school_id,
             target_type="library_copy",
             target_id=cp.accession_number,
             commit=False,
         )
         db.session.commit()
-        return jsonify({
-            "message": f"Copy {cp.accession_number} marked as withdrawn. Accession number will never be recycled.",
-            "copy": _serialize_copy(cp, include_book=True),
-        })
-
-    data = request.get_json(silent=True) or {}
-    if "status" in data:
-        st_val = (data.get("status") or "").strip().lower()
-        if st_val not in ALLOWED_COPY_STATUSES:
-            return jsonify({
-                "error": f"Invalid copy status '{st_val}'. Allowed: {', '.join(ALLOWED_COPY_STATUSES)}.",
-                "code": "INVALID_COPY_STATUS",
-            }), 400
-        cp.status = st_val
-        if st_val == "withdrawn":
-            cp.is_archived = True
-    if "condition" in data:
-        cond_val = (data.get("condition") or "").strip().lower()
-        if cond_val not in ALLOWED_COPY_CONDITIONS:
-            return jsonify({"error": f"Invalid condition. Allowed: {', '.join(ALLOWED_COPY_CONDITIONS)}."}), 400
-        cp.condition = cond_val
-    if "acquisition_type" in data:
-        acq_val = (data.get("acquisition_type") or "").strip().lower()
-        if acq_val not in ALLOWED_ACQUISITION_TYPES:
-            return jsonify({"error": f"Invalid acquisition_type. Allowed: {', '.join(ALLOWED_ACQUISITION_TYPES)}."}), 400
-        cp.acquisition_type = acq_val
-    if "acquisition_date" in data:
-        try:
-            cp.acquisition_date = _parse_optional_date(data.get("acquisition_date"), "Acquisition date")
-        except ValueError as ve:
-            return jsonify({"error": str(ve)}), 400
-    if "purchase_price" in data:
-        try:
-            cp.purchase_price = _parse_optional_price(data.get("purchase_price"))
-        except ValueError as ve:
-            return jsonify({"error": str(ve)}), 400
-    if "supplier_or_donor" in data:
-        cp.supplier_or_donor = (data.get("supplier_or_donor") or "").strip()[:150] or None
-    if "currency" in data:
-        cp.currency = (data.get("currency") or "ZMW").strip().upper()[:10] or "ZMW"
-    if "shelf_id" in data:
-        if data.get("shelf_id") in (None, ""):
-            cp.shelf_id = None
-        else:
-            try:
-                sid = int(data.get("shelf_id"))
-            except (ValueError, TypeError):
-                return jsonify({"error": "Invalid shelf_id."}), 400
-            sh = LibraryShelf.query.filter_by(id=sid, school_id=school_id).first()
-            if not sh:
-                return jsonify({"error": "Shelf location does not belong to your school."}), 404
-            cp.shelf_id = sh.id
-    if "notes" in data:
-        cp.notes = (data.get("notes") or "").strip()[:1000] or None
-
-    record_activity(
-        "library",
-        "copy_updated",
-        f"Updated physical copy {cp.accession_number} (status={cp.status}, condition={cp.condition}).",
-        school_id=school_id,
-        target_type="library_copy",
-        target_id=cp.accession_number,
-        commit=False,
-    )
-    db.session.commit()
-    return jsonify({"message": f"Copy {cp.accession_number} updated.", "copy": _serialize_copy(cp, include_book=True)})
+        return jsonify({"message": f"Copy {cp.accession_number} updated.", "copy": _serialize_copy(cp, include_book=True)})
+    except Exception:
+        db.session.rollback()
+        raise
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1893,6 +2088,28 @@ def api_library_report(report_type: str):
             rows.append(["Unexpected Scope", u["scanned_code"], u.get("book_title", ""), u.get("shelf_label", ""), "Outside stocktake scope"])
         for unk in disc["unknown_barcodes"]:
             rows.append(["Unknown Barcode", unk["scanned_code"], "Unregistered", "—", "Not found in school inventory"])
+    elif rt in ("loans", "overdue_loans"):
+        today = datetime.date.today()
+        lq = LibraryLoan.query.filter_by(school_id=school_id)
+        if rt == "overdue_loans":
+            lq = lq.filter(LibraryLoan.status == "issued", LibraryLoan.due_date < today)
+        loan_items = lq.order_by(LibraryLoan.due_date.asc(), LibraryLoan.id.desc()).all()
+        headers = [
+            "Loan ID", "Accession No", "Book Title", "Student Name", "Admission No",
+            "Issue Date", "Due Date", "Return Date", "Status", "Overdue Days",
+            "Return Condition", "Issued By", "Returned By",
+        ]
+        rows = []
+        for ln in loan_items:
+            ser = _serialize_loan(ln, today=today)
+            rows.append([
+                ser["id"], ser["accession_number"], ser["book_title"],
+                ser["student_name"], ser["student_admission_no"],
+                ser["issue_date"] or "", ser["due_date"] or "", ser["return_date"] or "",
+                "overdue" if ser["is_overdue"] else ser["status"],
+                ser["overdue_days"], ser["return_condition"] or "",
+                ser["issued_by"] or "", ser["returned_by"] or "",
+            ])
     else:
         return jsonify({"error": f"Unsupported report type '{report_type}'."}), 400
 
@@ -2631,10 +2848,10 @@ def api_library_import_confirm():
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _expected_copies_query(school_id: int, scope_type: str, scope_value: str | None):
-    """Return query of non-withdrawn physical copies expected within the stocktake scope."""
+    """Return query of non-withdrawn, non-issued physical copies expected on shelves within the stocktake scope."""
     q = LibraryBookCopy.query.join(LibraryBook).filter(
         LibraryBookCopy.school_id == school_id,
-        LibraryBookCopy.status != "withdrawn",
+        LibraryBookCopy.status.notin_(["withdrawn", "issued"]),
         LibraryBookCopy.is_archived.is_(False),
     )
     if scope_type == "shelf" and scope_value:
@@ -3055,36 +3272,647 @@ def api_library_stocktake_reconcile(stocktake_id: int):
     if err:
         return err
 
-    st = LibraryStocktake.query.filter_by(id=stocktake_id, school_id=school_id).first()
-    if not st:
-        return jsonify({"error": "Stocktake session not found."}), 404
+    data = request.get_json(silent=True) or {}
+    try:
+        mark_missing_ids = sorted({int(x) for x in (data.get("mark_missing_copy_ids") or [])})
+        mark_damaged_ids = sorted({int(x) for x in (data.get("mark_damaged_copy_ids") or [])})
+    except (ValueError, TypeError):
+        return jsonify({"error": "Copy IDs must be valid integers."}), 400
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        st = LibraryStocktake.query.filter_by(id=stocktake_id, school_id=school_id).first()
+        if not st:
+            db.session.rollback()
+            return jsonify({"error": "Stocktake session not found."}), 404
+
+        # Canonical lock order: lock LibraryBookCopy rows in ascending ID order before checking active LibraryLoan
+        all_target_ids = sorted(set(mark_missing_ids) | set(mark_damaged_ids))
+        missing_set = set(mark_missing_ids)
+        damaged_set = set(mark_damaged_ids)
+        updated = 0
+
+        for cid in all_target_ids:
+            cp = (
+                db.session.query(LibraryBookCopy)
+                .filter_by(id=cid, school_id=school_id)
+                .with_for_update()
+                .populate_existing()
+                .first()
+            )
+            if not cp or cp.status in ("withdrawn", "issued"):
+                continue
+            active_loan = (
+                db.session.query(LibraryLoan)
+                .filter_by(school_id=school_id, copy_id=cp.id, status="issued")
+                .first()
+            )
+            if active_loan:
+                continue
+            if cid in damaged_set:
+                cp.status = "damaged"
+                cp.condition = "damaged"
+                updated += 1
+            elif cid in missing_set:
+                cp.status = "missing"
+                updated += 1
+
+        record_activity(
+            "library",
+            "stocktake_reconciled",
+            f"Confirmed status reconciliation on {updated} copy/copies from stocktake {st.reference_code}.",
+            school_id=school_id,
+            target_type="library_stocktake",
+            target_id=st.reference_code,
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({"message": f"Reconciled {updated} copy status(es).", "updated_count": updated})
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  10. PHYSICAL BOOK CIRCULATION (ISSUING, RETURNS, OVERDUE & BORROWING HISTORY)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _serialize_loan(loan: LibraryLoan, *, today: datetime.date | None = None) -> dict:
+    ref_day = today or datetime.date.today()
+    is_overdue = bool(loan.status == "issued" and loan.due_date and loan.due_date < ref_day)
+    overdue_days = max(0, (ref_day - loan.due_date).days) if is_overdue else 0
+    cp = loan.copy
+    bk = loan.book or (cp.book if cp else None)
+    stu = loan.student
+    stu_name = (
+        f"{stu.first_name or ''} {stu.last_name or ''}".strip()
+        if stu
+        else "Unknown Student"
+    )
+    cls_name = stu.school_class.name if (stu and getattr(stu, "school_class", None)) else ""
+    return {
+        "id": loan.id,
+        "school_id": loan.school_id,
+        "copy_id": loan.copy_id,
+        "book_id": loan.book_id,
+        "student_id": loan.student_id,
+        "accession_number": cp.accession_number if cp else "",
+        "barcode": cp.barcode if cp else "",
+        "copy_status": cp.status if cp else "",
+        "copy_condition": cp.condition if cp else "",
+        "shelf_label": cp.shelf.display_label if (cp and cp.shelf) else "Unassigned",
+        "book_title": bk.title if bk else "",
+        "book_authors": bk.authors_text if bk else "",
+        "isbn_13": bk.isbn_13 if bk else None,
+        "student_name": stu_name,
+        "student_admission_no": stu.admission_no if stu else "",
+        "student_class": cls_name,
+        "issue_date": loan.issue_date.isoformat() if loan.issue_date else None,
+        "due_date": loan.due_date.isoformat() if loan.due_date else None,
+        "return_date": loan.return_date.isoformat() if loan.return_date else None,
+        "status": loan.status,
+        "effective_status": "overdue" if is_overdue else loan.status,
+        "is_overdue": is_overdue,
+        "overdue_days": overdue_days,
+        "issue_condition": loan.issue_condition or "",
+        "return_condition": loan.return_condition or "",
+        "issue_remarks": loan.issue_remarks or "",
+        "return_remarks": loan.return_remarks or "",
+        "issued_by": loan.issued_by.username if loan.issued_by else "",
+        "returned_by": loan.returned_by.username if loan.returned_by else "",
+        "created_at": loan.created_at.isoformat() if loan.created_at else None,
+        "updated_at": loan.updated_at.isoformat() if loan.updated_at else None,
+    }
+
+
+@library.route("/students/search", methods=["GET"])
+@login_required
+def api_library_students_search():
+    """Search active students in the authenticated school for book issuing."""
+    school_id, err = _require_library_access()
+    if err:
+        return err
+
+    q_str = (request.args.get("q") or "").strip()
+    limit = max(1, min(50, request.args.get("limit", type=int) or 20))
+    query = Student.query.filter_by(school_id=school_id, status="active")
+    if q_str:
+        like = f"%{q_str}%"
+        query = query.filter(
+            or_(
+                Student.first_name.ilike(like),
+                Student.last_name.ilike(like),
+                Student.admission_no.ilike(like),
+            )
+        )
+    students = query.order_by(Student.first_name.asc(), Student.last_name.asc()).limit(limit).all()
+
+    active_counts = dict(
+        db.session.query(LibraryLoan.student_id, func.count(LibraryLoan.id))
+        .filter(LibraryLoan.school_id == school_id, LibraryLoan.status == "issued")
+        .group_by(LibraryLoan.student_id)
+        .all()
+    )
+
+    return jsonify({
+        "students": [
+            {
+                "id": s.id,
+                "admission_no": s.admission_no,
+                "full_name": f"{s.first_name or ''} {s.last_name or ''}".strip(),
+                "class_name": s.school_class.name if getattr(s, "school_class", None) else "",
+                "active_loans_count": int(active_counts.get(s.id, 0)),
+            }
+            for s in students
+        ]
+    })
+
+
+@library.route("/loans", methods=["GET", "POST"])
+@login_required
+def api_library_loans():
+    """List/search loans (GET) or issue an available physical book copy to a student (POST)."""
+    school_id, err = _require_library_access()
+    if err:
+        return err
+
+    today = datetime.date.today()
+
+    if request.method == "GET":
+        q_str = (request.args.get("q") or "").strip()
+        status_f = (request.args.get("status") or "all").strip().lower()
+        student_id = request.args.get("student_id", type=int)
+        copy_id = request.args.get("copy_id", type=int)
+        book_id = request.args.get("book_id", type=int)
+        date_from_raw = (request.args.get("date_from") or "").strip()
+        date_to_raw = (request.args.get("date_to") or "").strip()
+        page = max(1, request.args.get("page", type=int) or 1)
+        per_page = max(1, min(100, request.args.get("per_page", type=int) or 25))
+
+        query = (
+            LibraryLoan.query
+            .join(LibraryBookCopy, LibraryLoan.copy_id == LibraryBookCopy.id)
+            .join(LibraryBook, LibraryLoan.book_id == LibraryBook.id)
+            .join(Student, LibraryLoan.student_id == Student.id)
+            .filter(LibraryLoan.school_id == school_id)
+        )
+        if student_id:
+            query = query.filter(LibraryLoan.student_id == student_id)
+        if copy_id:
+            query = query.filter(LibraryLoan.copy_id == copy_id)
+        if book_id:
+            query = query.filter(LibraryLoan.book_id == book_id)
+        if status_f == "overdue":
+            query = query.filter(LibraryLoan.status == "issued", LibraryLoan.due_date < today)
+        elif status_f in ("issued", "outstanding"):
+            query = query.filter(LibraryLoan.status == "issued")
+        elif status_f in ("returned", "lost"):
+            query = query.filter(LibraryLoan.status == status_f)
+        elif status_f != "all":
+            return jsonify({"error": f"Invalid status filter '{status_f}'."}), 400
+
+        try:
+            d_from = _parse_optional_date(date_from_raw, "date_from")
+            d_to = _parse_optional_date(date_to_raw, "date_to")
+        except ValueError as ve:
+            return jsonify({"error": str(ve)}), 400
+        if d_from:
+            query = query.filter(LibraryLoan.issue_date >= d_from)
+        if d_to:
+            query = query.filter(LibraryLoan.issue_date <= d_to)
+
+        if q_str:
+            like = f"%{q_str}%"
+            query = query.filter(
+                or_(
+                    LibraryBookCopy.accession_number.ilike(like),
+                    LibraryBookCopy.barcode.ilike(like),
+                    LibraryBook.title.ilike(like),
+                    LibraryBook.authors_text.ilike(like),
+                    Student.first_name.ilike(like),
+                    Student.last_name.ilike(like),
+                    Student.admission_no.ilike(like),
+                )
+            )
+
+        total = query.count()
+        items = (
+            query.order_by(LibraryLoan.created_at.desc(), LibraryLoan.id.desc())
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
+        return jsonify({
+            "loans": [_serialize_loan(ln, today=today) for ln in items],
+            "pagination": {
+                "page": page,
+                "per_page": per_page,
+                "total": total,
+                "pages": max(1, (total + per_page - 1) // per_page),
+            },
+        })
+
+    # POST — Issue a physical book copy (transactional & concurrency-safe)
+    data = request.get_json(silent=True) or {}
+    try:
+        student_id = int(data.get("student_id"))
+    except (ValueError, TypeError):
+        return jsonify({"error": "A valid student_id is required.", "code": "INVALID_STUDENT"}), 400
+
+    copy_id_raw = data.get("copy_id")
+    accession_raw = (data.get("accession_number") or "").strip()
+    copy_id = None
+    if copy_id_raw not in (None, ""):
+        try:
+            copy_id = int(copy_id_raw)
+        except (ValueError, TypeError):
+            return jsonify({"error": "Invalid copy_id.", "code": "INVALID_COPY"}), 400
+    elif not accession_raw:
+        return jsonify({"error": "Either copy_id or accession_number is required.", "code": "COPY_REQUIRED"}), 400
+
+    try:
+        issue_date = _parse_optional_date(data.get("issue_date"), "Issue date") or today
+        due_date = _parse_optional_date(data.get("due_date"), "Due date")
+    except ValueError as ve:
+        return jsonify({"error": str(ve), "code": "INVALID_DATE"}), 400
+
+    if not due_date:
+        due_date = issue_date + datetime.timedelta(days=14)
+    if due_date < issue_date:
+        return jsonify({"error": "Due date cannot be earlier than issue date.", "code": "INVALID_DUE_DATE"}), 400
+
+    issue_remarks = (data.get("remarks") or data.get("issue_remarks") or "").strip()[:1000] or None
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        student = Student.query.filter_by(id=student_id, school_id=school_id).first()
+        if not student:
+            db.session.rollback()
+            return jsonify({"error": "Student not found in your school.", "code": "STUDENT_NOT_FOUND"}), 404
+        if student.status != "active":
+            db.session.rollback()
+            return jsonify({"error": "Cannot issue books to an inactive student.", "code": "STUDENT_INACTIVE"}), 400
+
+        cp_query = db.session.query(LibraryBookCopy).filter(LibraryBookCopy.school_id == school_id)
+        if copy_id is not None:
+            cp_query = cp_query.filter(LibraryBookCopy.id == copy_id)
+        else:
+            cp_query = cp_query.filter(
+                or_(
+                    LibraryBookCopy.accession_number == accession_raw,
+                    LibraryBookCopy.barcode == accession_raw,
+                )
+            )
+        cp = cp_query.with_for_update().populate_existing().first()
+        if not cp:
+            db.session.rollback()
+            return jsonify({"error": "Physical book copy not found in your school.", "code": "COPY_NOT_FOUND"}), 404
+
+        if cp.is_archived or cp.status == "withdrawn":
+            db.session.rollback()
+            return jsonify({"error": f"Copy {cp.accession_number} is withdrawn/archived and cannot be issued.", "code": "COPY_UNAVAILABLE"}), 409
+
+        if cp.status != "available":
+            db.session.rollback()
+            return jsonify({
+                "error": f"Copy {cp.accession_number} is currently '{cp.status}' and is not available for issuing.",
+                "code": "COPY_UNAVAILABLE",
+            }), 409
+
+        existing_active = (
+            db.session.query(LibraryLoan)
+            .filter_by(school_id=school_id, copy_id=cp.id, status="issued")
+            .first()
+        )
+        if existing_active:
+            db.session.rollback()
+            return jsonify({
+                "error": f"Copy {cp.accession_number} already has an active loan.",
+                "code": "DUPLICATE_ACTIVE_LOAN",
+            }), 409
+
+        loan = LibraryLoan(
+            school_id=school_id,
+            copy_id=cp.id,
+            book_id=cp.book_id,
+            student_id=student.id,
+            issued_by_user_id=current_user.id,
+            issue_date=issue_date,
+            due_date=due_date,
+            status="issued",
+            issue_condition=cp.condition,
+            issue_remarks=issue_remarks,
+        )
+        cp.status = "issued"
+        db.session.add(loan)
+        db.session.flush()
+
+        record_activity(
+            "library",
+            "book_issued",
+            (
+                f"Issued copy {cp.accession_number} ({cp.book.title if cp.book else ''}) "
+                f"to {student.first_name} {student.last_name} ({student.admission_no}); due {due_date.isoformat()}."
+            ),
+            school_id=school_id,
+            target_type="library_loan",
+            target_id=str(loan.id),
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "message": f"Issued copy {cp.accession_number} to {student.first_name} {student.last_name}.",
+            "loan": _serialize_loan(loan, today=today),
+        }), 201
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({
+            "error": "This physical copy was just issued in another concurrent request.",
+            "code": "CONCURRENT_ISSUE_CONFLICT",
+        }), 409
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+@library.route("/loans/overdue", methods=["GET"])
+@login_required
+def api_library_overdue_loans():
+    """Return all currently overdue physical book loans for the authenticated school."""
+    school_id, err = _require_library_access()
+    if err:
+        return err
+
+    today = datetime.date.today()
+    loans = (
+        LibraryLoan.query.filter(
+            LibraryLoan.school_id == school_id,
+            LibraryLoan.status == "issued",
+            LibraryLoan.due_date < today,
+        )
+        .order_by(LibraryLoan.due_date.asc(), LibraryLoan.id.asc())
+        .all()
+    )
+    serialized = [_serialize_loan(ln, today=today) for ln in loans]
+    max_days = max((x["overdue_days"] for x in serialized), default=0)
+    affected_students = len({x["student_id"] for x in serialized})
+    return jsonify({
+        "summary": {
+            "total_overdue": len(serialized),
+            "max_overdue_days": max_days,
+            "affected_students": affected_students,
+        },
+        "loans": serialized,
+    })
+
+
+@library.route("/loans/<int:loan_id>", methods=["GET"])
+@login_required
+def api_library_loan_detail(loan_id: int):
+    school_id, err = _require_library_access()
+    if err:
+        return err
+
+    loan = LibraryLoan.query.filter_by(id=loan_id, school_id=school_id).first()
+    if not loan:
+        return jsonify({"error": "Loan record not found in your school."}), 404
+    return jsonify({"loan": _serialize_loan(loan)})
+
+
+@library.route("/loans/<int:loan_id>/return", methods=["POST"])
+@login_required
+def api_library_return_loan(loan_id: int):
+    """
+    Process a physical book return (good / damaged / lost) and preserve immutable loan history.
+    Canonical lock order (matching POST /loans, copy edit/withdraw, and stocktake reconcile):
+      1. Lock LibraryBookCopy (FOR UPDATE)
+      2. Lock LibraryLoan (FOR UPDATE)
+    """
+    school_id, err = _require_library_access()
+    if err:
+        return err
 
     data = request.get_json(silent=True) or {}
-    mark_missing_ids = data.get("mark_missing_copy_ids") or []
-    mark_damaged_ids = data.get("mark_damaged_copy_ids") or []
-    updated = 0
+    return_condition = (data.get("return_condition") or "good").strip().lower()
+    if return_condition not in ALLOWED_RETURN_CONDITIONS:
+        return jsonify({
+            "error": f"Invalid return_condition '{return_condition}'. Allowed: {', '.join(ALLOWED_RETURN_CONDITIONS)}.",
+            "code": "INVALID_RETURN_CONDITION",
+        }), 400
 
-    for cid in mark_missing_ids:
-        cp = LibraryBookCopy.query.filter_by(id=int(cid), school_id=school_id).first()
-        if cp and cp.status != "withdrawn":
-            cp.status = "missing"
-            updated += 1
+    today = datetime.date.today()
+    try:
+        return_date = _parse_optional_date(data.get("return_date"), "Return date") or today
+    except ValueError as ve:
+        return jsonify({"error": str(ve), "code": "INVALID_DATE"}), 400
 
-    for cid in mark_damaged_ids:
-        cp = LibraryBookCopy.query.filter_by(id=int(cid), school_id=school_id).first()
-        if cp and cp.status != "withdrawn":
+    remarks = (data.get("remarks") or data.get("return_remarks") or "").strip()[:1000] or None
+
+    db.session.rollback()
+    if db.engine.dialect.name == "sqlite":
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+
+    try:
+        # Step 1: Identify copy_id for this school-scoped loan without locking LibraryLoan first
+        loan_ref = (
+            db.session.query(LibraryLoan.id, LibraryLoan.copy_id)
+            .filter_by(id=loan_id, school_id=school_id)
+            .first()
+        )
+        if not loan_ref:
+            db.session.rollback()
+            return jsonify({"error": "Loan record not found in your school.", "code": "LOAN_NOT_FOUND"}), 404
+
+        # Step 2 (Canonical Lock Order #1): Lock LibraryBookCopy first
+        cp = (
+            db.session.query(LibraryBookCopy)
+            .filter_by(id=loan_ref.copy_id, school_id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not cp:
+            db.session.rollback()
+            return jsonify({"error": "Associated physical copy not found."}), 404
+
+        # Step 3 (Canonical Lock Order #2): Lock LibraryLoan and re-verify ownership & active status
+        loan = (
+            db.session.query(LibraryLoan)
+            .filter_by(id=loan_id, school_id=school_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if not loan or loan.copy_id != cp.id:
+            db.session.rollback()
+            return jsonify({"error": "Loan record not found in your school.", "code": "LOAN_NOT_FOUND"}), 404
+        if loan.status != "issued":
+            db.session.rollback()
+            return jsonify({
+                "error": f"Loan #{loan.id} is already closed (status='{loan.status}').",
+                "code": "LOAN_ALREADY_CLOSED",
+            }), 409
+        if return_date < loan.issue_date:
+            db.session.rollback()
+            return jsonify({
+                "error": "Return date cannot be earlier than the issue date.",
+                "code": "INVALID_RETURN_DATE",
+            }), 400
+
+        loan.return_date = return_date
+        loan.return_condition = return_condition
+        loan.return_remarks = remarks
+        loan.returned_by_user_id = current_user.id
+
+        if return_condition == "good":
+            loan.status = "returned"
+            cp.status = "available"
+            cp.condition = "good"
+        elif return_condition == "damaged":
+            loan.status = "returned"
             cp.status = "damaged"
             cp.condition = "damaged"
-            updated += 1
+        else:  # lost
+            loan.status = "lost"
+            cp.status = "lost"
+            cp.condition = "lost"
 
-    record_activity(
-        "library",
-        "stocktake_reconciled",
-        f"Confirmed status reconciliation on {updated} copy/copies from stocktake {st.reference_code}.",
-        school_id=school_id,
-        target_type="library_stocktake",
-        target_id=st.reference_code,
-        commit=False,
+        event_name = "book_reported_lost" if return_condition == "lost" else "book_returned"
+        record_activity(
+            "library",
+            event_name,
+            (
+                f"Processed return for copy {cp.accession_number} (loan #{loan.id}): "
+                f"condition={return_condition}, copy_status={cp.status}."
+            ),
+            school_id=school_id,
+            target_type="library_loan",
+            target_id=str(loan.id),
+            commit=False,
+        )
+        db.session.commit()
+        return jsonify({
+            "message": f"Return recorded for copy {cp.accession_number} (condition: {return_condition}).",
+            "loan": _serialize_loan(loan, today=today),
+            "copy": _serialize_copy(cp, include_book=True),
+        }), 200
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+@library.route("/my-loans", methods=["GET"])
+@login_required
+def api_library_student_my_loans():
+    """Student-only endpoint: view own currently borrowed books, overdue status, and full borrowing history."""
+    if not current_user.is_authenticated:
+        return jsonify({"error": "Authentication required.", "code": "UNAUTHORIZED"}), 401
+    if current_user.role != "student":
+        return jsonify({"error": "Student account required.", "code": "STUDENT_REQUIRED"}), 403
+    school_id = get_current_school_id(required=False)
+    if not school_id:
+        return jsonify({"error": "School context required."}), 403
+
+    stu = Student.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+    if not stu:
+        return jsonify({"error": "Student profile not found."}), 404
+
+    today = datetime.date.today()
+    loans = (
+        LibraryLoan.query.filter_by(school_id=school_id, student_id=stu.id)
+        .order_by(LibraryLoan.issue_date.desc(), LibraryLoan.id.desc())
+        .all()
     )
-    db.session.commit()
-    return jsonify({"message": f"Reconciled {updated} copy status(es).", "updated_count": updated})
+    serialized = [_serialize_loan(ln, today=today) for ln in loans]
+    current_loans = [x for x in serialized if x["status"] == "issued"]
+    history_loans = [x for x in serialized if x["status"] != "issued"]
+    overdue_count = sum(1 for x in current_loans if x["is_overdue"])
+
+    return jsonify({
+        "student": {
+            "id": stu.id,
+            "full_name": f"{stu.first_name or ''} {stu.last_name or ''}".strip(),
+            "admission_no": stu.admission_no,
+            "class_name": stu.school_class.name if getattr(stu, "school_class", None) else "",
+        },
+        "summary": {
+            "active_loans": len(current_loans),
+            "overdue_loans": overdue_count,
+            "total_history": len(serialized),
+        },
+        "current_loans": current_loans,
+        "history": history_loans,
+        "all_loans": serialized,
+    })
+
+
+@library.route("/parent/loans", methods=["GET"])
+@login_required
+def api_library_parent_loans():
+    """Parent-only endpoint: view borrowing history & outstanding loans for linked children only."""
+    if not current_user.is_authenticated:
+        return jsonify({"error": "Authentication required.", "code": "UNAUTHORIZED"}), 401
+    if current_user.role != "parent":
+        return jsonify({"error": "Parent account required.", "code": "PARENT_REQUIRED"}), 403
+    school_id = get_current_school_id(required=False)
+    if not school_id:
+        return jsonify({"error": "School context required."}), 403
+
+    parent = Parent.query.filter_by(school_id=school_id, user_id=current_user.id).first()
+    if not parent:
+        return jsonify({"error": "Parent profile not found."}), 404
+
+    links = (
+        ParentStudent.query.filter_by(school_id=school_id, parent_id=parent.id)
+        .all()
+    )
+    linked_students = [
+        lnk.student
+        for lnk in links
+        if lnk.student is not None and lnk.student.school_id == school_id
+    ]
+    linked_ids = {s.id for s in linked_students}
+
+    requested_student_id = request.args.get("student_id", type=int)
+    if requested_student_id is not None:
+        if requested_student_id not in linked_ids:
+            return jsonify({
+                "error": "You are not authorized to view borrowing history for that student.",
+                "code": "CHILD_NOT_LINKED",
+            }), 403
+        linked_students = [s for s in linked_students if s.id == requested_student_id]
+
+    today = datetime.date.today()
+    children_payload = []
+    for stu in linked_students:
+        loans = (
+            LibraryLoan.query.filter_by(school_id=school_id, student_id=stu.id)
+            .order_by(LibraryLoan.issue_date.desc(), LibraryLoan.id.desc())
+            .all()
+        )
+        serialized = [_serialize_loan(ln, today=today) for ln in loans]
+        current_loans = [x for x in serialized if x["status"] == "issued"]
+        history_loans = [x for x in serialized if x["status"] != "issued"]
+        overdue_count = sum(1 for x in current_loans if x["is_overdue"])
+        children_payload.append({
+            "student_id": stu.id,
+            "student_name": f"{stu.first_name or ''} {stu.last_name or ''}".strip(),
+            "admission_no": stu.admission_no,
+            "class_name": stu.school_class.name if getattr(stu, "school_class", None) else "",
+            "summary": {
+                "active_loans": len(current_loans),
+                "overdue_loans": overdue_count,
+                "total_history": len(serialized),
+            },
+            "current_loans": current_loans,
+            "history": history_loans,
+            "all_loans": serialized,
+        })
+
+    return jsonify({"children": children_payload})
