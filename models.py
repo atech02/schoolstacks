@@ -1603,6 +1603,48 @@ class LibraryStocktakeScan(db.Model):
     scanned_by = db.relationship("User", foreign_keys=[scanned_by_user_id])
 
 
+class LibraryLoan(db.Model):
+    """Physical book circulation / loan record (immutable borrowing history)."""
+    __tablename__ = "library_loans"
+
+    id                  = db.Column(db.Integer, primary_key=True)
+    school_id           = db.Column(db.Integer, db.ForeignKey("schools.id"), nullable=False, index=True)
+    copy_id             = db.Column(db.Integer, db.ForeignKey("library_book_copies.id"), nullable=False, index=True)
+    book_id             = db.Column(db.Integer, db.ForeignKey("library_books.id"), nullable=False, index=True)
+    student_id          = db.Column(db.Integer, db.ForeignKey("students.id"), nullable=False, index=True)
+    issued_by_user_id   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    returned_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    issue_date          = db.Column(db.Date, nullable=False, default=date.today)
+    due_date            = db.Column(db.Date, nullable=False)
+    return_date         = db.Column(db.Date, nullable=True)
+    status              = db.Column(db.String(30), nullable=False, default="issued", server_default="issued", index=True)  # issued / returned / lost
+    issue_condition     = db.Column(db.String(30), nullable=True)
+    return_condition    = db.Column(db.String(30), nullable=True)  # good / damaged / lost
+    issue_remarks       = db.Column(db.Text, nullable=True)
+    return_remarks      = db.Column(db.Text, nullable=True)
+    created_at          = db.Column(db.DateTime, default=utc_now)
+    updated_at          = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.Index(
+            "uq_library_loans_active_copy",
+            "school_id",
+            "copy_id",
+            unique=True,
+            postgresql_where=db.text("status = 'issued'"),
+            sqlite_where=db.text("status = 'issued'"),
+        ),
+        db.Index("ix_library_loans_school_status_due", "school_id", "status", "due_date"),
+        db.Index("ix_library_loans_school_student", "school_id", "student_id"),
+    )
+
+    copy        = db.relationship("LibraryBookCopy", foreign_keys=[copy_id])
+    book        = db.relationship("LibraryBook", foreign_keys=[book_id])
+    student     = db.relationship("Student", foreign_keys=[student_id])
+    issued_by   = db.relationship("User", foreign_keys=[issued_by_user_id])
+    returned_by = db.relationship("User", foreign_keys=[returned_by_user_id])
+
+
 # ══════════════════════════════════════════════════════════════════
 #  PHASE 0014 — BOARDING ACCOMMODATION MANAGEMENT
 # ══════════════════════════════════════════════════════════════════

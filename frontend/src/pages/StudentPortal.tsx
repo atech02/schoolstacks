@@ -25,6 +25,7 @@ import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { StudentAssignmentsPanel } from '../components/StudentAssignmentsPanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 import { StudentBoardingPanel } from '../components/PortalBoardingView';
+import { StudentLibraryPanel } from '../components/PortalLibraryView';
 
 const STUDENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'My Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -35,6 +36,7 @@ const STUDENT_NAV: NavItem[] = [
   { id: 'notes', label: 'Classroom Notes', icon: 'bi-journal-bookmark-fill', section: 'LEARNING' },
   { id: 'assignments', label: 'Assignments', icon: 'bi-journal-text', section: 'LEARNING' },
   { id: 'materials', label: 'Study Materials', icon: 'bi-book-half', section: 'LEARNING' },
+  { id: 'library', label: 'My Library Books', icon: 'bi-book', section: 'LEARNING' },
   { id: 'fees', label: 'School Fees & Payments', icon: 'bi-wallet2', section: 'FINANCE' },
   { id: 'announcements', label: 'Announcements', icon: 'bi-megaphone-fill', section: 'COMMUNICATION' },
   { id: 'profile', label: 'My Profile', icon: 'bi-person-circle', section: 'ACCOUNT' },
@@ -917,6 +919,10 @@ export const StudentPortal: React.FC = () => {
 
       {!loading && isBoardingEnabled && activeTab === 'boarding' && (
         <StudentBoardingPanel />
+      )}
+
+      {!loading && activeTab === 'library' && (
+        <StudentLibraryPanel />
       )}
 
       {!loading && activeTab === 'profile' && (
