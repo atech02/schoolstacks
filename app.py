@@ -3,7 +3,7 @@ app.py — SaaS application factory
 """
 import os
 import logging
-from flask import Flask, jsonify, render_template, send_from_directory, request
+from flask import Flask, jsonify, redirect, render_template, send_from_directory, request, url_for
 from flask_login import current_user
 from werkzeug.security import generate_password_hash
 from config import Config, EnvironmentConfigurationError, VALID_APP_ENVS
@@ -36,6 +36,15 @@ def create_app(config_class=Config):
 
     login_manager.login_view = "auth.login"
     login_manager.login_message_category = "warning"
+
+    @login_manager.unauthorized_handler
+    def handle_unauthorized():
+        if request.path.startswith("/api/") or request.path.startswith("/superadmin/api/"):
+            return jsonify({
+                "error": "Authentication required. Please sign in again.",
+                "code": "AUTH_REQUIRED",
+            }), 401
+        return redirect(url_for("auth.login", next=request.url))
 
     @login_manager.user_loader
     def load_user(user_id):

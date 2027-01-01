@@ -124,6 +124,7 @@ export async function apiFetch<T = any>(
   });
 
   let payload: any = null;
+  let unexpectedHtml = false;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     try {
@@ -134,23 +135,36 @@ export async function apiFetch<T = any>(
   } else {
     const text = await response.text();
     if (text.includes('<html') || text.includes('<!doctype') || text.includes('<body')) {
+      unexpectedHtml = true;
+      const redirectedToLogin =
+        response.redirected &&
+        typeof response.url === 'string' &&
+        /\/login(?:[/?#]|$)/.test(response.url);
+      if (redirectedToLogin) {
+        throw new ApiError(
+          'Your session has expired. Please sign in again.',
+          401,
+          false,
+          'AUTH_REQUIRED'
+        );
+      }
       const titleMatch = text.match(/<title>([^<]+)<\/title>/i);
       const cleanTitle = titleMatch ? titleMatch[1].trim() : `HTTP ${response.status}`;
       payload = {
-        message: `Server returned an error (${cleanTitle}). Please try again later.`,
-        error: cleanTitle,
+        message: `Server returned an unexpected HTML response (${cleanTitle}). Please sign in again or retry.`,
+        error: `Unexpected HTML response (${cleanTitle})`,
       };
     } else {
       payload = { message: text.slice(0, 300) };
     }
   }
 
-  if (!response.ok) {
+  if (!response.ok || unexpectedHtml) {
     throw new ApiError(
       payload?.error || payload?.message || `Request failed (${response.status})`,
-      response.status,
+      response.ok ? 502 : response.status,
       Boolean(payload?.subscription_expired),
-      payload?.code,
+      unexpectedHtml ? 'UNEXPECTED_HTML_RESPONSE' : payload?.code,
       payload?.data,
       payload && typeof payload === 'object' ? payload : undefined
     );

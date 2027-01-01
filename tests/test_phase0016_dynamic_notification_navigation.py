@@ -1005,3 +1005,32 @@ def test_metadata_encoder_and_parser_edge_cases():
     assert clean_bad == "Broken"
     assert parsed_bad is None
 
+
+def test_unauthenticated_api_endpoints_return_401_json_not_html_redirect(app_ctx):
+    """Unauthenticated /api/* requests must return HTTP 401 JSON, never 302 HTML redirect to /login."""
+    app = app_ctx["app"]
+    anon = app.test_client()
+
+    for path in (
+        "/api/admin/overview",
+        "/api/notifications",
+        "/api/admin/class-teachers",
+        "/api/library/loans",
+    ):
+        resp = anon.get(path)
+        assert resp.status_code == 401, f"{path} returned {resp.status_code}"
+        assert resp.is_json
+        body = resp.get_json()
+        assert body.get("code") == "AUTH_REQUIRED"
+        assert "error" in body
+
+    post_resp = anon.post("/api/admin/teachers", json={"first_name": "Test"})
+    assert post_resp.status_code == 401
+    assert post_resp.is_json
+    assert post_resp.get_json().get("code") == "AUTH_REQUIRED"
+
+    # Legacy HTML route still redirects to login (302)
+    html_resp = anon.get("/admin/dashboard")
+    assert html_resp.status_code == 302
+
+
