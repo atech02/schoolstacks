@@ -103,6 +103,10 @@ from services import storage_service
 from services.notifications import (
     build_notification_metadata,
     encode_notification_message,
+    resolve_active_school_admin_user_ids,
+    resolve_announcement_recipient_user_ids,
+    resolve_class_subject_teacher_user_ids,
+    resolve_teacher_user_id,
     serialize_notification,
 )
 from services.sms_service import (
@@ -3505,6 +3509,31 @@ def api_admin_manual_payment():
             payment_date=payment_date,
         )
         db.session.add(payment)
+        db.session.flush()
+
+        # FIX 4: Notify student and linked parents transactionally inside the same commit
+        stu_uid, parent_uids = _get_student_and_parent_user_ids(student, school_id)
+        if stu_uid:
+            _send_notification_dedup(
+                stu_uid,
+                school_id,
+                f"Fee payment of K{amount:.2f} received (Receipt: {reference}).",
+                "fee",
+                entity_type="payment",
+                entity_id=payment.id,
+            )
+        student_name = f"{student.first_name} {student.last_name}".strip()
+        for p_uid in parent_uids:
+            _send_notification_dedup(
+                p_uid,
+                school_id,
+                f"Fee payment of K{amount:.2f} confirmed for {student_name} (Receipt: {reference}).",
+                "fee",
+                entity_type="payment",
+                entity_id=payment.id,
+                destination_params={"child_id": student.id},
+            )
+
         record_activity(
             "payment",
             "fee_payment_confirmed",
@@ -3807,20 +3836,21 @@ def api_admin_create_announcement():
     db.session.add(ann)
     db.session.flush()
 
-    student_q = Student.query.filter_by(school_id=school_id)
-    if target_class_id:
-        student_q = student_q.filter_by(class_id=target_class_id)
-    for stu in student_q.all():
-        u = User.query.filter_by(school_id=school_id, username=stu.admission_no).first()
-        if u:
-            send_notification(
-                u.id,
-                school_id,
-                f"New announcement: {title}",
-                "announcement",
-                entity_type="announcement",
-                entity_id=ann.id,
-            )
+    # FIX 1: Notify affected students, linked parents, teachers, and other school admins (deduplicated)
+    recipient_uids = resolve_announcement_recipient_user_ids(
+        school_id,
+        target_class_id=target_class_id,
+        exclude_user_id=current_user.id,
+    )
+    for uid in recipient_uids:
+        send_notification(
+            uid,
+            school_id,
+            f"New announcement: {title}",
+            "announcement",
+            entity_type="announcement",
+            entity_id=ann.id,
+        )
 
     record_activity(
         "announcement",
@@ -5831,10 +5861,14 @@ def api_teacher_results(class_id, subject_id, exam_id):
         commit=False,
     )
     if target_status == "submitted":
-        admin_user = User.query.filter_by(school_id=school_id, role="admin").first()
-        if admin_user:
-            send_notification(
-                admin_user.id,
+        # FIX 2: Notify all active school administrators (deduplicated, school-scoped)
+        admin_uids = resolve_active_school_admin_user_ids(
+            school_id,
+            exclude_user_id=current_user.id if current_user.role == "admin" else None,
+        )
+        for admin_uid in admin_uids:
+            _send_notification_dedup(
+                admin_uid,
                 school_id,
                 f"New exam marks submitted for approval: {subject.name} ({exam.name}) - {saved_count} student(s).",
                 "exam",
@@ -5940,6 +5974,40 @@ def api_teacher_upload_material():
             is_archived=False,
         )
         db.session.add(mat)
+        db.session.flush()
+
+        # FIX 5: Notify eligible students in the affected class and their linked parents
+        class_students = Student.query.filter_by(
+            school_id=school_id,
+            class_id=class_id,
+            status="active",
+        ).all()
+        notified_parent_keys: set[tuple[int, int]] = set()
+        for stu in class_students:
+            stu_uid, p_uids = _get_student_and_parent_user_ids(stu, school_id)
+            if stu_uid:
+                _send_notification_dedup(
+                    stu_uid,
+                    school_id,
+                    f"New study material uploaded: '{title}'.",
+                    "material",
+                    entity_type="material",
+                    entity_id=mat.id,
+                )
+            for p_uid in p_uids:
+                key = (p_uid, stu.id)
+                if key not in notified_parent_keys:
+                    notified_parent_keys.add(key)
+                    _send_notification_dedup(
+                        p_uid,
+                        school_id,
+                        f"New study material for {stu.full_name}: '{title}'.",
+                        "material",
+                        entity_type="material",
+                        entity_id=mat.id,
+                        destination_params={"child_id": stu.id},
+                    )
+
         db.session.commit()
         return jsonify({"message": "Study material uploaded successfully.", "id": mat.id}), 201
     except Exception as exc:
@@ -7049,14 +7117,25 @@ def api_student_submit_assignment(assignment_id):
                 )
             )
 
-        # Notify authoring teacher (deduplicated)
+        # FIX 6: Notify authoring teacher (with staff_no fallback) or class/subject teachers if admin-created
+        target_teacher_uids: list[int] = []
         if assignment.teacher_id:
             t_rec = Teacher.query.filter_by(id=assignment.teacher_id, school_id=school_id).first()
-            if t_rec and t_rec.user_id:
-                verb = "resubmitted" if is_resubmission else "submitted"
-                late_tag = " (Late)" if is_late else ""
+            t_uid = resolve_teacher_user_id(t_rec, school_id)
+            if t_uid:
+                target_teacher_uids.append(t_uid)
+        if not target_teacher_uids:
+            target_teacher_uids = resolve_class_subject_teacher_user_ids(
+                school_id,
+                {assignment.class_id} if assignment.class_id else set(),
+                subject_id=assignment.subject_id,
+            )
+        if target_teacher_uids:
+            verb = "resubmitted" if is_resubmission else "submitted"
+            late_tag = " (Late)" if is_late else ""
+            for t_uid in target_teacher_uids:
                 _send_notification_dedup(
-                    t_rec.user_id,
+                    t_uid,
                     school_id,
                     f"{stu.full_name} ({stu.admission_no}) {verb} '{assignment.title}' (v{next_version}){late_tag}.",
                     "assignment_resubmission" if is_resubmission else "assignment_submission",
@@ -9974,10 +10053,19 @@ def api_admin_results_approve():
             r.remarks = f"Returned for revision: {feedback}"
         r.updated_at = utc_now()
 
+    affected_class_ids: set[int] = set()
+    if class_id:
+        try:
+            affected_class_ids.add(int(class_id))
+        except (ValueError, TypeError):
+            pass
+
     if target_status == "published":
         # Create notifications for students and parents
         for r in results:
             s = db.session.get(Student, r.student_id)
+            if s and s.class_id:
+                affected_class_ids.add(s.class_id)
             if s and s.user_id:
                 send_notification(
                     s.user_id,
@@ -10007,22 +10095,43 @@ def api_admin_results_approve():
                         entity_id=exam.id if exam else None,
                         destination_params={"child_id": s.id} if s else None,
                     )
-    elif target_status == "draft":
-        # Notify the assigned teacher with administrative feedback
-        teacher_assign = TeacherAssignment.query.filter_by(
-            school_id=school_id,
-            class_id=int(class_id) if class_id else None,
+        # FIX 3: Notify responsible subject/class teacher(s) when exam results are published
+        teacher_uids = resolve_class_subject_teacher_user_ids(
+            school_id,
+            affected_class_ids,
             subject_id=subject_id,
-        ).first() if class_id else None
-        teacher_uid = None
-        if teacher_assign and teacher_assign.teacher and teacher_assign.teacher.user_id:
-            teacher_uid = teacher_assign.teacher.user_id
-        if teacher_uid:
-            msg = f"Results for {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) were returned for revision."
-            if feedback:
-                msg += f" Note: {feedback}"
+        )
+        pub_msg = (
+            f"Exam results approved and published: {subject.name if subject else 'Subject'} "
+            f"({exam.name if exam else 'Exam'}) - {len(results)} student(s)."
+        )
+        for t_uid in teacher_uids:
+            _send_notification_dedup(
+                t_uid,
+                school_id,
+                pub_msg,
+                "exam",
+                entity_type="exam",
+                entity_id=exam.id if exam else None,
+            )
+    elif target_status == "draft":
+        # Derive affected classes from results if class_id was not explicitly supplied
+        if not affected_class_ids:
+            for r in results:
+                s = db.session.get(Student, r.student_id)
+                if s and s.class_id:
+                    affected_class_ids.add(s.class_id)
+        teacher_uids = resolve_class_subject_teacher_user_ids(
+            school_id,
+            affected_class_ids,
+            subject_id=subject_id,
+        )
+        msg = f"Results for {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) were returned for revision."
+        if feedback:
+            msg += f" Note: {feedback}"
+        for t_uid in teacher_uids:
             send_notification(
-                teacher_uid,
+                t_uid,
                 school_id,
                 msg,
                 "exam",

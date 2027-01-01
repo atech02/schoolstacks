@@ -112,6 +112,19 @@ export function getNotificationVisualMeta(type?: string | null, category?: strin
   return { icon: 'bi-bell-fill', label: category || 'Notification' };
 }
 
+export const NOTIFICATIONS_SYNC_EVENT = 'schoolstacks:notifications-changed';
+
+export interface NotificationSyncDetail {
+  id?: number;
+  allRead?: boolean;
+}
+
+export function emitNotificationsChanged(detail: NotificationSyncDetail): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent<NotificationSyncDetail>(NOTIFICATIONS_SYNC_EVENT, { detail }));
+  }
+}
+
 export async function markNotificationReadAndResolve(
   note: NotificationItem,
   role?: string | null

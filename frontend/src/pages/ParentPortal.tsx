@@ -24,8 +24,11 @@ import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 import { ParentBoardingPanel } from '../components/PortalBoardingView';
 import { ParentLibraryPanel } from '../components/PortalLibraryView';
 import {
+  NOTIFICATIONS_SYNC_EVENT,
   NotificationItem,
   NotificationListResponse,
+  NotificationSyncDetail,
+  emitNotificationsChanged,
   getNotificationVisualMeta,
   markNotificationReadAndResolve,
 } from '../utils/notifications';
@@ -140,6 +143,28 @@ export const ParentPortal: React.FC = () => {
     loadNotifications();
   }, [loadOverview, loadNotifications]);
 
+  // FIX 7: Keep ParentPortal's local notification list and sidebar badge
+  // synchronised immediately when notifications are marked read from AppLayout's topbar bell.
+  useEffect(() => {
+    const handleSync = (event: Event) => {
+      const detail = (event as CustomEvent<NotificationSyncDetail>).detail;
+      if (!detail) return;
+      if (detail.allRead) {
+        setNotifications((prev) =>
+          prev.some((n) => !n.is_read) ? prev.map((n) => ({ ...n, is_read: true })) : prev
+        );
+      } else if (typeof detail.id === 'number') {
+        setNotifications((prev) =>
+          prev.some((n) => n.id === detail.id && !n.is_read)
+            ? prev.map((n) => (n.id === detail.id ? { ...n, is_read: true } : n))
+            : prev
+        );
+      }
+    };
+    window.addEventListener(NOTIFICATIONS_SYNC_EVENT, handleSync);
+    return () => window.removeEventListener(NOTIFICATIONS_SYNC_EVENT, handleSync);
+  }, []);
+
   const handleParentNotificationClick = async (note: NotificationItem) => {
     if (inFlightNotifIds.current.has(note.id) || openingNotifId !== null) {
       return;
@@ -153,6 +178,9 @@ export const ParentPortal: React.FC = () => {
         user?.role
       );
       setNotifications((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+      if (!note.is_read) {
+        emitNotificationsChanged({ id: note.id });
+      }
       if (typeof unreadCount === 'number') {
         setUnreadNotifications(unreadCount);
       }

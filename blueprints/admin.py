@@ -631,22 +631,22 @@ def create_announcement():
         db.session.add(announcement)
         db.session.flush()
 
-        student_q = Student.query.filter_by(school_id=school_id)
-        if target_class_id:
-            student_q = student_q.filter_by(class_id=target_class_id)
-        for student in student_q.all():
-            user = User.query.filter_by(
-                school_id=school_id, username=student.admission_no
-            ).first()
-            if user:
-                send_notification(
-                    user.id,
-                    school_id,
-                    f"New announcement: {title}",
-                    "announcement",
-                    entity_type="announcement",
-                    entity_id=announcement.id,
-                )
+        from services.notifications import resolve_announcement_recipient_user_ids
+
+        recipient_uids = resolve_announcement_recipient_user_ids(
+            school_id,
+            target_class_id=target_class_id,
+            exclude_user_id=current_user.id,
+        )
+        for uid in recipient_uids:
+            send_notification(
+                uid,
+                school_id,
+                f"New announcement: {title}",
+                "announcement",
+                entity_type="announcement",
+                entity_id=announcement.id,
+            )
 
         db.session.commit()
         flash("Announcement posted successfully!", "success")
