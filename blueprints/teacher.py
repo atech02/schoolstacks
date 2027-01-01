@@ -257,6 +257,7 @@ def upload_material():
             subject_id=subject_id,
         )
         db.session.add(material)
+        db.session.flush()
 
         students = Student.query.filter_by(school_id=school_id, class_id=class_id).all()
         for student in students:
@@ -269,6 +270,8 @@ def upload_material():
                     school_id,
                     f"New material uploaded: {title}",
                     "material",
+                    entity_type="material",
+                    entity_id=material.id,
                 )
 
         db.session.commit()
@@ -502,6 +505,8 @@ def enter_marks(class_id, subject_id, exam_id):
                     school_id,
                     f"Your {subject.name} results have been uploaded",
                     "result",
+                    entity_type="exam",
+                    entity_id=exam_id,
                 )
 
         db.session.commit()

@@ -878,6 +878,13 @@ class Notification(db.Model):
 
     user = db.relationship("User")
 
+    @property
+    def display_message(self) -> str:
+        """Return human-readable message with any structured metadata trailer stripped."""
+        from services.notifications import strip_notification_metadata
+
+        return strip_notification_metadata(self.message)
+
 
 class ActivityLog(db.Model):
     """Structured audit and school activity trail for platform monitoring."""

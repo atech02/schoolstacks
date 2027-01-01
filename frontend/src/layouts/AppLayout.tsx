@@ -6,6 +6,12 @@ import { Badge, Button, Modal } from '../components/ui';
 import { BrandLogo } from '../components/BrandLogo';
 import { UserAvatar } from '../components/ProfileAvatar';
 import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
+import {
+  NotificationItem,
+  NotificationListResponse,
+  getNotificationVisualMeta,
+  markNotificationReadAndResolve,
+} from '../utils/notifications';
 
 export interface NavItem {
   id: string;
@@ -24,7 +30,7 @@ export const AppLayout: React.FC<{
   actions?: React.ReactNode;
   children: React.ReactNode;
 }> = ({ title, subtitle, navItems, activeTab, onSelectTab, actions, children }) => {
-  const { user, school, unreadNotifications, logout, refreshBootstrap } = useAuth();
+  const { user, school, unreadNotifications, setUnreadNotifications, logout, refreshBootstrap } = useAuth();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(() => {
@@ -38,9 +44,12 @@ export const AppLayout: React.FC<{
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
-  const [notifications, setNotifications] = useState<
-    Array<{ id: number; message: string; type: string; is_read: boolean; created_at: string }>
-  >([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notifLoading, setNotifLoading] = useState(false);
+  const [notifError, setNotifError] = useState<string | null>(null);
+  const [openingNotifId, setOpeningNotifId] = useState<number | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const inFlightNotifIds = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     if (!profileMenuOpen) return;
@@ -92,18 +101,63 @@ export const AppLayout: React.FC<{
 
   const openNotifications = async () => {
     setNotifOpen(true);
+    setNotifError(null);
+    setNotifLoading(true);
     try {
-      const res = await apiFetch<{ notifications: any[] }>('/api/notifications');
+      const res = await apiFetch<NotificationListResponse>('/api/notifications');
       setNotifications(res.notifications || []);
+      if (typeof res.unread_notifications === 'number') {
+        setUnreadNotifications(res.unread_notifications);
+      }
     } catch {
-      setNotifications([]);
+      setNotifError('Could not load notifications right now. Please try again.');
+    } finally {
+      setNotifLoading(false);
     }
   };
 
-  const markRead = async (id: number) => {
-    await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
-    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
-    await refreshBootstrap();
+  const handleNotificationClick = async (note: NotificationItem) => {
+    if (inFlightNotifIds.current.has(note.id) || openingNotifId !== null) {
+      return;
+    }
+    inFlightNotifIds.current.add(note.id);
+    setOpeningNotifId(note.id);
+    setNotifError(null);
+    try {
+      const { targetUrl, unreadCount, updatedNote } = await markNotificationReadAndResolve(
+        note,
+        user?.role
+      );
+      setNotifications((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+      if (typeof unreadCount === 'number') {
+        setUnreadNotifications(unreadCount);
+      } else if (!note.is_read) {
+        setUnreadNotifications(Math.max(0, unreadNotifications - 1));
+      }
+      setNotifOpen(false);
+      navigate(targetUrl);
+    } catch {
+      setNotifError('Unable to open this notification right now. Please try again.');
+    } finally {
+      inFlightNotifIds.current.delete(note.id);
+      setOpeningNotifId(null);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (markingAllRead) return;
+    setMarkingAllRead(true);
+    setNotifError(null);
+    try {
+      await apiFetch('/api/notifications/read-all', { method: 'POST' });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setUnreadNotifications(0);
+      await refreshBootstrap();
+    } catch {
+      setNotifError('Could not mark all notifications as read. Please try again.');
+    } finally {
+      setMarkingAllRead(false);
+    }
   };
 
   useEffect(() => {
@@ -510,40 +564,124 @@ export const AppLayout: React.FC<{
       <Modal
         open={notifOpen}
         title="Notifications & Alerts"
-        onClose={() => setNotifOpen(false)}
+        onClose={() => {
+          if (openingNotifId === null) setNotifOpen(false);
+        }}
       >
-        {notifications.length === 0 ? (
+        {notifError && (
+          <div className="alert alert-danger py-2 px-3 small mb-3 d-flex align-items-center justify-content-between gap-2">
+            <span>{notifError}</span>
+            <button
+              type="button"
+              className="btn-close btn-close-sm"
+              aria-label="Dismiss"
+              onClick={() => setNotifError(null)}
+            />
+          </div>
+        )}
+        {notifications.some((n) => !n.is_read) && (
+          <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
+            <span className="text-muted small">Click any notification to open it directly</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={markingAllRead || openingNotifId !== null}
+              onClick={handleMarkAllRead}
+            >
+              {markingAllRead ? 'Updating...' : 'Mark All Read'}
+            </Button>
+          </div>
+        )}
+        {notifLoading && notifications.length === 0 ? (
+          <div className="text-center py-4 text-muted small">Loading notifications...</div>
+        ) : notifications.length === 0 ? (
           <div className="text-center py-4 text-muted small">
             You have no notifications yet.
           </div>
         ) : (
           <div className="d-flex flex-column gap-2">
-            {notifications.map((n) => (
-              <div
-                key={n.id}
-                className="p-3 rounded-3 d-flex justify-content-between align-items-start gap-2"
-                style={{
-                  background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.14)',
-                  border: '1px solid var(--color-border)',
-                }}
-              >
-                <div>
-                  <div className="fw-semibold small" style={{ color: 'var(--color-strong-blue)' }}>
-                    {n.message}
+            {notifications.map((n) => {
+              const meta = getNotificationVisualMeta(n.type, n.category);
+              const isOpening = openingNotifId === n.id;
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  disabled={openingNotifId !== null}
+                  onClick={() => handleNotificationClick(n)}
+                  className="p-3 rounded-3 d-flex justify-content-between align-items-start gap-3 text-start w-100"
+                  style={{
+                    background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.14)',
+                    border: n.is_read
+                      ? '1px solid #E5E8EF'
+                      : '1px solid rgba(255, 184, 0, 0.55)',
+                    cursor: openingNotifId !== null ? 'wait' : 'pointer',
+                    transition: 'transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease',
+                    opacity: openingNotifId !== null && !isOpening ? 0.65 : 1,
+                    fontFamily: 'Inter, sans-serif',
+                  }}
+                >
+                  <div className="d-flex align-items-start gap-2 flex-grow-1 min-w-0">
+                    <span
+                      className="d-inline-flex align-items-center justify-content-center rounded-circle flex-shrink-0 mt-1"
+                      style={{
+                        width: 30,
+                        height: 30,
+                        background: n.is_read ? '#E5E8EF' : '#002583',
+                        color: n.is_read ? '#002583' : '#FFB800',
+                      }}
+                    >
+                      <i className={`bi ${meta.icon}`} style={{ fontSize: 13 }} />
+                    </span>
+                    <div className="min-w-0 flex-grow-1">
+                      <div className="d-flex align-items-center gap-2 mb-1 flex-wrap">
+                        <span
+                          className="fw-semibold"
+                          style={{
+                            fontSize: '11px',
+                            color: '#002583',
+                            textTransform: 'uppercase',
+                            letterSpacing: '0.03em',
+                          }}
+                        >
+                          {meta.label}
+                        </span>
+                        {!n.is_read && (
+                          <span
+                            className="rounded-circle d-inline-block"
+                            style={{ width: 7, height: 7, background: '#FFB800' }}
+                            aria-label="Unread"
+                          />
+                        )}
+                      </div>
+                      <div
+                        className={n.is_read ? 'small text-dark' : 'fw-semibold small'}
+                        style={{ color: n.is_read ? undefined : '#002583' }}
+                      >
+                        {n.message}
+                      </div>
+                      <div className="text-muted mt-1" style={{ fontSize: 'var(--font-size-xs)' }}>
+                        {n.created_at ? new Date(n.created_at).toLocaleString() : ''}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-muted" style={{ fontSize: 'var(--font-size-xs)' }}>
-                    {n.created_at ? new Date(n.created_at).toLocaleString() : ''}
+                  <div className="d-flex align-items-center gap-2 flex-shrink-0 align-self-center">
+                    {isOpening ? (
+                      <Badge variant="blue">Opening...</Badge>
+                    ) : n.is_read ? (
+                      <Badge variant="neutral">Read</Badge>
+                    ) : (
+                      <Badge variant="mustard">New</Badge>
+                    )}
+                    <i
+                      className="bi bi-chevron-right text-muted"
+                      style={{ fontSize: 14 }}
+                      aria-hidden="true"
+                    />
                   </div>
-                </div>
-                {!n.is_read ? (
-                  <Button size="sm" variant="outline" onClick={() => markRead(n.id)}>
-                    Mark Read
-                  </Button>
-                ) : (
-                  <Badge variant="neutral">Read</Badge>
-                )}
-              </div>
-            ))}
+                </button>
+              );
+            })}
           </div>
         )}
       </Modal>

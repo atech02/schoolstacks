@@ -100,6 +100,11 @@ from utils import (
 )
 from services.lipila import LipilaClient, LipilaError, normalize_zambia_phone
 from services import storage_service
+from services.notifications import (
+    build_notification_metadata,
+    encode_notification_message,
+    serialize_notification,
+)
 from services.sms_service import (
     send_school_sms,
     send_sms,
@@ -549,10 +554,15 @@ def bootstrap():
         current_school = db.session.get(School, current_user.school_id)
 
     unread_count = 0
-    if current_user.is_authenticated and current_user.school_id:
-        unread_count = Notification.query.filter_by(
-            school_id=current_user.school_id, user_id=current_user.id, is_read=False
-        ).count()
+    if current_user.is_authenticated:
+        if current_user.school_id:
+            unread_count = Notification.query.filter_by(
+                school_id=current_user.school_id, user_id=current_user.id, is_read=False
+            ).count()
+        elif current_user.role == "superadmin":
+            unread_count = Notification.query.filter_by(
+                user_id=current_user.id, is_read=False
+            ).count()
 
     client = LipilaClient()
     return jsonify({
@@ -3795,6 +3805,7 @@ def api_admin_create_announcement():
         user_id=current_user.id,
     )
     db.session.add(ann)
+    db.session.flush()
 
     student_q = Student.query.filter_by(school_id=school_id)
     if target_class_id:
@@ -3802,7 +3813,14 @@ def api_admin_create_announcement():
     for stu in student_q.all():
         u = User.query.filter_by(school_id=school_id, username=stu.admission_no).first()
         if u:
-            send_notification(u.id, school_id, f"New announcement: {title}", "announcement")
+            send_notification(
+                u.id,
+                school_id,
+                f"New announcement: {title}",
+                "announcement",
+                entity_type="announcement",
+                entity_id=ann.id,
+            )
 
     record_activity(
         "announcement",
@@ -4795,6 +4813,9 @@ def api_teacher_attendance(class_id):
                         school_id,
                         f"Attendance Alert: {s.first_name} {s.last_name} was marked {status.lower()} on {date_obj.isoformat()}.",
                         "attendance",
+                        entity_type="attendance",
+                        entity_id=s.id,
+                        destination_params={"child_id": s.id, "date": date_obj.isoformat()},
                     )
 
     att_session.present_count = present_c
@@ -4839,19 +4860,46 @@ def api_teacher_attendance(class_id):
 _PREVIEWABLE_SUBMISSION_EXTS = {"pdf", "png", "jpg", "jpeg"}
 
 
-def _send_notification_dedup(user_id: int | None, school_id: int, message: str, notif_type: str) -> bool:
+def _send_notification_dedup(
+    user_id: int | None,
+    school_id: int,
+    message: str,
+    notif_type: str,
+    *,
+    entity_type: str | None = None,
+    entity_id: int | None = None,
+    destination: str | None = None,
+    destination_params: dict | None = None,
+) -> bool:
     """Queue a notification only if an identical (school_id, user_id, type, message) does not already exist."""
     if not user_id or not school_id or not message:
         return False
-    exists = Notification.query.filter_by(
-        school_id=school_id,
-        user_id=user_id,
-        type=notif_type,
-        message=message,
+    metadata = build_notification_metadata(
+        entity_type=entity_type,
+        entity_id=entity_id,
+        destination=destination,
+        destination_params=destination_params,
+    )
+    encoded_msg = encode_notification_message(message, metadata)
+    candidates = [encoded_msg] if encoded_msg == message else [encoded_msg, message]
+    exists = Notification.query.filter(
+        Notification.school_id == school_id,
+        Notification.user_id == user_id,
+        Notification.type == notif_type,
+        Notification.message.in_(candidates),
     ).first()
     if exists:
         return False
-    send_notification(user_id, school_id, message, notif_type)
+    send_notification(
+        user_id,
+        school_id,
+        message,
+        notif_type,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        destination=destination,
+        destination_params=destination_params,
+    )
     return True
 
 
@@ -5057,6 +5105,8 @@ def _emit_deadline_notifications_for_student(
                     school_id,
                     f"Overdue assignment: '{a.title}' (due {dl_label}) has not been submitted yet.",
                     "assignment_overdue",
+                    entity_type="assignment",
+                    entity_id=a.id,
                 ):
                     created_any = True
             for p_uid in parent_uids:
@@ -5065,6 +5115,9 @@ def _emit_deadline_notifications_for_student(
                     school_id,
                     f"Missing assignment submission: {student.full_name} has not submitted '{a.title}' (due {dl_label}).",
                     "assignment_missing",
+                    entity_type="assignment",
+                    entity_id=a.id,
+                    destination_params={"child_id": student.id},
                 ):
                     created_any = True
         elif (dl - now) <= datetime.timedelta(hours=48):
@@ -5074,6 +5127,8 @@ def _emit_deadline_notifications_for_student(
                     school_id,
                     f"Upcoming assignment deadline: '{a.title}' is due on {dl_label}.",
                     "assignment_deadline",
+                    entity_type="assignment",
+                    entity_id=a.id,
                 ):
                     created_any = True
             for p_uid in parent_uids:
@@ -5082,6 +5137,9 @@ def _emit_deadline_notifications_for_student(
                     school_id,
                     f"Upcoming deadline for {student.full_name}: '{a.title}' is due on {dl_label}.",
                     "assignment_deadline",
+                    entity_type="assignment",
+                    entity_id=a.id,
+                    destination_params={"child_id": student.id},
                 ):
                     created_any = True
 
@@ -5275,6 +5333,8 @@ def api_teacher_create_assignment():
                     school_id,
                     f"New {subj_obj.name} assignment: '{title}' (Due: {due_label}).",
                     "assignment",
+                    entity_type="assignment",
+                    entity_id=a.id,
                 )
             for p_uid in p_uids:
                 key = (p_uid, stu.id)
@@ -5285,6 +5345,9 @@ def api_teacher_create_assignment():
                         school_id,
                         f"New {subj_obj.name} assignment for {stu.full_name}: '{title}' (Due: {due_label}).",
                         "assignment",
+                        entity_type="assignment",
+                        entity_id=a.id,
+                        destination_params={"child_id": stu.id},
                     )
 
         record_activity(
@@ -5576,9 +5639,25 @@ def api_teacher_grade_submission(submission_id):
             n_type = "assignment_graded"
 
         if stu_uid:
-            _send_notification_dedup(stu_uid, school_id, stu_msg, n_type)
+            _send_notification_dedup(
+                stu_uid,
+                school_id,
+                stu_msg,
+                n_type,
+                entity_type="assignment",
+                entity_id=assignment.id,
+                destination_params={"submission_id": sub.id},
+            )
         for p_uid in parent_uids:
-            _send_notification_dedup(p_uid, school_id, par_msg, n_type)
+            _send_notification_dedup(
+                p_uid,
+                school_id,
+                par_msg,
+                n_type,
+                entity_type="assignment",
+                entity_id=assignment.id,
+                destination_params={"child_id": stu.id, "submission_id": sub.id},
+            )
 
     record_activity(
         "academic",
@@ -5759,6 +5838,8 @@ def api_teacher_results(class_id, subject_id, exam_id):
                 school_id,
                 f"New exam marks submitted for approval: {subject.name} ({exam.name}) - {saved_count} student(s).",
                 "exam",
+                entity_type="exam",
+                entity_id=exam.id,
             )
     db.session.commit()
     return jsonify({
@@ -6979,6 +7060,9 @@ def api_student_submit_assignment(assignment_id):
                     school_id,
                     f"{stu.full_name} ({stu.admission_no}) {verb} '{assignment.title}' (v{next_version}){late_tag}.",
                     "assignment_resubmission" if is_resubmission else "assignment_submission",
+                    entity_type="assignment",
+                    entity_id=assignment.id,
+                    destination_params={"submission_id": sub.id},
                 )
 
         record_activity(
@@ -8144,39 +8228,68 @@ def api_billing_receipt(payment_id):
 #  NOTIFICATIONS
 # ══════════════════════════════════════════════════════════════════
 
+def _user_notifications_query():
+    """Return a strictly tenant- and user-scoped Notification query for current_user."""
+    if current_user.school_id:
+        return Notification.query.filter_by(
+            school_id=current_user.school_id,
+            user_id=current_user.id,
+        )
+    if current_user.role == "superadmin":
+        return Notification.query.filter_by(user_id=current_user.id)
+    return None
+
+
 @api.route("/notifications", methods=["GET"])
 @login_required
 def api_notifications():
-    if not current_user.school_id:
-        return jsonify({"notifications": []})
+    query = _user_notifications_query()
+    if query is None:
+        return jsonify({"notifications": [], "unread_notifications": 0})
     notes = (
-        Notification.query.filter_by(school_id=current_user.school_id, user_id=current_user.id)
-        .order_by(Notification.created_at.desc())
+        query.order_by(Notification.created_at.desc(), Notification.id.desc())
         .limit(50)
         .all()
     )
+    unread_count = query.filter_by(is_read=False).count()
     return jsonify({
-        "notifications": [
-            {
-                "id": n.id,
-                "message": n.message,
-                "type": n.type,
-                "is_read": n.is_read,
-                "created_at": n.created_at.isoformat() if n.created_at else None,
-            }
-            for n in notes
-        ]
+        "notifications": [serialize_notification(n, current_user) for n in notes],
+        "unread_notifications": unread_count,
     })
 
 
 @api.route("/notifications/<int:note_id>/read", methods=["POST"])
 @login_required
 def api_mark_notification_read(note_id):
-    school_id = get_current_school_id()
-    note = Notification.query.filter_by(id=note_id, school_id=school_id, user_id=current_user.id).first_or_404()
-    note.is_read = True
+    query = _user_notifications_query()
+    if query is None:
+        return jsonify({"error": "Notification not found."}), 404
+    note = query.filter_by(id=note_id).first_or_404()
+    if not note.is_read:
+        note.is_read = True
+        db.session.commit()
+    unread_count = query.filter_by(is_read=False).count()
+    serialized = serialize_notification(note, current_user)
+    return jsonify({
+        "message": "Notification marked as read.",
+        "notification": serialized,
+        "target_url": serialized["target_url"],
+        "unread_notifications": unread_count,
+    })
+
+
+@api.route("/notifications/read-all", methods=["POST"])
+@login_required
+def api_mark_all_notifications_read():
+    query = _user_notifications_query()
+    if query is None:
+        return jsonify({"message": "All notifications marked as read.", "unread_notifications": 0})
+    query.filter_by(is_read=False).update({"is_read": True}, synchronize_session=False)
     db.session.commit()
-    return jsonify({"message": "Notification marked as read."})
+    return jsonify({
+        "message": "All notifications marked as read.",
+        "unread_notifications": 0,
+    })
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -9871,6 +9984,8 @@ def api_admin_results_approve():
                     school_id,
                     f"Exam Results Published: {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) - Score: {r.marks}",
                     "exam",
+                    entity_type="exam",
+                    entity_id=exam.id if exam else None,
                 )
             # Notify parents (via foreign key or junction table)
             parent_ids = set()
@@ -9888,6 +10003,9 @@ def api_admin_results_approve():
                         school_id,
                         f"Exam Results Published for {s.first_name}: {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) - Score: {r.marks}",
                         "exam",
+                        entity_type="exam",
+                        entity_id=exam.id if exam else None,
+                        destination_params={"child_id": s.id} if s else None,
                     )
     elif target_status == "draft":
         # Notify the assigned teacher with administrative feedback
@@ -9903,7 +10021,14 @@ def api_admin_results_approve():
             msg = f"Results for {subject.name if subject else 'Subject'} ({exam.name if exam else 'Exam'}) were returned for revision."
             if feedback:
                 msg += f" Note: {feedback}"
-            send_notification(teacher_uid, school_id, msg, "exam")
+            send_notification(
+                teacher_uid,
+                school_id,
+                msg,
+                "exam",
+                entity_type="exam",
+                entity_id=exam.id if exam else None,
+            )
 
     record_activity(
         "exam",
@@ -13450,7 +13575,14 @@ def api_process_calendar_reminders():
                 date_label = ev.start_datetime.strftime("%Y-%m-%d" if ev.all_day else "%Y-%m-%d %H:%M UTC")
                 msg = f"Upcoming {ev.category}: '{ev.title}' on {date_label}."
                 for uid in _resolve_event_recipient_user_ids(ev, sid):
-                    if _send_notification_dedup(uid, sid, msg, "calendar_reminder"):
+                    if _send_notification_dedup(
+                        uid,
+                        sid,
+                        msg,
+                        "calendar_reminder",
+                        entity_type="calendar_event",
+                        entity_id=ev.id,
+                    ):
                         event_reminders_created += 1
 
         # 2. Upcoming Exam reminders
@@ -13475,7 +13607,14 @@ def api_process_calendar_reminders():
                         recipients.add(stu_uid)
                     recipients.update(p_uids)
                 for uid in recipients:
-                    if _send_notification_dedup(uid, sid, msg, "exam_reminder"):
+                    if _send_notification_dedup(
+                        uid,
+                        sid,
+                        msg,
+                        "exam_reminder",
+                        entity_type="exam",
+                        entity_id=ex.id,
+                    ):
                         exam_reminders_created += 1
 
         # 3. Assignment deadline & overdue reminders (Phase 0009 integration)

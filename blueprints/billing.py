@@ -318,17 +318,35 @@ def _settle_fee_payment(payment: Payment, new_status: str, transaction_id: str =
 
         locked = db.session.query(Payment).filter_by(id=payment_id).populate_existing().first()
 
-        def _notify_fee_once(uid: int | None, msg: str):
+        from services.notifications import build_notification_metadata, encode_notification_message
+
+        def _notify_fee_once(uid: int | None, msg: str, *, child_id: int | None = None):
             if not uid or not msg:
                 return
-            existing = Notification.query.filter_by(
-                school_id=locked.school_id,
-                user_id=uid,
-                type="fee",
-                message=msg,
+            dest_params = {"child_id": child_id} if child_id else None
+            meta = build_notification_metadata(
+                entity_type="payment",
+                entity_id=locked.id,
+                destination_params=dest_params,
+            )
+            encoded = encode_notification_message(msg, meta)
+            candidates = [encoded] if encoded == msg else [encoded, msg]
+            existing = Notification.query.filter(
+                Notification.school_id == locked.school_id,
+                Notification.user_id == uid,
+                Notification.type == "fee",
+                Notification.message.in_(candidates),
             ).first()
             if not existing:
-                send_notification(uid, locked.school_id, msg, "fee")
+                send_notification(
+                    uid,
+                    locked.school_id,
+                    msg,
+                    "fee",
+                    entity_type="payment",
+                    entity_id=locked.id,
+                    destination_params=dest_params,
+                )
 
         student = Student.query.filter_by(id=locked.student_id, school_id=locked.school_id).first()
         if student:
@@ -364,7 +382,7 @@ def _settle_fee_payment(payment: Payment, new_status: str, transaction_id: str =
                 f"{student_name} (Receipt: {locked.reference})."
             )
             for p_uid in parent_user_ids:
-                _notify_fee_once(p_uid, parent_msg)
+                _notify_fee_once(p_uid, parent_msg, child_id=student.id)
 
         adm_label = student.admission_no if student else f"ID:{locked.student_id}"
         record_activity(

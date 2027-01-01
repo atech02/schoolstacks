@@ -8,6 +8,7 @@ interface AuthContextValue {
   school: SchoolInfo | null;
   schools: Array<{ id: number; name: string; subdomain: string }>;
   unreadNotifications: number;
+  setUnreadNotifications: (count: number) => void;
   pricing: BootstrapPayload['pricing'] | null;
   refreshBootstrap: () => Promise<BootstrapPayload | null>;
   logout: () => Promise<void>;
@@ -20,6 +21,7 @@ const AuthContext = createContext<AuthContextValue>({
   school: null,
   schools: [],
   unreadNotifications: 0,
+  setUnreadNotifications: () => {},
   pricing: null,
   refreshBootstrap: async () => null,
   logout: async () => {},
@@ -45,6 +47,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshBootstrap();
   }, [refreshBootstrap]);
 
+  const setUnreadNotifications = useCallback((count: number) => {
+    const safeCount = Math.max(0, Number.isFinite(count) ? Math.floor(count) : 0);
+    setData((prev) => (prev ? { ...prev, unread_notifications: safeCount } : prev));
+  }, []);
+
   const logout = useCallback(async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' });
     await refreshBootstrap();
@@ -59,6 +66,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         school: data?.school || null,
         schools: data?.schools || [],
         unreadNotifications: data?.unread_notifications || 0,
+        setUnreadNotifications,
         pricing: data?.pricing || null,
         refreshBootstrap,
         logout,
