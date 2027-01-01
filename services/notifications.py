@@ -29,6 +29,7 @@ from models import (
     Announcement,
     Assignment,
     CalendarEvent,
+    ClassTeacherAllocation,
     Exam,
     LibraryLoan,
     Material,
@@ -39,6 +40,7 @@ from models import (
     School,
     Student,
     Teacher,
+    TeacherAssignment,
     User,
 )
 
@@ -1435,3 +1437,225 @@ def serialize_notification(note: Notification, user: User) -> dict[str, Any]:
         "fallback_used": dest["fallback_used"],
         "resolution_source": dest["resolution_source"],
     }
+
+
+# ── Tenant-Scoped Recipient Resolution Helpers (Phase 0016.1 Remediation) ───
+
+_INACTIVE_ACCOUNT_STATUSES = frozenset({"inactive", "suspended", "disabled", "archived"})
+
+
+def _is_active_user(user: User | None) -> bool:
+    if not user:
+        return False
+    status = (getattr(user, "account_status", None) or "active").strip().lower()
+    return status not in _INACTIVE_ACCOUNT_STATUSES
+
+
+def resolve_teacher_user_id(teacher: Teacher | None, school_id: int) -> int | None:
+    """
+    Resolve an active User.id for a Teacher strictly within ``school_id``.
+    Prefers ``teacher.user_id``, falling back to ``User(username=teacher.staff_no)``.
+    """
+    if not teacher or not school_id or teacher.school_id != school_id:
+        return None
+    if teacher.is_active is False:
+        return None
+    if teacher.user_id:
+        u = User.query.filter_by(id=teacher.user_id, school_id=school_id).first()
+        if _is_active_user(u):
+            return u.id
+    if teacher.staff_no:
+        u = User.query.filter_by(
+            school_id=school_id,
+            username=teacher.staff_no,
+            role="teacher",
+        ).first()
+        if _is_active_user(u):
+            return u.id
+    return None
+
+
+def resolve_student_user_id(student: Student | None, school_id: int) -> int | None:
+    """Resolve an active User.id for a Student strictly within ``school_id``."""
+    if not student or not school_id or student.school_id != school_id:
+        return None
+    if student.user_id:
+        u = User.query.filter_by(id=student.user_id, school_id=school_id).first()
+        if _is_active_user(u):
+            return u.id
+    if student.admission_no:
+        u = User.query.filter_by(
+            school_id=school_id,
+            username=student.admission_no,
+        ).first()
+        if _is_active_user(u):
+            return u.id
+    return None
+
+
+def resolve_student_linked_parent_user_ids(student: Student | None, school_id: int) -> list[int]:
+    """
+    Resolve deduplicated active parent User.ids linked to ``student`` in ``school_id``
+    via both ``ParentStudent`` and legacy ``Student.parent_id``.
+    """
+    if not student or not school_id or student.school_id != school_id:
+        return []
+    parent_ids: list[int] = []
+    seen_pids: set[int] = set()
+
+    for lk in ParentStudent.query.filter_by(school_id=school_id, student_id=student.id).all():
+        if lk.parent_id and lk.parent_id not in seen_pids:
+            seen_pids.add(lk.parent_id)
+            parent_ids.append(lk.parent_id)
+    if student.parent_id and student.parent_id not in seen_pids:
+        seen_pids.add(student.parent_id)
+        parent_ids.append(student.parent_id)
+
+    uids: list[int] = []
+    seen_uids: set[int] = set()
+    for pid in parent_ids:
+        p = Parent.query.filter_by(id=pid, school_id=school_id).first()
+        if not p or not p.user_id:
+            continue
+        u = User.query.filter_by(id=p.user_id, school_id=school_id).first()
+        if _is_active_user(u) and u.id not in seen_uids:
+            seen_uids.add(u.id)
+            uids.append(u.id)
+    return uids
+
+
+def resolve_active_school_admin_user_ids(
+    school_id: int,
+    *,
+    exclude_user_id: int | None = None,
+) -> list[int]:
+    """Return deduplicated active school admin User.ids strictly within ``school_id``."""
+    if not school_id:
+        return []
+    uids: list[int] = []
+    seen: set[int] = set()
+    for u in (
+        User.query.filter_by(school_id=school_id, role="admin")
+        .order_by(User.id.asc())
+        .all()
+    ):
+        if exclude_user_id is not None and u.id == exclude_user_id:
+            continue
+        if _is_active_user(u) and u.id not in seen:
+            seen.add(u.id)
+            uids.append(u.id)
+    return uids
+
+
+def resolve_class_subject_teacher_user_ids(
+    school_id: int,
+    class_ids: set[int] | list[int],
+    *,
+    subject_id: int | None = None,
+    include_class_teachers: bool = False,
+) -> list[int]:
+    """
+    Resolve deduplicated active teacher User.ids responsible for ``class_ids``
+    (and optional ``subject_id``) strictly within ``school_id``.
+    """
+    if not school_id:
+        return []
+    clean_cids = [cid for cid in class_ids if isinstance(cid, int) and cid > 0]
+    uids: list[int] = []
+    seen: set[int] = set()
+
+    if clean_cids:
+        ta_q = TeacherAssignment.query.filter(
+            TeacherAssignment.school_id == school_id,
+            TeacherAssignment.class_id.in_(clean_cids),
+        )
+        if subject_id is not None:
+            ta_q = ta_q.filter(TeacherAssignment.subject_id == subject_id)
+        for ta in ta_q.all():
+            t = Teacher.query.filter_by(id=ta.teacher_id, school_id=school_id).first()
+            uid = resolve_teacher_user_id(t, school_id)
+            if uid and uid not in seen:
+                seen.add(uid)
+                uids.append(uid)
+
+        if include_class_teachers or subject_id is None:
+            for alloc in ClassTeacherAllocation.query.filter(
+                ClassTeacherAllocation.school_id == school_id,
+                ClassTeacherAllocation.class_id.in_(clean_cids),
+                ClassTeacherAllocation.status == "active",
+            ).all():
+                t = Teacher.query.filter_by(id=alloc.teacher_id, school_id=school_id).first()
+                uid = resolve_teacher_user_id(t, school_id)
+                if uid and uid not in seen:
+                    seen.add(uid)
+                    uids.append(uid)
+    elif subject_id is not None:
+        for ta in TeacherAssignment.query.filter_by(
+            school_id=school_id,
+            subject_id=subject_id,
+        ).all():
+            t = Teacher.query.filter_by(id=ta.teacher_id, school_id=school_id).first()
+            uid = resolve_teacher_user_id(t, school_id)
+            if uid and uid not in seen:
+                seen.add(uid)
+                uids.append(uid)
+
+    return uids
+
+
+def resolve_announcement_recipient_user_ids(
+    school_id: int,
+    *,
+    target_class_id: int | None = None,
+    exclude_user_id: int | None = None,
+) -> list[int]:
+    """
+    Resolve deduplicated recipient User.ids for an announcement in ``school_id``:
+    - Students (active in school or target class; prefers Student.user_id with admission_no fallback)
+    - Linked Parents of affected students (both ParentStudent and Student.parent_id)
+    - Teachers (all active school teachers for school-wide; assigned class teachers for class-specific)
+    - Other active School Admins for school-wide announcements
+    Always excludes ``exclude_user_id`` (creator) and enforces strict ``school_id`` isolation.
+    """
+    if not school_id:
+        return []
+
+    uids: list[int] = []
+    seen: set[int] = set()
+
+    def _add(uid: int | None) -> None:
+        if uid and uid != exclude_user_id and uid not in seen:
+            seen.add(uid)
+            uids.append(uid)
+
+    # 1. Affected students & their linked parents
+    student_q = Student.query.filter_by(school_id=school_id)
+    if target_class_id is not None:
+        student_q = student_q.filter_by(class_id=target_class_id)
+    for stu in student_q.all():
+        if (getattr(stu, "status", None) or "active").lower() in _INACTIVE_ACCOUNT_STATUSES:
+            continue
+        _add(resolve_student_user_id(stu, school_id))
+        for p_uid in resolve_student_linked_parent_user_ids(stu, school_id):
+            _add(p_uid)
+
+    # 2. Teachers (class-assigned or school-wide)
+    if target_class_id is not None:
+        for t_uid in resolve_class_subject_teacher_user_ids(
+            school_id,
+            {target_class_id},
+            subject_id=None,
+            include_class_teachers=True,
+        ):
+            _add(t_uid)
+    else:
+        for t in Teacher.query.filter_by(school_id=school_id, is_active=True).all():
+            _add(resolve_teacher_user_id(t, school_id))
+        for u in User.query.filter_by(school_id=school_id, role="teacher").all():
+            if _is_active_user(u):
+                _add(u.id)
+        # 3. Other active school admins for school-wide announcements
+        for a_uid in resolve_active_school_admin_user_ids(school_id, exclude_user_id=exclude_user_id):
+            _add(a_uid)
+
+    return uids

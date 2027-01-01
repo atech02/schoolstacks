@@ -9,6 +9,7 @@ import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import {
   NotificationItem,
   NotificationListResponse,
+  emitNotificationsChanged,
   getNotificationVisualMeta,
   markNotificationReadAndResolve,
 } from '../utils/notifications';
@@ -129,6 +130,9 @@ export const AppLayout: React.FC<{
         user?.role
       );
       setNotifications((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+      if (!note.is_read) {
+        emitNotificationsChanged({ id: note.id });
+      }
       if (typeof unreadCount === 'number') {
         setUnreadNotifications(unreadCount);
       } else if (!note.is_read) {
@@ -151,6 +155,7 @@ export const AppLayout: React.FC<{
     try {
       await apiFetch('/api/notifications/read-all', { method: 'POST' });
       setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      emitNotificationsChanged({ allRead: true });
       setUnreadNotifications(0);
       await refreshBootstrap();
     } catch {
