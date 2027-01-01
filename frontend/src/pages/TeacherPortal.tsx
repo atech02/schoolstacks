@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
@@ -103,8 +104,10 @@ export function shouldAutoEnterResultsEditMode(params: {
 }
 
 export const TeacherPortal: React.FC = () => {
+  const [searchParams] = useSearchParams();
   const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
+  const lastOpenedAssignmentParamRef = useRef<number | null>(null);
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
@@ -177,6 +180,31 @@ export const TeacherPortal: React.FC = () => {
   });
   const [assignFile, setAssignFile] = useState<File | null>(null);
   const [subsModal, setSubsModal] = useState<any>(null);
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    const validTeacherTabs = new Set([
+      ...TEACHER_NAV.map((i) => i.id),
+      ...(user?.is_librarian || user?.has_library_access ? ['library'] : []),
+    ]);
+    if (tabParam && validTeacherTabs.has(tabParam)) {
+      setActiveTab(tabParam);
+    }
+    const assignParam = searchParams.get('assignment_id');
+    const parsedAssign = assignParam && /^\d+$/.test(assignParam) ? Number(assignParam) : null;
+    if (
+      tabParam === 'assignments' &&
+      parsedAssign &&
+      lastOpenedAssignmentParamRef.current !== parsedAssign
+    ) {
+      lastOpenedAssignmentParamRef.current = parsedAssign;
+      apiFetch(`/api/teacher/submissions/${parsedAssign}`)
+        .then((res) => setSubsModal(res))
+        .catch(() => {});
+    } else if (!parsedAssign) {
+      lastOpenedAssignmentParamRef.current = null;
+    }
+  }, [searchParams, user?.is_librarian, user?.has_library_access]);
 
   // Material upload form
   const [matTitle, setMatTitle] = useState('');

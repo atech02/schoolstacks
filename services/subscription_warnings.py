@@ -434,12 +434,22 @@ def _tx2_deliver_in_app_notifications(
                 db.session.rollback()
                 continue
 
+            from services.notifications import build_notification_metadata, encode_notification_message
+
             now = utc_now()
+            structured_msg = encode_notification_message(
+                in_app_msg,
+                build_notification_metadata(
+                    entity_type="subscription",
+                    entity_id=warning_id,
+                    destination="/billing/plans",
+                ),
+            )
             db.session.add(
                 Notification(
                     school_id=school_id,
                     user_id=admin.id,
-                    message=in_app_msg,
+                    message=structured_msg,
                     type="subscription_expiry_warning",
                 )
             )

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
@@ -23,6 +23,12 @@ import { UnifiedProfilePanel } from '../components/UnifiedProfilePanel';
 import { AcademicCalendarPanel } from '../components/AcademicCalendarPanel';
 import { ParentBoardingPanel } from '../components/PortalBoardingView';
 import { ParentLibraryPanel } from '../components/PortalLibraryView';
+import {
+  NotificationItem,
+  NotificationListResponse,
+  getNotificationVisualMeta,
+  markNotificationReadAndResolve,
+} from '../utils/notifications';
 
 const PARENT_NAV: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'bi-grid-1x2-fill', section: 'OVERVIEW' },
@@ -44,7 +50,8 @@ const PARENT_NAV: NavItem[] = [
 
 export const ParentPortal: React.FC = () => {
   const navigate = useNavigate();
-  const { user, school, refreshBootstrap } = useAuth();
+  const [searchParams] = useSearchParams();
+  const { user, school, setUnreadNotifications } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
   const [selectedChildId, setSelectedChildId] = useState<number | null>(null);
@@ -52,8 +59,11 @@ export const ParentPortal: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notesSearch, setNotesSearch] = useState('');
   const [selectedReportTerm, setSelectedReportTerm] = useState('');
-  const [notifications, setNotifications] = useState<any[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loadingNotifs, setLoadingNotifs] = useState(false);
+  const [openingNotifId, setOpeningNotifId] = useState<number | null>(null);
+  const [notifError, setNotifError] = useState<string | null>(null);
+  const inFlightNotifIds = useRef<Set<number>>(new Set());
 
   // Fee Checkout Modal
   const [checkoutItem, setCheckoutItem] = useState<{
@@ -87,16 +97,37 @@ export const ParentPortal: React.FC = () => {
   const loadNotifications = useCallback(async () => {
     setLoadingNotifs(true);
     try {
-      const res = await apiFetch<{ notifications: any[] }>('/api/notifications');
+      const res = await apiFetch<NotificationListResponse>('/api/notifications');
       setNotifications(res.notifications || []);
+      if (typeof res.unread_notifications === 'number') {
+        setUnreadNotifications(res.unread_notifications);
+      }
     } catch {
       setNotifications([]);
     } finally {
       setLoadingNotifs(false);
     }
-  }, []);
+  }, [setUnreadNotifications]);
 
   const isBoardingEnabled = Boolean(school?.boarding_enabled);
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    const validParentTabs = new Set([
+      ...PARENT_NAV.map((i) => i.id),
+      ...(isBoardingEnabled ? ['boarding'] : []),
+    ]);
+    if (tabParam && validParentTabs.has(tabParam)) {
+      setActiveTab(tabParam);
+    }
+    const childParam = searchParams.get('child_id');
+    if (childParam && /^\d+$/.test(childParam) && Array.isArray(data?.children)) {
+      const targetId = Number(childParam);
+      if (data.children.some((c: any) => Number(c.id) === targetId)) {
+        setSelectedChildId(targetId);
+      }
+    }
+  }, [searchParams, isBoardingEnabled, data?.children]);
 
   useEffect(() => {
     if (!isBoardingEnabled && activeTab === 'boarding') {
@@ -109,12 +140,29 @@ export const ParentPortal: React.FC = () => {
     loadNotifications();
   }, [loadOverview, loadNotifications]);
 
-  const markNotificationRead = async (id: number) => {
+  const handleParentNotificationClick = async (note: NotificationItem) => {
+    if (inFlightNotifIds.current.has(note.id) || openingNotifId !== null) {
+      return;
+    }
+    inFlightNotifIds.current.add(note.id);
+    setOpeningNotifId(note.id);
+    setNotifError(null);
     try {
-      await apiFetch(`/api/notifications/${id}/read`, { method: 'POST' });
-      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
-      await refreshBootstrap();
-    } catch {}
+      const { targetUrl, unreadCount, updatedNote } = await markNotificationReadAndResolve(
+        note,
+        user?.role
+      );
+      setNotifications((prev) => prev.map((n) => (n.id === note.id ? updatedNote : n)));
+      if (typeof unreadCount === 'number') {
+        setUnreadNotifications(unreadCount);
+      }
+      navigate(targetUrl);
+    } catch {
+      setNotifError('Unable to open this notification right now. Please try again.');
+    } finally {
+      inFlightNotifIds.current.delete(note.id);
+      setOpeningNotifId(null);
+    }
   };
 
   const handleCheckout = async (e: React.FormEvent) => {
@@ -521,17 +569,44 @@ export const ParentPortal: React.FC = () => {
                       <div className="text-muted small py-3 text-center">You&apos;re all caught up.</div>
                     ) : (
                       <div className="d-flex flex-column gap-2">
-                        {notifications.slice(0, 3).map((n: any) => (
-                          <div
-                            key={n.id}
-                            className="p-2.5 rounded-3 border small"
-                            style={{
-                              background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)',
-                            }}
-                          >
-                            <div className="fw-medium text-dark">{n.message}</div>
-                          </div>
-                        ))}
+                        {notifications.slice(0, 3).map((n) => {
+                          const meta = getNotificationVisualMeta(n.type, n.category);
+                          const isOpening = openingNotifId === n.id;
+                          return (
+                            <button
+                              key={n.id}
+                              type="button"
+                              disabled={openingNotifId !== null}
+                              onClick={() => handleParentNotificationClick(n)}
+                              className="p-2.5 rounded-3 border small text-start w-100 d-flex align-items-center justify-content-between gap-2"
+                              style={{
+                                background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)',
+                                borderColor: n.is_read ? '#E5E8EF' : 'rgba(255, 184, 0, 0.55)',
+                                cursor: openingNotifId !== null ? 'wait' : 'pointer',
+                                fontFamily: 'Inter, sans-serif',
+                              }}
+                            >
+                              <div className="min-w-0">
+                                <div className="d-flex align-items-center gap-1.5 mb-0.5">
+                                  <i className={`bi ${meta.icon}`} style={{ color: '#002583', fontSize: 12 }} />
+                                  <span style={{ fontSize: 11, fontWeight: 600, color: '#002583' }}>
+                                    {meta.label}
+                                  </span>
+                                </div>
+                                <div className={n.is_read ? 'text-dark' : 'fw-semibold text-dark'}>
+                                  {n.message}
+                                </div>
+                              </div>
+                              <span className="flex-shrink-0 text-muted">
+                                {isOpening ? (
+                                  <Badge variant="blue">...</Badge>
+                                ) : (
+                                  <i className="bi bi-chevron-right" />
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </Card>
@@ -1203,34 +1278,91 @@ export const ParentPortal: React.FC = () => {
 
           {/* ══ 12. NOTIFICATIONS ══ */}
           {activeTab === 'notifications' && (
-            <Card title="Notifications" subtitle="Attendance alerts, fee reminders, and school updates">
+            <Card title="Notifications" subtitle="Click any notification to mark it read and open its destination">
+              {notifError && (
+                <div className="alert alert-danger py-2 px-3 small mb-3 d-flex justify-content-between align-items-center">
+                  <span>{notifError}</span>
+                  <button
+                    type="button"
+                    className="btn-close btn-close-sm"
+                    aria-label="Dismiss"
+                    onClick={() => setNotifError(null)}
+                  />
+                </div>
+              )}
               {loadingNotifs ? (
                 <LoadingState message="Loading notifications..." />
               ) : notifications.length === 0 ? (
                 <div className="text-center py-4 text-muted small">You have no notifications yet.</div>
               ) : (
                 <div className="d-flex flex-column gap-2">
-                  {notifications.map((n: any) => (
-                    <div
-                      key={n.id}
-                      className="p-3 rounded-3 border d-flex justify-content-between align-items-start gap-2"
-                      style={{ background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)' }}
-                    >
-                      <div>
-                        <div className="fw-semibold small text-dark">{n.message}</div>
-                        <div className="text-muted" style={{ fontSize: '12px' }}>
-                          {n.created_at ? new Date(n.created_at).toLocaleString() : ''}
+                  {notifications.map((n) => {
+                    const meta = getNotificationVisualMeta(n.type, n.category);
+                    const isOpening = openingNotifId === n.id;
+                    return (
+                      <button
+                        key={n.id}
+                        type="button"
+                        disabled={openingNotifId !== null}
+                        onClick={() => handleParentNotificationClick(n)}
+                        className="p-3 rounded-3 border d-flex justify-content-between align-items-start gap-3 text-start w-100"
+                        style={{
+                          background: n.is_read ? '#F8FAFC' : 'rgba(255, 184, 0, 0.12)',
+                          borderColor: n.is_read ? '#E5E8EF' : 'rgba(255, 184, 0, 0.55)',
+                          cursor: openingNotifId !== null ? 'wait' : 'pointer',
+                          opacity: openingNotifId !== null && !isOpening ? 0.65 : 1,
+                          fontFamily: 'Inter, sans-serif',
+                        }}
+                      >
+                        <div className="d-flex align-items-start gap-2.5 flex-grow-1 min-w-0">
+                          <span
+                            className="d-inline-flex align-items-center justify-content-center rounded-circle flex-shrink-0 mt-0.5"
+                            style={{
+                              width: 30,
+                              height: 30,
+                              background: n.is_read ? '#E5E8EF' : '#002583',
+                              color: n.is_read ? '#002583' : '#FFB800',
+                            }}
+                          >
+                            <i className={`bi ${meta.icon}`} style={{ fontSize: 13 }} />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="d-flex align-items-center gap-2 mb-0.5">
+                              <span
+                                className="fw-semibold"
+                                style={{ fontSize: 11, color: '#002583', textTransform: 'uppercase' }}
+                              >
+                                {meta.label}
+                              </span>
+                              {!n.is_read && (
+                                <span
+                                  className="rounded-circle d-inline-block"
+                                  style={{ width: 7, height: 7, background: '#FFB800' }}
+                                  aria-label="Unread"
+                                />
+                              )}
+                            </div>
+                            <div className={n.is_read ? 'small text-dark' : 'fw-semibold small text-dark'}>
+                              {n.message}
+                            </div>
+                            <div className="text-muted mt-1" style={{ fontSize: '12px' }}>
+                              {n.created_at ? new Date(n.created_at).toLocaleString() : ''}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                      {!n.is_read ? (
-                        <Button size="sm" variant="outline" onClick={() => markNotificationRead(n.id)}>
-                          Mark Read
-                        </Button>
-                      ) : (
-                        <Badge variant="neutral">Read</Badge>
-                      )}
-                    </div>
-                  ))}
+                        <div className="d-flex align-items-center gap-2 flex-shrink-0 align-self-center">
+                          {isOpening ? (
+                            <Badge variant="blue">Opening...</Badge>
+                          ) : n.is_read ? (
+                            <Badge variant="neutral">Read</Badge>
+                          ) : (
+                            <Badge variant="mustard">New</Badge>
+                          )}
+                          <i className="bi bi-chevron-right text-muted" aria-hidden="true" />
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </Card>

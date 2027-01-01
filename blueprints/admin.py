@@ -629,6 +629,7 @@ def create_announcement():
             user_id=current_user.id,
         )
         db.session.add(announcement)
+        db.session.flush()
 
         student_q = Student.query.filter_by(school_id=school_id)
         if target_class_id:
@@ -638,7 +639,14 @@ def create_announcement():
                 school_id=school_id, username=student.admission_no
             ).first()
             if user:
-                send_notification(user.id, school_id, f"New announcement: {title}", "announcement")
+                send_notification(
+                    user.id,
+                    school_id,
+                    f"New announcement: {title}",
+                    "announcement",
+                    entity_type="announcement",
+                    entity_id=announcement.id,
+                )
 
         db.session.commit()
         flash("Announcement posted successfully!", "success")

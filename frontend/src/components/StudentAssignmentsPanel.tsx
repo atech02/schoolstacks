@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../services/api';
 import { Badge, Button, Card, FormField, Modal } from './ui';
 import { getDeadlineStatus } from '../utils/deadlines';
@@ -19,7 +19,8 @@ export const StudentAssignmentsPanel: React.FC<{
   assignments: any[];
   classNameLabel?: string;
   onRefresh: () => void;
-}> = ({ assignments, classNameLabel, onRefresh }) => {
+  highlightedAssignmentId?: number | null;
+}> = ({ assignments, classNameLabel, onRefresh, highlightedAssignmentId = null }) => {
   const [category, setCategory] = useState<CategoryKey>('all');
   const [search, setSearch] = useState('');
   const [submitTarget, setSubmitTarget] = useState<any | null>(null);
@@ -32,6 +33,16 @@ export const StudentAssignmentsPanel: React.FC<{
 
   const [historyTarget, setHistoryTarget] = useState<any | null>(null);
   const [previewFile, setPreviewFile] = useState<{ url: string; name: string; type: string } | null>(null);
+
+  useEffect(() => {
+    if (!highlightedAssignmentId) return;
+    setCategory('all');
+    setSearch('');
+    const el = document.getElementById(`student-assignment-${highlightedAssignmentId}`);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [highlightedAssignmentId, assignments.length]);
 
   const counts = useMemo(() => {
     const map: Record<CategoryKey, number> = {
@@ -248,10 +259,20 @@ export const StudentAssignmentsPanel: React.FC<{
               const dl = getDeadlineStatus(a.deadline);
               const latest = a.latest_submission;
               const historyCount = Array.isArray(a.submission_history) ? a.submission_history.length : 0;
+              const isHighlighted = Boolean(highlightedAssignmentId && Number(a.id) === highlightedAssignmentId);
               return (
                 <div
                   key={a.id}
+                  id={`student-assignment-${a.id}`}
                   className="p-3 rounded-3 border bg-white shadow-sm"
+                  style={
+                    isHighlighted
+                      ? {
+                          borderColor: '#FFB800',
+                          boxShadow: '0 0 0 2px rgba(255, 184, 0, 0.35)',
+                        }
+                      : undefined
+                  }
                 >
                   <div className="d-flex justify-content-between align-items-start flex-wrap gap-2">
                     <div className="min-w-0">

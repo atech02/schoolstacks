@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
@@ -117,6 +117,7 @@ export function canDismissProtectedModal(params: {
 
 export const AdminPortal: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user, school, refreshBootstrap } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
   const [data, setData] = useState<any>(null);
@@ -627,6 +628,34 @@ export const AdminPortal: React.FC = () => {
     },
     [smsSubTab, smsSettingsSave]
   );
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    const validAdminTabs = new Set([
+      'dashboard',
+      'students',
+      'teachers',
+      'staff-roll-call',
+      'class-teachers',
+      'parents',
+      'academics',
+      'attendance',
+      'approvals',
+      'report-cards',
+      'timetable',
+      'calendar',
+      'library',
+      'sms',
+      'fees',
+      'announcements',
+      'settings',
+      'profile',
+      ...(isBoardingEnabled ? ['boarding'] : []),
+    ]);
+    if (tabParam && validAdminTabs.has(tabParam)) {
+      setActiveTab(tabParam);
+    }
+  }, [searchParams, isBoardingEnabled]);
 
   useEffect(() => {
     if (!isBoardingEnabled && activeTab === 'boarding') {

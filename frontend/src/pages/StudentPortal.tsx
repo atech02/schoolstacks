@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppLayout, NavItem } from '../layouts/AppLayout';
 import { apiFetch } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
@@ -44,8 +44,10 @@ const STUDENT_NAV: NavItem[] = [
 
 export const StudentPortal: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user, school } = useAuth();
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [highlightedAssignmentId, setHighlightedAssignmentId] = useState<number | null>(null);
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
@@ -85,6 +87,17 @@ export const StudentPortal: React.FC = () => {
         STUDENT_NAV[STUDENT_NAV.length - 1],
       ]
     : STUDENT_NAV;
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    const validIds = new Set(studentNavItems.map((i) => i.id));
+    if (tabParam && validIds.has(tabParam)) {
+      setActiveTab(tabParam);
+    }
+    const assignParam = searchParams.get('assignment_id');
+    const parsedAssign = assignParam && /^\d+$/.test(assignParam) ? Number(assignParam) : null;
+    setHighlightedAssignmentId(parsedAssign);
+  }, [searchParams, isBoardingEnabled]);
 
   useEffect(() => {
     if (!isBoardingEnabled && activeTab === 'boarding') {
@@ -851,6 +864,7 @@ export const StudentPortal: React.FC = () => {
           assignments={assignments}
           classNameLabel={student.class_name}
           onRefresh={loadOverview}
+          highlightedAssignmentId={highlightedAssignmentId}
         />
       )}
 

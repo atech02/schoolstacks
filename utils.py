@@ -1136,13 +1136,25 @@ def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in exts
 
 
-def send_notification(user_id, school_id_or_msg, message=None, notif_type=None):
+def send_notification(
+    user_id,
+    school_id_or_msg,
+    message=None,
+    notif_type=None,
+    *,
+    entity_type=None,
+    entity_id=None,
+    destination=None,
+    destination_params=None,
+):
     """
     Queue a notification (caller must commit).
     Supports both 4-arg (user_id, school_id, message, notif_type)
-    and legacy 3-arg (user_id, message, notif_type) call signatures.
+    and legacy 3-arg (user_id, message, notif_type) call signatures,
+    plus optional structured destination metadata (zero-migration).
     """
     from models import Notification
+    from services.notifications import build_notification_metadata, encode_notification_message
 
     if notif_type is None and message is not None:
         # Called as send_notification(user_id, message, notif_type)
@@ -1152,10 +1164,18 @@ def send_notification(user_id, school_id_or_msg, message=None, notif_type=None):
     else:
         school_id = school_id_or_msg
 
+    metadata = build_notification_metadata(
+        entity_type=entity_type,
+        entity_id=entity_id,
+        destination=destination,
+        destination_params=destination_params,
+    )
+    stored_message = encode_notification_message(message or "", metadata)
+
     n = Notification(
         user_id=user_id,
         school_id=school_id,
-        message=message,
+        message=stored_message,
         type=notif_type,
     )
     db.session.add(n)
@@ -1182,6 +1202,9 @@ def check_fee_reminders():
                         school.id,
                         f"Outstanding balance of K{balance:.2f} for {term.name}",
                         "fee",
+                        entity_type="fee",
+                        entity_id=term.id,
+                        destination_params={"term_id": term.id},
                     )
     db.session.commit()
 
